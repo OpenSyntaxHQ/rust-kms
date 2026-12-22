@@ -72,11 +72,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
-      - name: Install actionlint and zizmor (CLI-only — no GHAS/SARIF required on GitHub Pro)
+      - name: Install actionlint, gitleaks, and zizmor
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends golang-go shellcheck
           go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          go install github.com/zricethezav/gitleaks/v8@v8.30.1
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
           cargo install --locked zizmor@1.32.0
       - name: Run actionlint and shellcheck
@@ -87,10 +88,8 @@ jobs:
         # Fail on low/medium/high findings; skip pure informational style hints
         # (e.g. anonymous job names and dtolnay/rust-toolchain superfluous-actions).
         run: zizmor --min-severity=low --persona=auditor .github/
-      - name: Run gitleaks secret scan
-        uses: gitleaks/gitleaks-action@dcedce43c6f43de0b836d1fe38946645c9c638dc # v2
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
+      - name: Run gitleaks secret scan (MIT CLI — no org license key required)
+        run: gitleaks git --no-banner --redact --exit-code 1 .
 
   unsafe-tracking:
     # Informational report tracking `unsafe` footprint across crates (non-blocking).
