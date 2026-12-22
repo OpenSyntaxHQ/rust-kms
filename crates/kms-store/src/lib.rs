@@ -1,0 +1,367 @@
+//! Crash-safe AEAD-encrypted embedded state persistence backed by `redb` v5.0.1.
+
+pub mod aead;
+pub mod backup;
+pub mod schema;
+pub mod store;
+
+pub use aead::{
+    RECORD_BLOB_VERSION, build_record_aad, build_record_aad_v, encode_kv_key, encode_usage_key,
+    encode_uuid_version_key, open_record, seal_record,
+};
+pub use backup::{
+    BACKUP_MAGIC, BACKUP_MAGIC_V2, BACKUP_MODE_MEK_SEED, BACKUP_MODE_PQ_HPKE, BackupHeaderSigner,
+    BackupManifest, BackupOptions, create_encrypted_backup, create_encrypted_backup_with_options,
+    read_backup_sealed_mek, read_backup_sealed_mek_verified, restore_encrypted_backup,
+    restore_encrypted_backup_pq_hpke, restore_encrypted_backup_pq_hpke_verified,
+    restore_encrypted_backup_verified,
+};
+pub use schema::{
+    META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID, META_LAST_CREATED_BACKUP,
+    META_LAST_VERIFIED_BACKUP, META_POLICIES_MANAGED, META_PQC_PRESET, META_RECORD_EPOCH,
+    META_SCHEMA_VERSION, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS,
+    T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_USAGE_INDEX, T_USED_NONCES,
+};
+pub use store::{KmsStore, StoreError};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kms_core::{
+        AlgId, derive_mek_subkeys, generate_kem_keypair, generate_signing_keypair, random_locked,
+    };
+    use proptest::prelude::*;
+    use redb::{Database, ReadableTable};
+    use tempfile::tempdir;
+    use uuid::Uuid;
+
+    #[test]
+    fn bit_flip_and_cross_key_swap_rejected() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = dir.path().join("state.redb");
+        let mek = random_locked::<32>(true)?;
+        let uuid = Uuid::new_v4();
+        let subkeys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
+        let store = KmsStore::create(&path, uuid, subkeys, "pq-hybrid")?;
+
+        // create() must refuse to overwrite an existing DB
+        let subkeys_dup = derive_mek_subkeys(&mek, uuid.as_bytes())?;
+        assert!(matches!(
+            KmsStore::create(&path, uuid, subkeys_dup, "pq-hybrid"),
+            Err(StoreError::AlreadyExists(_))
+        ));
+
+        let key_a = uuid.into_bytes();
+        let key_b = Uuid::new_v4().into_bytes();
+        let blob_a = store.seal_value("keys", &key_a, b"super-secret-kek-a")?;
+        let blob_b = store.seal_value("keys", &key_b, b"super-secret-kek-b")?;
+        {
+            let mut delta = [0u8; 48];
+            let wtxn = store.db().begin_write()?;
+            {
+                let mut t = wtxn.open_table(T_KEYS)?;
+                t.insert(&key_a, blob_a.as_slice())?;
+                t.insert(&key_b, blob_b.as_slice())?;
+            }
+            crate::store::xor_digest_into(&mut delta, &store.row_mac("keys", &key_a, &blob_a));
+            crate::store::xor_digest_into(&mut delta, &store.row_mac("keys", &key_b, &blob_b));
+            store.commit_write_txn(wtxn, Some(delta))?;
+        }
+        assert_eq!(
+            store.open_value("keys", &key_a, &blob_a)?.as_slice(),
+            b"super-secret-kek-a"
+        );
+        assert!(store.open_value("keys", &key_b, &blob_a).is_err());
+        assert!(store.open_value("policies", &key_a, &blob_a).is_err());
+
+        // Drop store and verify clean reopen passes table-state root verification
+        let persisted_epoch = store.current_epoch();
+        drop(store);
+        {
+            let subkeys_ok = derive_mek_subkeys(&mek, uuid.as_bytes())?;
+            let reopened_ok = KmsStore::open(&path, subkeys_ok)?;
+            assert_eq!(reopened_ok.current_epoch(), persisted_epoch);
+            drop(reopened_ok);
+        }
+
+        // Tamper directly with on-disk redb rows (1-bit flip + cross-key swap)
+        {
+            let raw_db = Database::open(&path)?;
+            let wtxn = raw_db.begin_write()?;
+            {
+                let mut t = wtxn.open_table(T_KEYS)?;
+                let mut flipped = t.get(&key_a)?.ok_or("missing key_a")?.value().to_vec();
+                let last = flipped.len() - 1;
+                flipped[last] ^= 0x01;
+                t.insert(&key_a, flipped.as_slice())?;
+                // Swap key_a's original blob into key_b on disk
+                t.insert(&key_b, blob_a.as_slice())?;
+            }
+            wtxn.commit()?;
+        }
+
+        // SEC-01: table-state integrity root rejects offline tampering at KmsStore::open()!
+        let subkeys2 = derive_mek_subkeys(&mek, uuid.as_bytes())?;
+        assert!(matches!(
+            KmsStore::open(&path, subkeys2),
+            Err(StoreError::StateRootMismatch)
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn persistent_savepoint_rollback_and_delete() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = dir.path().join("state.redb");
+        let mek = random_locked::<32>(true)?;
+        let uuid = Uuid::new_v4();
+        let store = KmsStore::create(
+            &path,
+            uuid,
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
+            "pq-hybrid",
+        )?;
+
+        store.put_str_encrypted(T_POLICIES, "policies", "p1", b"v1")?;
+        let sp_id = store.create_migration_savepoint()?;
+        let epoch_at_sp = store.current_epoch();
+
+        store.put_str_encrypted(T_POLICIES, "policies", "p1", b"v2")?;
+        assert_eq!(
+            store
+                .get_str_encrypted(T_POLICIES, "policies", "p1")?
+                .ok_or("missing p1")?
+                .as_slice(),
+            b"v2"
+        );
+        assert!(store.current_epoch() > epoch_at_sp);
+
+        store.restore_persistent_savepoint(sp_id)?;
+        assert_eq!(
+            store
+                .get_str_encrypted(T_POLICIES, "policies", "p1")?
+                .ok_or("missing p1 after restore")?
+                .as_slice(),
+            b"v1"
+        );
+        assert_eq!(store.current_epoch(), epoch_at_sp);
+        assert!(store.delete_persistent_savepoint(sp_id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn backup_v2_drill_a_tamper_schema_and_pq_hpke() -> Result<(), Box<dyn std::error::Error>> {
+        let src_dir = tempdir()?;
+        let bak_dir = tempdir()?;
+        let dst_dir = tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(bak_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(dst_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let db_path = src_dir.path().join("state.redb");
+        let mek_path = src_dir.path().join("sealed.mek");
+        let bak_path = bak_dir.path().join("kms.rkmsbak");
+        let mek = random_locked::<32>(true)?;
+        let uuid = Uuid::new_v4();
+        let fake_sealed_mek = b"RKMSSEAL-placeholder-shamir-header-bytes";
+        std::fs::write(&mek_path, fake_sealed_mek)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(src_dir.path(), std::fs::Permissions::from_mode(0o700))?;
+            std::fs::set_permissions(&mek_path, std::fs::Permissions::from_mode(0o600))?;
+        }
+
+        let store = KmsStore::create(
+            &db_path,
+            uuid,
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
+            "pq-hybrid",
+        )?;
+        store.put_str_encrypted(T_POLICIES, "policies", "ops", b"allow-sign")?;
+        let manifest =
+            create_encrypted_backup(&store, &db_path, &mek_path, &bak_path, 42, "aa".repeat(48))?;
+        assert_eq!(manifest.backup_mode, BACKUP_MODE_MEK_SEED);
+        drop(store);
+
+        // Simulate Drill A: wipe source directory completely, extract sealed.mek from backup first
+        std::fs::remove_file(&db_path)?;
+        std::fs::remove_file(&mek_path)?;
+        let (hdr, extracted_mek) = read_backup_sealed_mek(&bak_path)?;
+        assert_eq!(extracted_mek, fake_sealed_mek);
+        assert_eq!(hdr.instance_uuid, uuid);
+
+        // Restore into blank 0700 dir, verify canary + integrity + META_LAST_VERIFIED_BACKUP
+        let (_, reopened) = restore_encrypted_backup_verified(
+            &bak_path,
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
+            dst_dir.path(),
+            None,
+        )?;
+        assert_eq!(
+            reopened
+                .get_str_encrypted(T_POLICIES, "policies", "ops")?
+                .ok_or("missing ops")?
+                .as_slice(),
+            b"allow-sign"
+        );
+        let lvb = reopened
+            .get_meta(META_LAST_VERIFIED_BACKUP)?
+            .ok_or("missing last verified backup")?;
+        assert!(u64::from_be_bytes(lvb.try_into().map_err(|_| "bad len")?) > 0);
+
+        // Tamper 1 byte in backup ciphertext -> must fail into empty dir without leaving files
+        let empty_tamper_dst = tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                empty_tamper_dst.path(),
+                std::fs::Permissions::from_mode(0o700),
+            )?;
+        }
+        let mut tampered = std::fs::read(&bak_path)?;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let bad_path = bak_dir.path().join("bad.rkmsbak");
+        std::fs::write(&bad_path, &tampered)?;
+        assert!(
+            restore_encrypted_backup(
+                &bad_path,
+                derive_mek_subkeys(&mek, uuid.as_bytes())?
+                    .backup_kek_seed
+                    .as_bytes(),
+                empty_tamper_dst.path()
+            )
+            .is_err()
+        );
+        assert!(std::fs::read_dir(empty_tamper_dst.path())?.next().is_none());
+
+        // Non-empty target dir must be refused
+        assert!(
+            restore_encrypted_backup(
+                &bak_path,
+                derive_mek_subkeys(&mek, uuid.as_bytes())?
+                    .backup_kek_seed
+                    .as_bytes(),
+                dst_dir.path()
+            )
+            .is_err()
+        );
+
+        // World-readable target dir must be rejected
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let open_dir = tempdir()?;
+            std::fs::set_permissions(open_dir.path(), std::fs::Permissions::from_mode(0o755))?;
+            assert!(
+                restore_encrypted_backup(
+                    &bak_path,
+                    derive_mek_subkeys(&mek, uuid.as_bytes())?
+                        .backup_kek_seed
+                        .as_bytes(),
+                    open_dir.path()
+                )
+                .is_err()
+            );
+        }
+
+        // Schema mismatch rejection (rewrite manifest schema_version to 99)
+        let mut raw = std::fs::read(&bak_path)?;
+        let m_len = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        let mut bad_manifest: BackupManifest = serde_json::from_slice(&raw[12..12 + m_len])?;
+        bad_manifest.schema_version = 99;
+        let bad_m_bytes = serde_json::to_vec(&bad_manifest)?;
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(&BACKUP_MAGIC_V2);
+        rebuilt.extend_from_slice(&(bad_m_bytes.len() as u32).to_be_bytes());
+        rebuilt.extend_from_slice(&bad_m_bytes);
+        rebuilt.extend_from_slice(&raw[12 + m_len..]);
+        let schema_bad = bak_dir.path().join("schema_bad.rkmsbak");
+        std::fs::write(&schema_bad, &rebuilt)?;
+        assert!(matches!(
+            read_backup_sealed_mek(&schema_bad),
+            Err(StoreError::SchemaMismatch { found: 99, .. })
+        ));
+        raw.clear();
+
+        // PQ-HPKE + ML-DSA-65 signed backup/restore roundtrip
+        let kem_sk = generate_kem_keypair(AlgId::MlKem768)?;
+        let kem_pk = kem_sk.public_key_bytes();
+        let sign_sk = generate_signing_keypair(AlgId::MlDsa65)?;
+        let pq_bak = bak_dir.path().join("pq.rkmsbak");
+        let pq_dst = tempdir()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(pq_dst.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let pq_manifest = create_encrypted_backup_with_options(
+            &reopened,
+            &dst_dir.path().join("state.redb"),
+            &dst_dir.path().join("sealed.mek"),
+            &pq_bak,
+            99,
+            "bb".repeat(48),
+            BackupOptions {
+                recipient_kem: Some((AlgId::MlKem768, &kem_pk)),
+                signing_key: Some(&sign_sk),
+                header_signer: None,
+                audit_hmac_enabled: false,
+            },
+        )?;
+        assert_eq!(pq_manifest.backup_mode, BACKUP_MODE_PQ_HPKE);
+        assert_eq!(pq_manifest.manifest_sig_alg.as_deref(), Some("ML-DSA-65"));
+
+        // Wrong signing key rejected
+        let wrong_sign = generate_signing_keypair(AlgId::MlDsa65)?;
+        assert!(
+            restore_encrypted_backup_pq_hpke(
+                &pq_bak,
+                &kem_sk,
+                pq_dst.path(),
+                Some((AlgId::MlDsa65, &wrong_sign.public_key))
+            )
+            .is_err()
+        );
+
+        let restored_pq = restore_encrypted_backup_pq_hpke(
+            &pq_bak,
+            &kem_sk,
+            pq_dst.path(),
+            Some((AlgId::MlDsa65, &sign_sk.public_key)),
+        )?;
+        assert_eq!(restored_pq.audit_seq, 99);
+        Ok(())
+    }
+
+    proptest! {
+        #[test]
+        fn proptest_encrypted_record_blob_bit_flips_rejected(
+            pt in proptest::collection::vec(any::<u8>(), 0..128),
+            flip_seed in any::<usize>(),
+            flip_bit in 0u8..8,
+        ) {
+            let key = [0x33u8; 32];
+            let uuid = [0x77u8; 16];
+            let mut blob = seal_record(&key, &uuid, "keys", b"k1", 7, &pt)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let idx = flip_seed % blob.len();
+            blob[idx] ^= 1u8 << flip_bit;
+            prop_assert!(open_record(&key, &uuid, "keys", b"k1", &blob).is_err());
+        }
+    }
+}
