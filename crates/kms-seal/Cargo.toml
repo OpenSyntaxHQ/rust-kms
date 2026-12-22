@@ -1,0 +1,36 @@
+[package]
+name = "kms-seal"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fips = ["kms-core/fips"]
+tpm2 = ["dep:tss-esapi"]
+
+[dependencies]
+kms-core.workspace = true
+kms-os.workspace = true
+vsss-rs.workspace = true
+rand_core.workspace = true
+argon2.workspace = true
+zeroize.workspace = true
+subtle.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+hex.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+tss-esapi = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys.workspace = true
