@@ -828,6 +828,10 @@ fn create_staging_dir(target_dir: &Path) -> Result<std::path::PathBuf, StoreErro
     #[cfg(not(unix))]
     {
         std::fs::create_dir(&staging)?;
+        if let Err(e) = kms_os::set_private_path_permissions(&staging, 0o700) {
+            let _ = std::fs::remove_dir(&staging);
+            return Err(StoreError::Io(std::io::Error::other(e.to_string())));
+        }
     }
     Ok(staging)
 }

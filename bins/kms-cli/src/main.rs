@@ -605,6 +605,8 @@ fn ensure_non_symlink_dir(dir: &Path, mode: u32) -> Result<(), Box<dyn std::erro
                 builder.mode(mode);
             }
             builder.create(dir)?;
+            #[cfg(target_os = "windows")]
+            kms_os::set_private_path_permissions(dir, mode)?;
         }
         Err(e) => return Err(e.into()),
     }
@@ -675,6 +677,8 @@ fn write_file_0600_atomic(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        #[cfg(target_os = "windows")]
+        kms_os::set_private_path_permissions(&tmp, 0o600)?;
         std::fs::rename(&tmp, path)?;
         #[cfg(unix)]
         if let Ok(d) = std::fs::File::open(parent) {
@@ -1396,6 +1400,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         builder.mode(0o700);
                     }
                     builder.create(parent)?;
+                    #[cfg(target_os = "windows")]
+                    kms_os::set_private_path_permissions(parent, 0o700)?;
                 }
                 Err(e) => return Err(e.into()),
             }
