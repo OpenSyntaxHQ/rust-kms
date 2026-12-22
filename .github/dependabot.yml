@@ -1,0 +1,51 @@
+version: 2
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 5
+      semver-major-days: 14
+      semver-minor-days: 5
+      semver-patch-days: 3
+    groups:
+      rust-minor-patch:
+        update-types: ["minor", "patch"]
+        # Security-critical crates stay ungrouped for individual review.
+        exclude-patterns:
+          - "aws-lc-rs"
+          - "aws-lc-sys"
+          - "aws-lc-fips-sys"
+          - "rustls*"
+          - "redb"
+          - "tss-esapi*"
+          - "vsss-rs"
+          - "argon2"
+    open-pull-requests-limit: 8
+
+  - package-ecosystem: "cargo"
+    directory: "/fuzz"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:30"
+      timezone: "UTC"
+    cooldown:
+      default-days: 5
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "07:00"
+      timezone: "UTC"
+    cooldown:
+      default-days: 7
+    groups:
+      actions:
+        patterns: ["*"]
