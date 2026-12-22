@@ -1,0 +1,45 @@
+[package]
+name = "kms-daemon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fips = ["kms-core/fips", "kms-seal/fips", "kms-transport/fips"]
+prebuilt-nasm = ["kms-core/prebuilt-nasm"]
+tpm2 = ["kms-seal/tpm2"]
+dev-server = []
+
+[dependencies]
+kms-os.workspace = true
+kms-core.workspace = true
+kms-policy.workspace = true
+kms-store.workspace = true
+kms-audit.workspace = true
+kms-seal.workspace = true
+kms-auth.workspace = true
+kms-keys.workspace = true
+kms-transport.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+base64.workspace = true
+hex.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+sd-notify.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-service.workspace = true
