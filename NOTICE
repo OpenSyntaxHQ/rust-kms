@@ -1,0 +1,28 @@
+Third-Party Notices
+===================
+
+rust-kms links third-party open-source dependencies declared in `Cargo.toml`,
+`Cargo.lock`, `fuzz/Cargo.toml`, and `fuzz/Cargo.lock`.
+
+Source-only repository checkouts do not vendor dependency source code or full
+per-crate license texts. Before distributing compiled binaries or release
+archives, generate and ship the full license texts for all resolved crates
+(for example with `cargo-about` or `cargo-deny`) alongside this file.
+
+Key Cryptographic Attribution (`aws-lc-rs` / `aws-lc-fips-sys` / `aws-lc-sys`)
+-------------------------------------------------------------------------------
+
+This product includes software developed by the OpenSSL Project for use in the
+OpenSSL Toolkit (http://www.openssl.org/).
+
+This product includes cryptographic software written by Eric Young
+(eay@cryptsoft.com). This product includes software written by Tim Hudson
+(tjh@cryptsoft.com).
+
+AWS Libcrypto (AWS-LC) is copyright Amazon.com, Inc. or its affiliates
+(Apache-2.0 OR ISC) and is derived from BoringSSL (Google Inc., ISC /
+Apache-2.0), OpenSSL (OpenSSL License / Original SSLeay License), and
+Fiat Crypto (`third_party/fiat`, MIT).
+
+All other resolved dependencies are checked against `deny.toml` (and
+`fuzz/deny.toml` for fuzzing dev-dependencies).
