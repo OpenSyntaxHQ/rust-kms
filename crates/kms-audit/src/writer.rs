@@ -122,11 +122,13 @@ impl AuditWriter {
             })?;
         } else {
             std::fs::create_dir_all(&dir)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o750))?;
-            }
+            kms_os::set_private_path_permissions(&dir, 0o750).map_err(|e| {
+                AuditError::IntegrityViolation {
+                    file: dir.display().to_string(),
+                    seq: None,
+                    reason: format!("failed to restrict audit directory: {e}"),
+                }
+            })?;
             kms_os::verify_private_dir_mode(&dir, 0o027).map_err(|e| {
                 AuditError::IntegrityViolation {
                     file: dir.display().to_string(),

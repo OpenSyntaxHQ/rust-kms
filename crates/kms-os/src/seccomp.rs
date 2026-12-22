@@ -281,6 +281,7 @@ pub fn install_seccomp_filter(_policy: SeccompPolicy) -> Result<(), OsError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     use super::*;
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

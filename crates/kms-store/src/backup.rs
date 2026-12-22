@@ -185,6 +185,9 @@ fn write_file_atomic_exclusive(path: &Path, bytes: &[u8]) -> Result<(), StoreErr
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
+        #[cfg(target_os = "windows")]
+        kms_os::set_private_path_permissions(&tmp, 0o600)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         #[cfg(unix)]
         {
             // hard_link atomically refuses to overwrite any pre-existing target file.
@@ -739,6 +742,9 @@ pub fn create_encrypted_backup_with_options(
         f.write_all(&ct)?;
         f.sync_all()?;
         drop(f);
+        #[cfg(target_os = "windows")]
+        kms_os::set_private_path_permissions(&tmp, 0o600)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         // SEC-17: refuse overwriting an existing backup file atomically via hard_link.
         std::fs::hard_link(&tmp, output_path)?;
         let _ = std::fs::remove_file(&tmp);

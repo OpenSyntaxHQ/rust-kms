@@ -2093,11 +2093,7 @@ mod tests {
     fn temp_store() -> Result<(std::path::PathBuf, Arc<KmsStore>), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("rust-kms-keys-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-        }
+        kms_os::set_private_path_permissions(&dir, 0o700)?;
         let path = dir.join("state.redb");
         let mek = random_locked::<32>(true)?;
         let uuid = Uuid::new_v4();

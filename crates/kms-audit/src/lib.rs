@@ -174,11 +174,7 @@ mod tests {
     #[tokio::test]
     async fn empty_segment_resumes_at_seq_zero() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750))?;
-        }
+        kms_os::set_private_path_permissions(dir.path(), 0o750)?;
         std::fs::write(dir.path().join("audit-00000001.ndjson"), b"")?;
         let uuid = Uuid::new_v4();
         let writer = AuditWriter::open(dir.path().to_path_buf(), uuid, 4096)?;
@@ -215,11 +211,7 @@ mod tests {
     async fn checkpoint_verification_allows_later_records_and_rejects_tamper()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o750))?;
-        }
+        kms_os::set_private_path_permissions(dir.path(), 0o750)?;
         let uuid = Uuid::new_v4();
         let writer = AuditWriter::open(dir.path().to_path_buf(), uuid, 4096)?;
         let (seq0, hash0) = writer

@@ -263,11 +263,8 @@ impl KmsStore {
                 return Err(e.into());
             }
         };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        kms_os::set_private_path_permissions(path, 0o600)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
         let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
         let mut wtxn = db.begin_write().map_err(|e| {

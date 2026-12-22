@@ -38,11 +38,7 @@ mod tests {
     #[test]
     fn bit_flip_and_cross_key_swap_rejected() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
         let path = dir.path().join("state.redb");
         let mek = random_locked::<32>(true)?;
         let uuid = Uuid::new_v4();
@@ -117,11 +113,7 @@ mod tests {
     #[test]
     fn persistent_savepoint_rollback_and_delete() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
         let path = dir.path().join("state.redb");
         let mek = random_locked::<32>(true)?;
         let uuid = Uuid::new_v4();
@@ -164,12 +156,8 @@ mod tests {
         let src_dir = tempdir()?;
         let bak_dir = tempdir()?;
         let dst_dir = tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(bak_dir.path(), std::fs::Permissions::from_mode(0o700))?;
-            std::fs::set_permissions(dst_dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
+        kms_os::set_private_path_permissions(bak_dir.path(), 0o700)?;
+        kms_os::set_private_path_permissions(dst_dir.path(), 0o700)?;
         let db_path = src_dir.path().join("state.redb");
         let mek_path = src_dir.path().join("sealed.mek");
         let bak_path = bak_dir.path().join("kms.rkmsbak");
@@ -177,12 +165,8 @@ mod tests {
         let uuid = Uuid::new_v4();
         let fake_sealed_mek = b"RKMSSEAL-placeholder-shamir-header-bytes";
         std::fs::write(&mek_path, fake_sealed_mek)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(src_dir.path(), std::fs::Permissions::from_mode(0o700))?;
-            std::fs::set_permissions(&mek_path, std::fs::Permissions::from_mode(0o600))?;
-        }
+        kms_os::set_private_path_permissions(src_dir.path(), 0o700)?;
+        kms_os::set_private_path_permissions(&mek_path, 0o600)?;
 
         let store = KmsStore::create(
             &db_path,
@@ -224,14 +208,7 @@ mod tests {
 
         // Tamper 1 byte in backup ciphertext -> must fail into empty dir without leaving files
         let empty_tamper_dst = tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(
-                empty_tamper_dst.path(),
-                std::fs::Permissions::from_mode(0o700),
-            )?;
-        }
+        kms_os::set_private_path_permissions(empty_tamper_dst.path(), 0o700)?;
         let mut tampered = std::fs::read(&bak_path)?;
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
@@ -304,11 +281,7 @@ mod tests {
         let sign_sk = generate_signing_keypair(AlgId::MlDsa65)?;
         let pq_bak = bak_dir.path().join("pq.rkmsbak");
         let pq_dst = tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(pq_dst.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
+        kms_os::set_private_path_permissions(pq_dst.path(), 0o700)?;
         let pq_manifest = create_encrypted_backup_with_options(
             &reopened,
             &dst_dir.path().join("state.redb"),

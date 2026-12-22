@@ -182,14 +182,20 @@ pub async fn serve_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use base64::Engine;
+    #[cfg(unix)]
     use base64::engine::general_purpose::STANDARD as B64;
     use http::StatusCode;
     use http_body_util::{BodyExt, Full};
     use kms_audit::AuditWriter;
     use kms_auth::LeaseManager;
-    use kms_core::{AlgId, derive_mek_subkeys, random_locked};
-    use kms_keys::{KeyManager, KeyUsage};
+    #[cfg(unix)]
+    use kms_core::AlgId;
+    use kms_core::{derive_mek_subkeys, random_locked};
+    use kms_keys::KeyManager;
+    #[cfg(unix)]
+    use kms_keys::KeyUsage;
     use kms_policy::{PolicyDoc, PqcPreset};
     use kms_store::KmsStore;
     use std::sync::RwLock;
@@ -207,11 +213,7 @@ mod tests {
         preset: PqcPreset,
     ) -> Result<TestFixture, Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
         let db_path = dir.path().join("state.redb");
         let audit_dir = dir.path().join("audit");
         let mek = random_locked::<32>(true)?;
@@ -249,6 +251,7 @@ mod tests {
         Ok((dir, state, keys, leases))
     }
 
+    #[cfg(unix)]
     async fn call_router(
         app: &axum::Router,
         peer: PeerIdentity,
@@ -262,6 +265,7 @@ mod tests {
         oneshot_call(app, peer, method, uri, lease, step_up, body).await
     }
 
+    #[cfg(unix)]
     mod tower_service_call {
         use super::*;
 
@@ -338,11 +342,7 @@ mod tests {
     #[tokio::test]
     async fn end_to_end_uds_peer_cred_login_and_crypto() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
-        }
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
         let sock = dir.path().join("kms.sock");
         let db_path = dir.path().join("state.redb");
         let audit_dir = dir.path().join("audit");

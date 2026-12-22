@@ -18,10 +18,11 @@ use kms_auth::LeaseManager;
 use kms_core::{AlgId, derive_mek_subkeys};
 use kms_keys::KeyManager;
 use kms_os::{
-    ScrubbingJsonFormatter, SeccompPolicy, harden_process, install_seccomp_filter,
-    open_verified_private_file, open_verified_readonly_config_file, verify_private_dir_mode,
-    verify_readonly_config_dir,
+    ScrubbingJsonFormatter, harden_process, open_verified_private_file,
+    open_verified_readonly_config_file, verify_private_dir_mode, verify_readonly_config_dir,
 };
+#[cfg(unix)]
+use kms_os::{SeccompPolicy, install_seccomp_filter};
 use kms_policy::{PolicyDoc, PqcPreset, validate_policy_set};
 use kms_seal::{
     Argon2idSealProvider, Pbkdf2SealProvider, SealProvider, SealedMekFile, ShamirMetadata,
@@ -84,6 +85,7 @@ struct DaemonConfig {
     policy_dir: Option<PathBuf>,
     #[serde(default)]
     pqc_preset: PqcPreset,
+    #[cfg_attr(not(unix), allow(dead_code))]
     #[serde(default)]
     allow_root_cli: bool,
     #[serde(default)]
@@ -1164,6 +1166,9 @@ async fn run_daemon(
         if let Some(t) = mtls_task {
             t.abort();
         }
+        let _ = bg_stop_tx.send(true);
+        let _ = wd_task.await;
+        let _ = gc_task.await;
         let taken = state.unsealed.write().ok().and_then(|mut g| g.take());
         if let Some(svc) = taken {
             let k = svc.keys.clone();

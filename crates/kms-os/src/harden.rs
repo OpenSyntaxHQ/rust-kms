@@ -681,9 +681,217 @@ fn verify_windows_protected_dacl_ex(path: &Path, allow_admin_owners: bool) -> Re
     Ok(())
 }
 
+/// Applies private permissions to `path` (POSIX mode `unix_mode` on Unix; protected NTFS DACL
+/// restricted to the current process user, `SYSTEM`, and `Administrators` on Windows).
+pub fn set_private_path_permissions(path: &Path, unix_mode: u32) -> Result<(), OsError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(unix_mode)).map_err(|e| {
+            OsError::Io {
+                path: path.display().to_string(),
+                source: e,
+            }
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = unix_mode;
+        apply_windows_protected_dacl(path)
+    }
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = (path, unix_mode);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn apply_windows_protected_dacl(path: &Path) -> Result<(), OsError> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+        SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    };
+    use windows_sys::Win32::Security::{
+        ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
+        TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let meta = std::fs::symlink_metadata(path).map_err(|e| OsError::Io {
+        path: path.display().to_string(),
+        source: e,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(OsError::InsecurePermissions {
+            path: path.display().to_string(),
+            reason: "refusing to modify DACL on symlink".to_string(),
+        });
+    }
+    let is_dir = meta.is_dir();
+
+    let mut token = std::ptr::null_mut();
+    // SAFETY: `GetCurrentProcess()` returns a pseudo-handle; `token` receives our handle.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(OsError::Syscall {
+            op: "OpenProcessToken",
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    let mut needed: u32 = 0;
+    unsafe {
+        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
+    }
+    if (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        let err = std::io::Error::last_os_error();
+        unsafe { CloseHandle(token) };
+        return Err(OsError::Syscall {
+            op: "GetTokenInformation(size)",
+            source: err,
+        });
+    }
+    let words = (needed as usize)
+        .div_ceil(std::mem::size_of::<u64>())
+        .max(1);
+    let buf_bytes =
+        u32::try_from(words.saturating_mul(std::mem::size_of::<u64>())).map_err(|_| {
+            unsafe { CloseHandle(token) };
+            OsError::InvalidSize(words)
+        })?;
+    let mut token_buf = vec![0u64; words];
+    // SAFETY: `token_buf` is 8-byte aligned and holds `buf_bytes >= needed` writable bytes.
+    let tok_ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            token_buf.as_mut_ptr().cast(),
+            buf_bytes,
+            &mut needed,
+        )
+    };
+    unsafe { CloseHandle(token) };
+    if tok_ok == 0 || (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+        return Err(OsError::Syscall {
+            op: "GetTokenInformation(TokenUser)",
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    // SAFETY: `token_buf` holds initialized `TOKEN_USER`.
+    let current_user_sid = unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    if current_user_sid.is_null() || unsafe { IsValidSid(current_user_sid) } == 0 {
+        return Err(OsError::InsecurePermissions {
+            path: path.display().to_string(),
+            reason: "current process TokenUser SID is invalid".to_string(),
+        });
+    }
+
+    let mut str_sid: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `current_user_sid` was validated by `IsValidSid`; freed with `LocalFree`.
+    if unsafe { ConvertSidToStringSidW(current_user_sid, &mut str_sid) } == 0 || str_sid.is_null() {
+        return Err(OsError::Syscall {
+            op: "ConvertSidToStringSidW",
+            source: std::io::Error::last_os_error(),
+        });
+    }
+    let user_sid = unsafe {
+        let mut len = 0usize;
+        while *str_sid.add(len) != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(str_sid, len));
+        LocalFree(str_sid.cast());
+        s
+    };
+
+    let flags = if is_dir { "OICI" } else { "" };
+    let sddl = format!("D:P(A;{flags};GA;;;SY)(A;{flags};GA;;;BA)(A;{flags};GA;;;{user_sid})");
+    let wide_sddl: Vec<u16> = std::ffi::OsStr::new(&sddl)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SDDL_REVISION_1 = 1
+    // SAFETY: `wide_sddl` is NUL-terminated UTF-16; `sd` receives allocated descriptor.
+    if unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            wide_sddl.as_ptr(),
+            1,
+            &mut sd,
+            std::ptr::null_mut(),
+        )
+    } == 0
+        || sd.is_null()
+    {
+        return Err(OsError::Syscall {
+            op: "ConvertStringSecurityDescriptorToSecurityDescriptorW",
+            source: std::io::Error::last_os_error(),
+        });
+    }
+
+    let mut dacl_present: i32 = 0;
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut dacl_defaulted: i32 = 0;
+    // SAFETY: `sd` is valid until `LocalFree(sd)` below.
+    let got_dacl =
+        unsafe { GetSecurityDescriptorDacl(sd, &mut dacl_present, &mut dacl, &mut dacl_defaulted) };
+    if got_dacl == 0 || dacl_present == 0 || dacl.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe { LocalFree(sd) };
+        return Err(OsError::Syscall {
+            op: "GetSecurityDescriptorDacl",
+            source: err,
+        });
+    }
+
+    let wide_path: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `dacl` stays valid while `sd` is alive.
+    let rc = unsafe {
+        SetNamedSecurityInfoW(
+            wide_path.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { LocalFree(sd) };
+    if rc != ERROR_SUCCESS {
+        return Err(OsError::Syscall {
+            op: "SetNamedSecurityInfoW",
+            source: std::io::Error::from_raw_os_error(rc as i32),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_protected_dacl_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = std::env::temp_dir().join(format!("rust-kms-os-win-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp)?;
+        set_private_path_permissions(&tmp, 0o700)?;
+        verify_private_directory(&tmp)?;
+        let f = tmp.join("secret.key");
+        std::fs::write(&f, b"ok")?;
+        set_private_path_permissions(&f, 0o600)?;
+        verify_private_file(&f)?;
+        let _ = std::fs::remove_dir_all(&tmp);
+        Ok(())
+    }
 
     #[cfg(unix)]
     #[test]

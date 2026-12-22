@@ -11,8 +11,9 @@ pub use error::OsError;
 pub use harden::open_file_nofollow;
 pub use harden::{
     harden_process, harden_process_memory_and_dumps, open_verified_private_file,
-    open_verified_readonly_config_file, verify_private_dir_mode, verify_private_directory,
-    verify_private_file, verify_readonly_config_dir, verify_readonly_config_file,
+    open_verified_readonly_config_file, set_private_path_permissions, verify_private_dir_mode,
+    verify_private_directory, verify_private_file, verify_readonly_config_dir,
+    verify_readonly_config_file,
 };
 pub use locked_buf::{
     LockedBacking, LockedBuf, checked_max_locked_bytes, effective_max_locked_bytes, lock_stats,
