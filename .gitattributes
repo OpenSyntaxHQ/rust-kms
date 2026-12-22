@@ -1,0 +1,42 @@
+# Normalize line endings across Linux, macOS, and Windows checkouts.
+* text=auto eol=lf
+
+# Rust sources & manifests
+*.rs text eol=lf
+*.toml text eol=lf
+*.lock text eol=lf
+
+# Shell scripts, CI workflows, config, docs, systemd/rsyslog units
+*.sh text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.service text eol=lf
+*.conf.example text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+CODEOWNERS text eol=lf
+
+# Windows scripts (if added)
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary files
+*.bin binary
+*.der binary
+*.p12 binary
+*.pfx binary
+*.exe binary
+*.dll binary
+*.so binary
+*.dylib binary
+*.a binary
+*.lib binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.ico binary
+*.pdf binary
