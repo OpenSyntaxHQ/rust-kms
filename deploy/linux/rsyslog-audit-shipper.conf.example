@@ -1,0 +1,36 @@
+# Example off-host audit log shipper config (rsyslog with TLS) for rust-kms.
+# Runs as a separate dedicated user in the `kms-audit` group (read-only access to
+# /var/log/rust-kms/audit-*.ndjson — zero write access, zero access to /var/lib/rust-kms).
+#
+# Ensure your central syslog / WORM collector enforces TLS 1.3 with PQ hybrid key exchange
+# (OpenSSL >= 3.5 / X25519MLKEM768) and mutual TLS client authentication.
+
+module(load="imfile" mode="inotify")
+
+input(
+  type="imfile"
+  File="/var/log/rust-kms/audit-*.ndjson"
+  Tag="rust-kms-audit"
+  Severity="info"
+  Facility="authpriv"
+  reopenOnTruncate="off"
+  freshStartTail="off"
+)
+
+if $syslogtag == "rust-kms-audit" then {
+  action(
+    type="omfwd"
+    Target="audit-collector.internal.example"
+    Port="6514"
+    Protocol="tcp"
+    StreamDriver="gtls"
+    StreamDriverMode="1"
+    StreamDriverAuthMode="x509/name"
+    StreamDriverPermittedPeers="audit-collector.internal.example"
+    queue.type="LinkedList"
+    queue.filename="kms_audit_fwd"
+    queue.saveonshutdown="on"
+    action.resumeRetryCount="-1"
+  )
+  stop
+}

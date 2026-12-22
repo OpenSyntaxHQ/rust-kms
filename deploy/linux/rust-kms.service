@@ -1,0 +1,70 @@
+[Unit]
+Description=Proprietary Single-Server Rust KMS (Ubuntu 26.04 / systemd 259)
+After=local-fs.target rust-kms.socket
+Wants=local-fs.target
+Requires=rust-kms.socket
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=kms
+Group=kms
+SupplementaryGroups=tss kms-audit
+ExecStart=/usr/local/bin/kms-daemon --config /etc/rust-kms/config.toml
+Restart=on-failure
+RestartSec=3s
+WatchdogSec=30s
+
+# Memory & core-dump protection
+LimitCORE=0
+LimitMEMLOCK=64M
+MemoryDenyWriteExecute=yes
+
+# Filesystem & privilege sandboxing (StateDirectory guarantees /var/lib/rust-kms exists on boot)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+StateDirectory=rust-kms
+StateDirectoryMode=0700
+ReadWritePaths=/var/log/rust-kms
+UMask=0077
+# Note: /var/log/rust-kms (2750 kms:kms-audit) is intentionally NOT managed via
+# LogsDirectory= because systemd would recursively chown it and audit-*.ndjson back to
+# kms:kms on service start. Provision it via installer or tmpfiles.d:
+#   d /var/log/rust-kms 2750 kms kms-audit -
+# kms-audit explicitly fchmod(0640) on audit-*.ndjson, and the setgid bit (2750) ensures
+# audit segments inherit group kms-audit so kms-audit members can read them.
+# Note: /run/rust-kms and /run/rust-kms/kms.sock (0660 kms:kms-clients) are owned and
+# managed exclusively by rust-kms.socket. Do NOT add RuntimeDirectory=rust-kms here, or
+# systemd will recursively chown /run/rust-kms/kms.sock back to kms:kms on service start.
+# Note: When enabling `backup_dir` (required for POST /v1/backup), add:
+#   ReadWritePaths=/var/backups/rust-kms
+# and uncomment the matching backup_dir rule in AppArmor.
+
+# Device containment: NEVER set PrivateDevices=yes (hides /dev/tpmrm0 even with DeviceAllow)
+# Add AF_INET AF_INET6 below when [mtls] listen_addr (PQ mTLS) is enabled.
+RestrictAddressFamilies=AF_UNIX
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+DeviceAllow=/dev/urandom r
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+# Defense-in-depth syscall allowlist complementary to in-process x86_64 seccomp-bpf (covers aarch64 too).
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

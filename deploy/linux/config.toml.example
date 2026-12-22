@@ -1,0 +1,53 @@
+# Example rust-kms daemon configuration (Ubuntu 26.04 LTS)
+data_dir = "/var/lib/rust-kms"
+audit_dir = "/var/log/rust-kms"
+socket_path = "/run/rust-kms/kms.sock"
+policy_dir = "/etc/rust-kms/policies"
+pqc_preset = "pq-hybrid" # "pq-strict" | "pq-hybrid" | "cnsa-2.0" | "audit-warn"
+allow_root_cli = false
+# Note: enable_seccomp = true is supported on linux/x86_64 only (fails startup on aarch64 Linux).
+enable_seccomp = true
+audit_max_segment_bytes = 67108864 # 64 MiB
+audit_rotate_daily = true
+# Optional 0600 file containing 96 hex chars (48 bytes) for keyed HMAC-SHA-384 audit checkpoints
+# audit_hmac_key_file = "/etc/rust-kms/audit.hmac.key"
+# Optional 0600 file containing 96 hex chars (48 bytes) for verifying distinct-approver
+# step-up MFA attestations on POST /v1/auth/step-up (omitting keeps step-up fail-closed 503)
+# step_up_hmac_key_file = "/etc/rust-kms/step-up.hmac.key"
+backup_max_age_hours = 24
+# REQUIRED for API-triggered backups (POST /v1/backup). Must be a 0700 directory that does
+# not overlap data_dir or audit_dir. Enabling this also requires adding
+# `ReadWritePaths=/var/backups/rust-kms` to rust-kms.service and uncommenting the matching
+# `/var/backups/rust-kms/` rules in deploy/linux/apparmor/usr.local.bin.kms-daemon.
+# backup_dir = "/var/backups/rust-kms"
+
+# Unseal mode: omit for manual `kms-cli unseal` over IPC (recommended on prod without TPM),
+# or set "tpm2" on TPM-enabled hosts (ALWAYS retain offline 3-of-5 Shamir escrow!).
+# unseal_mode = "tpm2"
+# tpm_tcti = "device:/dev/tpmrm0"
+# tpm_policy_mode = "cloud-pcr-or-recovery" # "strict-pcr" | "cloud-pcr-or-recovery"
+# tpm_pcrs = [7]
+
+# Optional PQ mTLS TCP listener (disabled by default; TLS 1.3-only, X25519MLKEM768 or CNSA-2.0).
+# Enabling [mtls] also requires adding `AF_INET AF_INET6` to RestrictAddressFamilies in
+# rust-kms.service and uncommenting `network inet stream,` / `network inet6 stream,` in AppArmor.
+# [mtls]
+# listen_addr = "127.0.0.1:8443"
+# server_cert_pem = "/etc/rust-kms/tls/server.crt"
+# server_key_pem = "/etc/rust-kms/tls/server.key"
+# client_ca_pem = "/etc/rust-kms/tls/client-ca.crt"
+# cnsa2_strict = false
+
+# Optional offline backup recipient public key (Base64 raw PKCS/KEM bytes)
+# backup_recipient_alg = "MLKEM768-P256"
+# backup_recipient_pubkey_b64 = "..."
+
+[auth_bindings.unix_uids]
+# Map co-located host application OS UID -> logical principal.
+# Leave commented until set to a real service UID (UID 1001 is often a human user on Ubuntu).
+# "1001" = "svc:app-backend"
+
+[auth_bindings.mtls_spkis]
+# Map verified X.509 client certificate SPKI SHA-384 (full 96 lowercase hex chars) -> principal.
+# CN-only `mtls_cns` is deprecated and never authorizes mTLS without a pinned SPKI digest.
+# "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" = "svc:ci-signer"

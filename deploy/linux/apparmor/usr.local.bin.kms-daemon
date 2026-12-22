@@ -1,0 +1,63 @@
+# AppArmor 5.0 enforce-mode profile for rust-kms on Ubuntu 26.04 LTS
+abi <abi/5.0>,
+
+include <tunables/global>
+
+# Note: `attach_disconnected` prepends `/` to disconnected paths from private mount
+# namespaces, which can theoretically alias them onto allowed absolute rules. Verify live
+# on Ubuntu 26.04 / systemd 259 whether `attach_disconnected.path=/disconnected` (plus
+# explicit rules for any disconnected socket/cgroup path logged in dmesg) can replace it.
+profile rust-kms /usr/local/bin/kms-daemon flags=(enforce,attach_disconnected) {
+  include <abstractions/base>
+
+  # systemd Type=notify & watchdog socket (mandatory under AppArmor 5.0 enforce;
+  # file rule covers pathname /run/systemd/notify, while the unix rule covers the
+  # peer address reported by AppArmor on systemd 259 — verify live with dmesg whether
+  # `peer=(label=unconfined, addr="@/run/systemd/notify")` or pathname-only is needed).
+  @{run}/systemd/notify w,
+  unix (send, connect) type=dgram addr=none peer=(label=unconfined, addr="@/run/systemd/notify"),
+
+  # Daemon config (read-only) & Tokio/Rust runtime cgroup quota read (scoped to service slice)
+  @{PROC}/@{pid}/cgroup r,
+  /sys/fs/cgroup/cpu.max r,
+  /sys/fs/cgroup/system.slice/cpu.max r,
+  /sys/fs/cgroup/system.slice/rust-kms.service/cpu.max r,
+  /etc/rust-kms/ r,
+  /etc/rust-kms/** r,
+
+  # Encrypted redb state & sealed MEK (owner-only 0700/0600, flat directory)
+  /var/lib/rust-kms/ r,
+  /var/lib/rust-kms/* rwk,
+
+  # Fail-closed SHA-384 hash-chained audit logs (2750 dir, 0640 segments, flock lockfile)
+  /var/log/rust-kms/ r,
+  /var/log/rust-kms/* rwk,
+
+  # Optional backup_dir (REQUIRED for POST /v1/backup; must match config.toml and
+  # ReadWritePaths= in rust-kms.service). Uncomment only after creating a 0700 dir:
+  # /var/backups/rust-kms/ rw,
+  # /var/backups/rust-kms/* rwk,
+
+  # Local IPC Unix Domain Socket (pathname socket under /run/rust-kms/kms.sock)
+  # and companion flock lockfile used for stale-socket recovery without connect().
+  # `connect` is intentionally omitted since kms-transport uses flock on kms.sock.lock.
+  # Verify live on AppArmor 5.0 + rust-kms.socket whether `addr="@{run}/rust-kms/kms.sock"`
+  # accepts socket-activated/pathname fds cleanly or requires `addr=none` (see apparmor.d(5)).
+  @{run}/rust-kms/ rw,
+  @{run}/rust-kms/kms.sock rw,
+  @{run}/rust-kms/kms.sock.lock rwk,
+  unix (bind, listen, accept, send, receive, getattr, getopt, setopt, shutdown) type=stream addr=none,
+  unix (send, receive, accept) type=stream addr=none peer=(label=unconfined),
+
+  # TPM 2.0 in-kernel resource manager & RNG
+  /dev/tpmrm0 rw,
+  /dev/urandom r,
+
+  # Uncomment only when enabling optional [mtls] listen_addr (PQ mTLS TCP listener):
+  # network inet stream,
+  # network inet6 stream,
+
+  # Deny execution of arbitrary binaries & ptrace
+  deny /** x,
+  deny ptrace,
+}

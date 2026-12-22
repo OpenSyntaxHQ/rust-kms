@@ -1,0 +1,22 @@
+[Unit]
+Description=Local IPC Unix Domain Socket for rust-kms (systemd socket activation)
+Documentation=man:systemd.socket(5)
+PartOf=rust-kms.service
+
+[Socket]
+# Creates /run/rust-kms/kms.sock with exact owner/group/mode before kms-daemon starts,
+# eliminating the root ExecStartPost=+ chmod TOCTOU (A3-H1) and READY=1 race (A3-M1).
+ListenStream=/run/rust-kms/kms.sock
+SocketUser=kms
+SocketGroup=kms-clients
+SocketMode=0660
+# Keeps /run/rust-kms traversable while /run/rust-kms/kms.sock itself stays strictly
+# 0660 kms:kms-clients (non-members get EACCES on connect).
+DirectoryMode=0755
+# Note: `NonBlocking=` is not a valid [Socket] directive in systemd 259 (ignored by
+# systemd-analyze verify); kms-daemon should call `set_nonblocking(true)` on FD 3 when
+# adopting the socket-activated listener.
+RemoveOnStop=true
+
+[Install]
+WantedBy=sockets.target
