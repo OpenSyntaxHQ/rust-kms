@@ -1,0 +1,112 @@
+[workspace]
+resolver = "2"
+exclude = ["fuzz"]
+members = [
+    "crates/kms-os",
+    "crates/kms-core",
+    "crates/kms-policy",
+    "crates/kms-store",
+    "crates/kms-audit",
+    "crates/kms-seal",
+    "crates/kms-auth",
+    "crates/kms-keys",
+    "crates/kms-transport",
+    "crates/kms-sdk",
+    "bins/kms-daemon",
+    "bins/kms-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "AGPL-3.0-only"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+dbg_macro = "deny"
+
+[workspace.dependencies]
+# Internal workspace crates
+kms-os = { path = "crates/kms-os" }
+kms-core = { path = "crates/kms-core" }
+kms-policy = { path = "crates/kms-policy" }
+kms-store = { path = "crates/kms-store" }
+kms-audit = { path = "crates/kms-audit" }
+kms-seal = { path = "crates/kms-seal" }
+kms-auth = { path = "crates/kms-auth" }
+kms-keys = { path = "crates/kms-keys" }
+kms-transport = { path = "crates/kms-transport" }
+kms-sdk = { path = "crates/kms-sdk" }
+
+# Core crypto & PQ TLS (FIPS 140-3 v4 path via aws-lc-fips-sys >= 0.14.6)
+aws-lc-rs = { version = "1.20.0", default-features = false, features = ["alloc"] }
+rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std"] }
+rustls-pki-types = "1.16.0"
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
+
+# Pure-Rust embedded ACID storage
+redb = "5.0.1"
+
+# Memory safety, secret sharing & KDF
+zeroize = { version = "1.9.2", features = ["derive"] }
+vsss-rs = { version = "6.0.1", default-features = false, features = ["alloc", "zeroize"] }
+rand_core = "0.10.1"
+subtle = "2.6.1"
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
+
+# Async, HTTP/IPC framing, serialization, CLI & observability
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "net", "sync", "time", "signal", "macros", "io-util"] }
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "query", "tokio"] }
+hyper = { version = "1.13.1", features = ["http1", "http2", "server", "client"] }
+hyper-util = { version = "0.1.22", features = ["tokio", "server-auto", "service"] }
+http = "1.6.0"
+http-body-util = "0.1.5"
+bytes = "1.12.2"
+dashmap = "6.2.1"
+base64 = "0.23.1"
+hex = "0.4.3"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+toml = "1.2.3"
+thiserror = "2.0.21"
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["json", "env-filter"] }
+clap = { version = "4.6.10", features = ["derive"] }
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+
+# Platform FFI, service integration & Linux TPM 2.0
+libc = "0.2.192"
+sd-notify = "0.5.0"
+windows-service = "0.8.1"
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_Storage_FileSystem",
+] }
+tss-esapi = "7.7.0"
+
+# Testing & X.509 certificate parsing
+x509-parser = "0.18.1"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "crypto"] }
+tempfile = "3.27.0"
+proptest = "1.12.0"
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+# Hold `strip` until CMVP #5596 Security Policy confirms symbol-stripping impact on FIPS integrity.
+[profile.release]
+lto = "thin"
+codegen-units = 1
