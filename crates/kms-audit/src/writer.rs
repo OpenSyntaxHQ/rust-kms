@@ -54,21 +54,42 @@ struct WriteReq {
     reply: oneshot::Sender<Result<(u64, String), AuditError>>,
 }
 
+struct AuditWriterInner {
+    tx: Option<mpsc::Sender<WriteReq>>,
+    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+impl Drop for AuditWriterInner {
+    fn drop(&mut self) {
+        // Close the channel sender before joining so the writer thread drains any queued
+        // writes, exits cleanly, and releases `_lock_file` before the caller proceeds.
+        let _ = self.tx.take();
+        if let Ok(mut guard) = self.thread.lock()
+            && let Some(h) = guard.take()
+        {
+            let _ = h.join();
+        }
+    }
+}
+
 /// Handle to the single serialized `AuditWriter` actor (cloneable across async handlers).
 ///
 /// Coalesces queued events into group-committed `write_all` + `file.sync_data()` (`fdatasync`)
 /// batches so concurrent callers share a single fsync while strictly preserving fail-closed
-/// durability and hash-chain ordering.
+/// durability and hash-chain ordering. Dropping the last clone closes the queue and joins the
+/// background writer thread so the directory lock is released synchronously.
 #[derive(Clone)]
 pub struct AuditWriter {
-    tx: mpsc::Sender<WriteReq>,
-    thread: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
+    inner: Arc<AuditWriterInner>,
 }
 
 impl std::fmt::Debug for AuditWriter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuditWriter")
-            .field("capacity", &self.tx.max_capacity())
+            .field(
+                "capacity",
+                &self.inner.tx.as_ref().map_or(0, mpsc::Sender::max_capacity),
+            )
             .finish()
     }
 }
@@ -186,14 +207,17 @@ impl AuditWriter {
             })?;
 
         Ok(Self {
-            tx,
-            thread: Arc::new(Mutex::new(Some(handle))),
+            inner: Arc::new(AuditWriterInner {
+                tx: Some(tx),
+                thread: Mutex::new(Some(handle)),
+            }),
         })
     }
 
-    /// Joins the background writer thread after all cloned `AuditWriter` handles are dropped.
+    /// Joins the background writer thread after all senders have closed.
+    /// Dropping the last `AuditWriter` clone also closes the channel and joins automatically.
     pub fn join_writer(&self) {
-        if let Ok(mut guard) = self.thread.lock()
+        if let Ok(mut guard) = self.inner.thread.lock()
             && let Some(h) = guard.take()
         {
             let _ = h.join();
@@ -216,13 +240,13 @@ impl AuditWriter {
             });
         }
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(WriteReq {
-                event,
-                reply: reply_tx,
-            })
-            .await
-            .map_err(|_| AuditError::ChannelClosed)?;
+        let tx = self.inner.tx.as_ref().ok_or(AuditError::ChannelClosed)?;
+        tx.send(WriteReq {
+            event,
+            reply: reply_tx,
+        })
+        .await
+        .map_err(|_| AuditError::ChannelClosed)?;
         reply_rx.await.map_err(|_| AuditError::ChannelClosed)?
     }
 
