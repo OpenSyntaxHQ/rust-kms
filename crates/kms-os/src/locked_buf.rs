@@ -456,7 +456,7 @@ impl<const N: usize> LockedBuf<N> {
 
     #[cfg(target_os = "windows")]
     fn allocate(_prefer_secret_mem: bool) -> Result<Self, OsError> {
-        use windows_sys::Win32::System::Diagnostics::Debug::WerRegisterExcludedMemoryBlock;
+        use windows_sys::Win32::System::ErrorReporting::WerRegisterExcludedMemoryBlock;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
             VirtualLock, VirtualUnlock,
@@ -558,7 +558,7 @@ impl<const N: usize> Drop for LockedBuf<N> {
 
         #[cfg(target_os = "windows")]
         unsafe {
-            use windows_sys::Win32::System::Diagnostics::Debug::WerUnregisterExcludedMemoryBlock;
+            use windows_sys::Win32::System::ErrorReporting::WerUnregisterExcludedMemoryBlock;
             use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree, VirtualUnlock};
             let raw = self.ptr.as_ptr().cast::<core::ffi::c_void>();
             let _ = WerUnregisterExcludedMemoryBlock(raw);
