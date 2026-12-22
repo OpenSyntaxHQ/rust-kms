@@ -1,0 +1,34 @@
+[package]
+name = "kms-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+fips = ["kms-core/fips", "kms-seal/fips"]
+tpm2 = ["kms-seal/tpm2"]
+
+[dependencies]
+kms-sdk.workspace = true
+kms-policy.workspace = true
+kms-audit.workspace = true
+kms-core.workspace = true
+kms-seal.workspace = true
+kms-store.workspace = true
+kms-os.workspace = true
+clap.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+base64.workspace = true
+hex.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+thiserror.workspace = true
