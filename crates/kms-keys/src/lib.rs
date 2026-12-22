@@ -1,0 +1,2537 @@
+//! Key hierarchy, immediate ACID version state machine, aliases, reverse usage index, and verified rotation.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use dashmap::DashMap;
+use kms_core::{
+    AlgId, CoreError, EncryptionContext, KmsEnvelopeV1, StoredKemSecret, StoredSigningSecret,
+    ct_eq, fill_random, generate_kem_keypair, generate_signing_keypair, hkdf_sha384_derive,
+    hmac_sha384, hmac_sha384_verify, hmac_sha512, hmac_sha512_verify, hpke_open_secret,
+    kem_decapsulate_secret, kem_encapsulate_public, open_aes128_legacy_envelope,
+    open_direct_envelope, seal_aes128_legacy_envelope, seal_direct_envelope, sha384, sign_message,
+    sp800_108_counter_kdf_sha384, spki_sha384_hex, verify_signature,
+};
+use kms_policy::{AlgCheck, CryptoOpKind, PqcPreset, evaluate_algorithm, validate_resource_path};
+use kms_store::store::xor_digest_into;
+use kms_store::{
+    KmsStore, StoreError, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_USAGE_INDEX, encode_usage_key,
+    encode_uuid_version_key,
+};
+use redb::{Durability, ReadableDatabase, ReadableTable};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+/// Default scheduled soft-deletion window (14 days, allowed 7..=30 days).
+pub const DEFAULT_DELETION_WINDOW_SECS: u64 = 14 * 24 * 3600;
+pub const MIN_DELETION_WINDOW_SECS: u64 = 7 * 24 * 3600;
+pub const MAX_DELETION_WINDOW_SECS: u64 = 30 * 24 * 3600;
+/// Default cooldown blocking deletion of recently used keys (7 days).
+pub const DEFAULT_USAGE_COOLDOWN_SECS: u64 = 7 * 24 * 3600;
+/// Default sliding-window rate limit for `ca-signing` and `release-signing` keys.
+pub const DEFAULT_SIGNING_RATE_LIMIT: usize = 10;
+/// Default sliding-window duration for `ca-signing` and `release-signing` rate limiting.
+pub const DEFAULT_SIGNING_RATE_WINDOW_SECS: u64 = 60;
+/// Maximum cached `KeyRecord` / alias entries held in memory (invalidated on every write).
+const MAX_KEY_CACHE_ENTRIES: usize = 4_096;
+/// Maximum un-flushed `(key_uuid, version, principal)` deltas before collapsing into overflow.
+const MAX_PENDING_USAGE_DELTAS: usize = 10_000;
+
+/// KDF algorithm selector for `POST /v1/derive-key` (`COMP-08`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DeriveKdf {
+    #[default]
+    HkdfSha384,
+    #[serde(alias = "sp800-108r1", alias = "SP800-108r1")]
+    Sp800108CounterSha384,
+}
+
+fn preset_to_u8(p: PqcPreset) -> u8 {
+    match p {
+        PqcPreset::PqStrict => 0,
+        PqcPreset::PqHybrid => 1,
+        PqcPreset::Cnsa2 => 2,
+        PqcPreset::AuditWarn => 3,
+    }
+}
+
+fn preset_from_u8(v: u8) -> PqcPreset {
+    match v {
+        0 => PqcPreset::PqStrict,
+        1 => PqcPreset::PqHybrid,
+        3 => PqcPreset::AuditWarn,
+        _ => PqcPreset::Cnsa2,
+    }
+}
+
+/// Strict key-version lifecycle states committed in single ACID `redb` transactions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum KeyVersionState {
+    Creating,
+    Enabled,
+    RetiredDecryptOnly,
+    Disabled,
+    PendingDeletion,
+    Destroyed,
+}
+
+impl KeyVersionState {
+    pub fn can_transition_to(self, next: Self) -> bool {
+        matches!(
+            (self, next),
+            (Self::Creating, Self::Enabled | Self::Destroyed)
+                | (Self::Enabled, Self::RetiredDecryptOnly | Self::Disabled)
+                | (Self::RetiredDecryptOnly, Self::Enabled | Self::Disabled)
+                | (
+                    Self::Disabled,
+                    Self::Enabled | Self::RetiredDecryptOnly | Self::PendingDeletion
+                )
+                | (Self::PendingDeletion, Self::Disabled | Self::Destroyed)
+        )
+    }
+
+    pub fn allows_encrypt_or_sign(self) -> bool {
+        self == Self::Enabled
+    }
+
+    pub fn allows_decrypt_or_verify(self) -> bool {
+        matches!(self, Self::Enabled | Self::RetiredDecryptOnly)
+    }
+}
+
+/// Logical key usage profile enforcing creation & runtime constraints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeyUsage {
+    EncryptDecrypt,
+    Kem,
+    SignVerify,
+    Mac,
+    CaSigning,
+    ReleaseSigning,
+}
+
+/// Stored metadata for a logical KMS key (`T_KEYS`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyRecord {
+    pub key_uuid: Uuid,
+    pub alias: String,
+    pub alg_id: AlgId,
+    pub usage: KeyUsage,
+    pub active_version: u32,
+    pub created_at_unix: u64,
+    pub step_up_required: bool,
+    pub versions: Vec<KeyVersionMeta>,
+}
+
+/// Lightweight key metadata summary (loaded from `T_KEYS` without touching secret material).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeySummary {
+    pub key_uuid: Uuid,
+    pub alias: String,
+    pub alg_id: AlgId,
+    pub usage: KeyUsage,
+    pub active_version: u32,
+    pub step_up_required: bool,
+}
+
+/// Per-version metadata embedded inside [`KeyRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyVersionMeta {
+    pub version: u32,
+    pub state: KeyVersionState,
+    pub created_at_unix: u64,
+    pub deletion_deadline_unix: Option<u64>,
+    pub public_key_spki_sha384: Option<String>,
+}
+
+/// Secret material persisted encrypted inside `T_KEY_VERSIONS`.
+#[derive(Serialize, Deserialize)]
+enum KeyMaterialPayload {
+    Symmetric(#[serde(with = "kms_core::serde_zeroizing")] Zeroizing<Vec<u8>>),
+    Kem(StoredKemSecret),
+    Signing(StoredSigningSecret),
+    Mac(#[serde(with = "kms_core::serde_zeroizing")] Zeroizing<Vec<u8>>),
+}
+
+impl std::fmt::Debug for KeyMaterialPayload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyMaterialPayload([REDACTED])")
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct KeyVersionRecord {
+    alg_id: AlgId,
+    material: KeyMaterialPayload,
+    /// Stored historical canary blob (for `rotate --verify-roundtrip`).
+    canary_blob: Vec<u8>,
+    /// SHA-384 digest of canary plaintext.
+    #[serde(with = "kms_core::serde_zeroizing::bytes48")]
+    canary_digest: [u8; 48],
+    public_key: Option<Vec<u8>>,
+}
+
+/// Reverse usage index record (`T_USAGE_INDEX`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UsageEntry {
+    pub key_uuid: Uuid,
+    pub version: u32,
+    pub principal: String,
+    pub op_count: u64,
+    pub last_used_unix: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+struct UsageDelta {
+    ops: u64,
+    last_used_unix: u64,
+}
+
+/// Returned public-key descriptor (never contains private material).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicKeyInfo {
+    pub key_uuid: Uuid,
+    pub alias: String,
+    pub version: u32,
+    pub alg_id: AlgId,
+    pub public_key: Vec<u8>,
+    pub spki_sha384: String,
+}
+
+/// Outcome tuple aliases for concise clippy-clean signatures.
+pub type EncapOutput = (Vec<u8>, kms_os::LockedBuf<32>, u32, Option<&'static str>);
+pub type SignOutput = (Vec<u8>, u32, KeyRecord, Option<&'static str>);
+pub type MacOutput = (Vec<u8>, u32, Option<&'static str>);
+pub type DecryptOutput = (Zeroizing<Vec<u8>>, KeyRecord, Option<&'static str>);
+pub type DataKeyOutput = (Zeroizing<[u8; 32]>, KmsEnvelopeV1, Option<&'static str>);
+pub type DeriveOutput = (Zeroizing<Vec<u8>>, u32, Option<&'static str>);
+pub type ReEncryptCheckedOutput = (
+    KeyRecord,
+    KmsEnvelopeV1,
+    Option<&'static str>,
+    Option<&'static str>,
+);
+
+/// Errors returned by key lifecycle and crypto dispatch operations.
+#[derive(Debug, Error)]
+pub enum KeyError {
+    #[error("key `{0}` not found")]
+    NotFound(String),
+
+    #[error("key alias `{0}` already exists")]
+    AlreadyExists(String),
+
+    #[error("invalid key path: {0}")]
+    InvalidPath(String),
+
+    #[error("invalid key state transition from {from:?} to {to:?}")]
+    InvalidTransition {
+        from: KeyVersionState,
+        to: KeyVersionState,
+    },
+
+    #[error("key version {version} is in state {state:?} and refuses `{op}`")]
+    StateDenied {
+        version: u32,
+        state: KeyVersionState,
+        op: &'static str,
+    },
+
+    #[error(
+        "cannot transition active version `{alias}:v{version}` to {target:?} without explicit allow_active override"
+    )]
+    ActiveVersionDenied {
+        alias: String,
+        version: u32,
+        target: KeyVersionState,
+    },
+
+    #[error("key `{0}` is in active use within cooldown window; pass force_with_approval")]
+    KeyInActiveUse(String),
+
+    #[error("key `{alias}:v{version}` deletion window is still active until unix {deadline_unix}")]
+    DeletionWindowActive {
+        alias: String,
+        version: u32,
+        deadline_unix: u64,
+    },
+
+    #[error(
+        "deletion_window_secs {0} is outside allowed range {MIN_DELETION_WINDOW_SECS}..={MAX_DELETION_WINDOW_SECS}"
+    )]
+    InvalidDeletionWindow(u64),
+
+    #[error("rate limit exceeded for key `{alias}` ({limit} ops per {window_secs}s)")]
+    RateLimited {
+        alias: String,
+        limit: usize,
+        window_secs: u64,
+    },
+
+    #[error("policy preset denied algorithm: {0}")]
+    PqcDenied(String),
+
+    #[error("invalid usage profile for algorithm: {0}")]
+    UsageMismatch(String),
+
+    #[error("rotation verification failed: {0}")]
+    RotationVerifyFailed(String),
+
+    #[error("crypto error: {0}")]
+    Crypto(#[from] CoreError),
+
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+
+    #[error("redb error: {0}")]
+    Redb(String),
+}
+
+fn checked_key_32(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>, KeyError> {
+    if raw.len() != 32 {
+        return Err(KeyError::Crypto(CoreError::InvalidLength {
+            expected: 32,
+            got: raw.len(),
+        }));
+    }
+    let mut key = Zeroizing::new([0u8; 32]);
+    key.copy_from_slice(raw);
+    Ok(key)
+}
+
+fn checked_key_16(raw: &[u8]) -> Result<Zeroizing<[u8; 16]>, KeyError> {
+    if raw.len() != 16 {
+        return Err(KeyError::Crypto(CoreError::InvalidLength {
+            expected: 16,
+            got: raw.len(),
+        }));
+    }
+    let mut key = Zeroizing::new([0u8; 16]);
+    key.copy_from_slice(raw);
+    Ok(key)
+}
+
+fn canary_bound_message(key_uuid: Uuid, version: u32, nonce_msg: &[u8]) -> Vec<u8> {
+    let mut buf = Vec::with_capacity(16 + 4 + nonce_msg.len());
+    buf.extend_from_slice(key_uuid.as_bytes());
+    buf.extend_from_slice(&version.to_be_bytes());
+    buf.extend_from_slice(nonce_msg);
+    buf
+}
+
+/// Key manager coordinating `redb` ACID lifecycle, PQC presets, usage deltas, rate limiting, and rotation.
+#[derive(Debug)]
+pub struct KeyManager {
+    store: Arc<KmsStore>,
+    preset: AtomicU8,
+    usage_deltas: DashMap<(Uuid, u32, String), UsageDelta>,
+    /// Serializes `flush_usage_deltas` callers to prevent double-counting while `record_usage` stays lock-free.
+    flush_guard: Mutex<()>,
+    /// Monotonic sliding-window timestamps for `ca-signing` and `release-signing` keys.
+    signing_rate_windows: DashMap<Uuid, VecDeque<Instant>>,
+    /// Bounded read-through caches invalidated synchronously on every key mutation.
+    key_cache: DashMap<Uuid, KeyRecord>,
+    alias_cache: DashMap<String, Uuid>,
+    usage_cooldown_secs: u64,
+}
+
+impl KeyManager {
+    pub fn new(store: Arc<KmsStore>, preset: PqcPreset) -> Self {
+        Self {
+            store,
+            preset: AtomicU8::new(preset_to_u8(preset)),
+            usage_deltas: DashMap::new(),
+            flush_guard: Mutex::new(()),
+            signing_rate_windows: DashMap::new(),
+            key_cache: DashMap::new(),
+            alias_cache: DashMap::new(),
+            usage_cooldown_secs: DEFAULT_USAGE_COOLDOWN_SECS,
+        }
+    }
+
+    pub fn with_usage_cooldown(mut self, secs: u64) -> Self {
+        self.usage_cooldown_secs = secs;
+        self
+    }
+
+    pub fn pqc_preset(&self) -> PqcPreset {
+        preset_from_u8(self.preset.load(Ordering::Acquire))
+    }
+
+    pub fn set_pqc_preset(&self, preset: PqcPreset) {
+        self.preset.store(preset_to_u8(preset), Ordering::Release);
+    }
+
+    fn cache_key_record(&self, rec: &KeyRecord) {
+        if self.key_cache.len() >= MAX_KEY_CACHE_ENTRIES
+            && !self.key_cache.contains_key(&rec.key_uuid)
+        {
+            self.key_cache.clear();
+        }
+        self.key_cache.insert(rec.key_uuid, rec.clone());
+        if self.alias_cache.len() >= MAX_KEY_CACHE_ENTRIES
+            && !self.alias_cache.contains_key(&rec.alias)
+        {
+            self.alias_cache.clear();
+        }
+        self.alias_cache.insert(rec.alias.clone(), rec.key_uuid);
+    }
+
+    fn check_alg_policy(
+        &self,
+        alg_id: AlgId,
+        op: CryptoOpKind,
+    ) -> Result<Option<&'static str>, KeyError> {
+        match evaluate_algorithm(self.pqc_preset(), alg_id.as_str(), op) {
+            AlgCheck::Allow => Ok(None),
+            AlgCheck::AllowWithWarning(w) => Ok(Some(w)),
+            AlgCheck::Deny(msg) => Err(KeyError::PqcDenied(msg)),
+        }
+    }
+
+    /// Checks whether a signing rate-limit slot is currently available without consuming one.
+    pub fn check_signing_rate_limit_available(&self, summary: &KeySummary) -> Result<(), KeyError> {
+        if !matches!(
+            summary.usage,
+            KeyUsage::CaSigning | KeyUsage::ReleaseSigning
+        ) {
+            return Ok(());
+        }
+        let window_dur = Duration::from_secs(DEFAULT_SIGNING_RATE_WINDOW_SECS);
+        let now = Instant::now();
+        if let Some(window) = self.signing_rate_windows.get(&summary.key_uuid) {
+            let live = window
+                .iter()
+                .filter(|&&ts| now.saturating_duration_since(ts) < window_dur)
+                .count();
+            if live >= DEFAULT_SIGNING_RATE_LIMIT {
+                return Err(KeyError::RateLimited {
+                    alias: summary.alias.clone(),
+                    limit: DEFAULT_SIGNING_RATE_LIMIT,
+                    window_secs: DEFAULT_SIGNING_RATE_WINDOW_SECS,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Atomically reserves a monotonic signing rate-limit slot returning the reservation token.
+    /// Pair with [`Self::release_signing_rate_limit_slot`] when step-up/decode/signing fails so
+    /// concurrent requests cannot burn step-up tokens or waste slots.
+    pub fn reserve_signing_rate_limit_slot(
+        &self,
+        summary: &KeySummary,
+    ) -> Result<Option<Instant>, KeyError> {
+        if !matches!(
+            summary.usage,
+            KeyUsage::CaSigning | KeyUsage::ReleaseSigning
+        ) {
+            return Ok(None);
+        }
+        let window_dur = Duration::from_secs(DEFAULT_SIGNING_RATE_WINDOW_SECS);
+        let now = Instant::now();
+        let mut window = self
+            .signing_rate_windows
+            .entry(summary.key_uuid)
+            .or_default();
+        while window
+            .front()
+            .is_some_and(|&ts| now.saturating_duration_since(ts) >= window_dur)
+        {
+            window.pop_front();
+        }
+        if window.len() >= DEFAULT_SIGNING_RATE_LIMIT {
+            return Err(KeyError::RateLimited {
+                alias: summary.alias.clone(),
+                limit: DEFAULT_SIGNING_RATE_LIMIT,
+                window_secs: DEFAULT_SIGNING_RATE_WINDOW_SECS,
+            });
+        }
+        window.push_back(now);
+        Ok(Some(now))
+    }
+
+    /// Releases a previously reserved signing rate-limit slot on request failure.
+    pub fn release_signing_rate_limit_slot(&self, key_uuid: Uuid, reserved_ts: Instant) {
+        if let Some(mut window) = self.signing_rate_windows.get_mut(&key_uuid)
+            && let Some(pos) = window.iter().rposition(|&ts| ts == reserved_ts)
+        {
+            let _ = window.remove(pos);
+        }
+    }
+
+    fn record_usage(&self, key_uuid: Uuid, version: u32, principal: &str) {
+        let now = kms_os::unix_now_secs();
+        let key_principal = if self.usage_deltas.len() >= MAX_PENDING_USAGE_DELTAS
+            && !self
+                .usage_deltas
+                .contains_key(&(key_uuid, version, principal.to_string()))
+        {
+            "__overflow__"
+        } else {
+            principal
+        };
+        let mut entry = self
+            .usage_deltas
+            .entry((key_uuid, version, key_principal.to_string()))
+            .or_default();
+        entry.ops = entry.ops.saturating_add(1);
+        entry.last_used_unix = entry.last_used_unix.max(now);
+    }
+
+    /// Flushes coalesced in-memory usage deltas into `redb` `T_USAGE_INDEX` in one write txn.
+    ///
+    /// Snapshots pending deltas before committing and only subtracts the committed counts after
+    /// `wtxn.commit()` succeeds so concurrent increments and failed commits never lose data.
+    pub fn flush_usage_deltas(&self) -> Result<usize, KeyError> {
+        let _guard = self
+            .flush_guard
+            .lock()
+            .map_err(|_| KeyError::Redb("usage flush mutex poisoned".to_string()))?;
+        let snapshot: Vec<((Uuid, u32, String), UsageDelta)> = self
+            .usage_deltas
+            .iter()
+            .map(|r| (r.key().clone(), r.value().clone()))
+            .filter(|(_, d)| d.ops > 0)
+            .collect();
+        if snapshot.is_empty() {
+            return Ok(0);
+        }
+
+        let mut wtxn = self
+            .store
+            .db()
+            .begin_write()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        wtxn.set_durability(Durability::Immediate)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        {
+            let mut tbl = wtxn
+                .open_table(T_USAGE_INDEX)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            for ((uuid, version, principal), delta) in &snapshot {
+                let enc_key = encode_usage_key(uuid.as_bytes(), *version, principal);
+                let mut current = UsageEntry {
+                    key_uuid: *uuid,
+                    version: *version,
+                    principal: principal.clone(),
+                    op_count: 0,
+                    last_used_unix: 0,
+                };
+                if let Some(existing) = tbl
+                    .get((uuid.as_bytes(), *version, principal.as_str()))
+                    .map_err(|e| KeyError::Redb(e.to_string()))?
+                {
+                    let pt = self
+                        .store
+                        .open_value("usage_index", &enc_key, existing.value())?;
+                    current = serde_json::from_slice::<UsageEntry>(pt.as_slice())?;
+                }
+                current.op_count = current.op_count.saturating_add(delta.ops);
+                current.last_used_unix = current.last_used_unix.max(delta.last_used_unix);
+                let pt = serde_json::to_vec(&current)?;
+                let blob = self.store.seal_value("usage_index", &enc_key, &pt)?;
+                tbl.insert(
+                    (uuid.as_bytes(), *version, principal.as_str()),
+                    blob.as_slice(),
+                )
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            }
+            self.store.persist_epoch_in_txn(&wtxn)?;
+        }
+        wtxn.commit().map_err(|e| KeyError::Redb(e.to_string()))?;
+
+        // Subtract only the exact committed delta; retain any concurrent increments.
+        for (k, flushed) in &snapshot {
+            self.usage_deltas.remove_if_mut(k, |_, cur| {
+                cur.ops = cur.ops.saturating_sub(flushed.ops);
+                cur.ops == 0
+            });
+        }
+        Ok(snapshot.len())
+    }
+
+    /// Generates a new versioned key material record + synthetic canary bound to `(key_uuid, version)`.
+    fn generate_version_record(
+        alg_id: AlgId,
+        key_uuid: Uuid,
+        version: u32,
+    ) -> Result<(KeyVersionRecord, Option<String>), KeyError> {
+        let mut canary = Zeroizing::new([0u8; 32]);
+        fill_random(canary.as_mut())?;
+        let canary_digest = sha384(canary.as_slice());
+
+        let (material, canary_blob, public_key, fp) = match alg_id {
+            AlgId::Aes256Gcm => {
+                let mut raw = Zeroizing::new([0u8; 32]);
+                fill_random(raw.as_mut())?;
+                let env = seal_direct_envelope(
+                    &raw,
+                    key_uuid,
+                    version,
+                    canary.as_slice(),
+                    &EncryptionContext::new().insert("__canary__", "1"),
+                )?;
+                (
+                    KeyMaterialPayload::Symmetric(Zeroizing::new(raw.to_vec())),
+                    env.encode()?,
+                    None,
+                    None,
+                )
+            }
+            AlgId::Aes128GcmLegacy => {
+                let mut raw = Zeroizing::new([0u8; 16]);
+                fill_random(raw.as_mut())?;
+                let env = seal_aes128_legacy_envelope(
+                    &raw,
+                    key_uuid,
+                    version,
+                    canary.as_slice(),
+                    &EncryptionContext::new().insert("__canary__", "1"),
+                )?;
+                (
+                    KeyMaterialPayload::Symmetric(Zeroizing::new(raw.to_vec())),
+                    env.encode()?,
+                    None,
+                    None,
+                )
+            }
+            a if a.is_kem() => {
+                let kem_sk = generate_kem_keypair(a)?;
+                let pk = kem_sk.public_key_bytes();
+                let fp = spki_sha384_hex(&pk);
+                let env = kms_core::hpke_seal_to_public(
+                    a,
+                    &pk,
+                    key_uuid,
+                    version,
+                    canary.as_slice(),
+                    &EncryptionContext::new().insert("__canary__", "1"),
+                    None,
+                )?;
+                (
+                    KeyMaterialPayload::Kem(kem_sk),
+                    env.encode()?,
+                    Some(pk),
+                    Some(fp),
+                )
+            }
+            a if a.is_signature() => {
+                let sig_sk = generate_signing_keypair(a)?;
+                let pk = sig_sk.public_key.clone();
+                let fp = spki_sha384_hex(&pk);
+                let bound = canary_bound_message(key_uuid, version, canary.as_slice());
+                let sig = sign_message(&sig_sk, &bound)?;
+                let mut bundle = Vec::with_capacity(32 + sig.len());
+                bundle.extend_from_slice(canary.as_slice());
+                bundle.extend_from_slice(&sig);
+                (
+                    KeyMaterialPayload::Signing(sig_sk),
+                    bundle,
+                    Some(pk),
+                    Some(fp),
+                )
+            }
+            AlgId::HmacSha384 | AlgId::HmacSha512 => {
+                let mut raw = Zeroizing::new([0u8; 48]);
+                fill_random(raw.as_mut())?;
+                let bound = canary_bound_message(key_uuid, version, canary.as_slice());
+                let tag = if alg_id == AlgId::HmacSha384 {
+                    hmac_sha384(raw.as_slice(), &bound).to_vec()
+                } else {
+                    hmac_sha512(raw.as_slice(), &bound).to_vec()
+                };
+                let mut bundle = Vec::with_capacity(32 + tag.len());
+                bundle.extend_from_slice(canary.as_slice());
+                bundle.extend_from_slice(&tag);
+                (
+                    KeyMaterialPayload::Mac(Zeroizing::new(raw.to_vec())),
+                    bundle,
+                    None,
+                    None,
+                )
+            }
+            other => {
+                return Err(KeyError::UsageMismatch(format!(
+                    "unsupported algorithm {other:?}"
+                )));
+            }
+        };
+
+        Ok((
+            KeyVersionRecord {
+                alg_id,
+                material,
+                canary_blob,
+                canary_digest,
+                public_key,
+            },
+            fp,
+        ))
+    }
+
+    fn verify_version_canary(
+        ver: &KeyVersionRecord,
+        key_uuid: Uuid,
+        version: u32,
+    ) -> Result<(), KeyError> {
+        match &ver.material {
+            KeyMaterialPayload::Symmetric(raw) if ver.alg_id == AlgId::Aes256Gcm => {
+                let key = checked_key_32(raw.as_slice())?;
+                let env = KmsEnvelopeV1::decode(&ver.canary_blob)?;
+                if env.key_uuid != key_uuid || env.key_version != version {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "symmetric canary identity mismatch".into(),
+                    ));
+                }
+                let pt = open_direct_envelope(
+                    &key,
+                    &env,
+                    &EncryptionContext::new().insert("__canary__", "1"),
+                )?;
+                if !ct_eq(&sha384(pt.as_slice()), &ver.canary_digest) {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "symmetric canary mismatch".into(),
+                    ));
+                }
+                Ok(())
+            }
+            KeyMaterialPayload::Kem(kem_sk) => {
+                let env = KmsEnvelopeV1::decode(&ver.canary_blob)?;
+                if env.key_uuid != key_uuid || env.key_version != version {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "KEM canary identity mismatch".into(),
+                    ));
+                }
+                let pt = hpke_open_secret(
+                    kem_sk,
+                    &env,
+                    &EncryptionContext::new().insert("__canary__", "1"),
+                    None,
+                )?;
+                if !ct_eq(&sha384(pt.as_slice()), &ver.canary_digest) {
+                    return Err(KeyError::RotationVerifyFailed("KEM canary mismatch".into()));
+                }
+                Ok(())
+            }
+            KeyMaterialPayload::Signing(sig_sk) => {
+                if ver.canary_blob.len() < 32 {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "truncated sig canary".into(),
+                    ));
+                }
+                let (msg, sig) = ver.canary_blob.split_at(32);
+                let bound = canary_bound_message(key_uuid, version, msg);
+                if !ct_eq(&sha384(msg), &ver.canary_digest)
+                    || !verify_signature(ver.alg_id, &sig_sk.public_key, &bound, sig)?
+                {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "signing canary mismatch".into(),
+                    ));
+                }
+                Ok(())
+            }
+            KeyMaterialPayload::Mac(raw) => {
+                if ver.canary_blob.len() < 32 {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "truncated mac canary".into(),
+                    ));
+                }
+                let (msg, tag) = ver.canary_blob.split_at(32);
+                let bound = canary_bound_message(key_uuid, version, msg);
+                if !ct_eq(&sha384(msg), &ver.canary_digest) {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "mac canary digest mismatch".into(),
+                    ));
+                }
+                if ver.alg_id == AlgId::HmacSha384 {
+                    hmac_sha384_verify(raw.as_slice(), &bound, tag)?;
+                } else {
+                    hmac_sha512_verify(raw.as_slice(), &bound, tag)?;
+                }
+                Ok(())
+            }
+            KeyMaterialPayload::Symmetric(raw) if ver.alg_id == AlgId::Aes128GcmLegacy => {
+                let key = checked_key_16(raw.as_slice())?;
+                let env = KmsEnvelopeV1::decode(&ver.canary_blob)?;
+                if env.key_uuid != key_uuid || env.key_version != version {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "legacy symmetric canary identity mismatch".into(),
+                    ));
+                }
+                let pt = open_aes128_legacy_envelope(
+                    &key,
+                    &env,
+                    &EncryptionContext::new().insert("__canary__", "1"),
+                )?;
+                if !ct_eq(&sha384(pt.as_slice()), &ver.canary_digest) {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "legacy symmetric canary mismatch".into(),
+                    ));
+                }
+                Ok(())
+            }
+            KeyMaterialPayload::Symmetric(_) => Err(KeyError::UsageMismatch(format!(
+                "unsupported symmetric algorithm {:?}",
+                ver.alg_id
+            ))),
+        }
+    }
+
+    fn validate_usage_profile(alg_id: AlgId, usage: KeyUsage) -> Result<bool, KeyError> {
+        match usage {
+            KeyUsage::EncryptDecrypt if alg_id.is_symmetric() => Ok(false),
+            KeyUsage::Kem if alg_id.is_kem() => Ok(false),
+            KeyUsage::SignVerify if alg_id.is_signature() => Ok(false),
+            KeyUsage::Mac if alg_id.is_mac() => Ok(false),
+            KeyUsage::CaSigning | KeyUsage::ReleaseSigning => {
+                if !matches!(alg_id, AlgId::MlDsa65 | AlgId::MlDsa87) {
+                    return Err(KeyError::UsageMismatch(
+                        "ca-signing / release-signing require ML-DSA-65 or ML-DSA-87".into(),
+                    ));
+                }
+                Ok(true) // always enforces step-up MFA
+            }
+            _ => Err(KeyError::UsageMismatch(format!(
+                "algorithm {alg_id:?} incompatible with usage {usage:?}"
+            ))),
+        }
+    }
+
+    /// Creates version 1 of a new KMS key under a validated canonical path alias.
+    pub fn create_key(
+        &self,
+        alias: &str,
+        alg_id: AlgId,
+        usage: KeyUsage,
+    ) -> Result<KeyRecord, KeyError> {
+        let (rec, _warn) = self.create_key_with_warning(alias, alg_id, usage)?;
+        Ok(rec)
+    }
+
+    /// Creates version 1 of a new KMS key and surfaces any PQC preset audit warning.
+    pub fn create_key_with_warning(
+        &self,
+        alias: &str,
+        alg_id: AlgId,
+        usage: KeyUsage,
+    ) -> Result<(KeyRecord, Option<&'static str>), KeyError> {
+        validate_resource_path(alias).map_err(|e| KeyError::InvalidPath(e.to_string()))?;
+        let step_up_required = Self::validate_usage_profile(alg_id, usage)?;
+        let warn = self.check_alg_policy(alg_id, CryptoOpKind::CreateKey)?;
+
+        // Fast pre-check before expensive key generation; authoritative check runs inside `wtxn`.
+        if self.resolve_alias_opt(alias)?.is_some() {
+            return Err(KeyError::AlreadyExists(alias.to_string()));
+        }
+
+        let uuid = Uuid::new_v4();
+        let (ver_rec, fp) = Self::generate_version_record(alg_id, uuid, 1)?;
+        Self::verify_version_canary(&ver_rec, uuid, 1)?;
+
+        let now = kms_os::unix_now_secs();
+        let key_rec = KeyRecord {
+            key_uuid: uuid,
+            alias: alias.to_string(),
+            alg_id,
+            usage,
+            active_version: 1,
+            created_at_unix: now,
+            step_up_required,
+            versions: vec![KeyVersionMeta {
+                version: 1,
+                state: KeyVersionState::Enabled,
+                created_at_unix: now,
+                deletion_deadline_unix: None,
+                public_key_spki_sha384: fp,
+            }],
+        };
+
+        let key_pt = serde_json::to_vec(&key_rec)?;
+        let ver_pt = Zeroizing::new(serde_json::to_vec(&ver_rec)?);
+        let key_blob = self.store.seal_value("keys", uuid.as_bytes(), &key_pt)?;
+        let ver_key = encode_uuid_version_key(uuid.as_bytes(), 1);
+        let ver_blob = self
+            .store
+            .seal_value("key_versions", &ver_key, ver_pt.as_slice())?;
+        let alias_blob = self
+            .store
+            .seal_value("aliases", alias.as_bytes(), uuid.as_bytes())?;
+
+        let mut wtxn = self
+            .store
+            .db()
+            .begin_write()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        wtxn.set_durability(Durability::Immediate)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let mut delta = [0u8; 48];
+        {
+            let mut t_aliases = wtxn
+                .open_table(T_ALIASES)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            if t_aliases
+                .get(alias)
+                .map_err(|e| KeyError::Redb(e.to_string()))?
+                .is_some()
+            {
+                return Err(KeyError::AlreadyExists(alias.to_string()));
+            }
+            let mut t_keys = wtxn
+                .open_table(T_KEYS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let mut t_vers = wtxn
+                .open_table(T_KEY_VERSIONS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            t_keys
+                .insert(uuid.as_bytes(), key_blob.as_slice())
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            t_vers
+                .insert((uuid.as_bytes(), 1u32), ver_blob.as_slice())
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            t_aliases
+                .insert(alias, alias_blob.as_slice())
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            xor_digest_into(
+                &mut delta,
+                &self.store.row_mac("keys", uuid.as_bytes(), &key_blob),
+            );
+            xor_digest_into(
+                &mut delta,
+                &self.store.row_mac("key_versions", &ver_key, &ver_blob),
+            );
+            xor_digest_into(
+                &mut delta,
+                &self.store.row_mac("aliases", alias.as_bytes(), &alias_blob),
+            );
+        }
+        self.store.commit_write_txn(wtxn, Some(delta))?;
+        self.cache_key_record(&key_rec);
+        Ok((key_rec, warn))
+    }
+
+    fn resolve_alias_opt(&self, alias: &str) -> Result<Option<Uuid>, KeyError> {
+        if let Some(u) = self.alias_cache.get(alias).map(|r| *r.value()) {
+            return Ok(Some(u));
+        }
+        let rtxn = self
+            .store
+            .db()
+            .begin_read()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let t = rtxn
+            .open_table(T_ALIASES)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        match t.get(alias).map_err(|e| KeyError::Redb(e.to_string()))? {
+            Some(v) => {
+                let pt = self
+                    .store
+                    .open_value("aliases", alias.as_bytes(), v.value())?;
+                let bytes: [u8; 16] = pt
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| KeyError::NotFound(alias.to_string()))?;
+                let uuid = Uuid::from_bytes(bytes);
+                if self.alias_cache.len() >= MAX_KEY_CACHE_ENTRIES {
+                    self.alias_cache.clear();
+                }
+                self.alias_cache.insert(alias.to_string(), uuid);
+                Ok(Some(uuid))
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// Resolves either a UUID string or canonical human alias into its [`KeyRecord`].
+    pub fn get_key_by_ref(&self, key_ref: &str) -> Result<KeyRecord, KeyError> {
+        let uuid = if let Ok(u) = Uuid::parse_str(key_ref) {
+            u
+        } else {
+            self.resolve_alias_opt(key_ref)?
+                .ok_or_else(|| KeyError::NotFound(key_ref.to_string()))?
+        };
+        self.get_key_by_uuid(uuid)
+    }
+
+    /// Returns alias, step-up requirement, and usage metadata without loading secret key bytes.
+    pub fn get_key_summary(&self, key_ref: &str) -> Result<KeySummary, KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        Ok(KeySummary {
+            key_uuid: rec.key_uuid,
+            alias: rec.alias,
+            alg_id: rec.alg_id,
+            usage: rec.usage,
+            active_version: rec.active_version,
+            step_up_required: rec.step_up_required,
+        })
+    }
+
+    pub fn get_key_by_uuid(&self, uuid: Uuid) -> Result<KeyRecord, KeyError> {
+        if let Some(rec) = self.key_cache.get(&uuid).map(|r| r.value().clone()) {
+            return Ok(rec);
+        }
+        let rtxn = self
+            .store
+            .db()
+            .begin_read()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let t = rtxn
+            .open_table(T_KEYS)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let v = t
+            .get(uuid.as_bytes())
+            .map_err(|e| KeyError::Redb(e.to_string()))?
+            .ok_or_else(|| KeyError::NotFound(uuid.to_string()))?;
+        let pt = self.store.open_value("keys", uuid.as_bytes(), v.value())?;
+        let rec: KeyRecord = serde_json::from_slice(pt.as_slice())?;
+        self.cache_key_record(&rec);
+        Ok(rec)
+    }
+
+    fn load_version(&self, uuid: Uuid, version: u32) -> Result<KeyVersionRecord, KeyError> {
+        let rtxn = self
+            .store
+            .db()
+            .begin_read()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let t = rtxn
+            .open_table(T_KEY_VERSIONS)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let v = t
+            .get((uuid.as_bytes(), version))
+            .map_err(|e| KeyError::Redb(e.to_string()))?
+            .ok_or_else(|| KeyError::NotFound(format!("{uuid}:v{version}")))?;
+        let enc_key = encode_uuid_version_key(uuid.as_bytes(), version);
+        let pt = self.store.open_value("key_versions", &enc_key, v.value())?;
+        Ok(serde_json::from_slice(pt.as_slice())?)
+    }
+
+    fn version_state(rec: &KeyRecord, version: u32) -> Result<KeyVersionState, KeyError> {
+        rec.versions
+            .iter()
+            .find(|v| v.version == version)
+            .map(|v| v.state)
+            .ok_or_else(|| KeyError::NotFound(format!("{}:v{version}", rec.alias)))
+    }
+
+    /// Fast searchable inventory over keys (`kms key list`).
+    pub fn list_keys(&self, search: Option<&str>) -> Result<Vec<KeyRecord>, KeyError> {
+        let rtxn = self
+            .store
+            .db()
+            .begin_read()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let t = rtxn
+            .open_table(T_KEYS)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let mut out: Vec<KeyRecord> = Vec::new();
+        for item in t.iter().map_err(|e| KeyError::Redb(e.to_string()))? {
+            let (k, v) = item.map_err(|e| KeyError::Redb(e.to_string()))?;
+            let pt = self.store.open_value("keys", k.value(), v.value())?;
+            let rec: KeyRecord = serde_json::from_slice(pt.as_slice())?;
+            if search.is_none_or(|s| rec.alias.contains(s)) {
+                out.push(rec);
+            }
+        }
+        out.sort_by(|a, b| a.alias.cmp(&b.alias));
+        Ok(out)
+    }
+
+    /// Returns persisted + un-flushed reverse usage stats for `key_ref` without forcing an
+    /// `fdatasync` flush on a read-only GET (`PERF-07`).
+    pub fn get_usage(&self, key_ref: &str) -> Result<Vec<UsageEntry>, KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let mut merged: BTreeMap<(u32, String), UsageEntry> = BTreeMap::new();
+        {
+            let rtxn = self
+                .store
+                .db()
+                .begin_read()
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let t = rtxn
+                .open_table(T_USAGE_INDEX)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let start = (rec.key_uuid.as_bytes(), 0u32, "");
+            let end = (rec.key_uuid.as_bytes(), u32::MAX, "\u{10ffff}");
+            for item in t
+                .range(start..=end)
+                .map_err(|e| KeyError::Redb(e.to_string()))?
+            {
+                let (k, v) = item.map_err(|e| KeyError::Redb(e.to_string()))?;
+                let (uuid_bytes, version, principal) = k.value();
+                let enc_key = encode_usage_key(uuid_bytes, version, principal);
+                let pt = self.store.open_value("usage_index", &enc_key, v.value())?;
+                let entry: UsageEntry = serde_json::from_slice(pt.as_slice())?;
+                merged.insert((entry.version, entry.principal.clone()), entry);
+            }
+        }
+        for r in self.usage_deltas.iter() {
+            let (u, ver, prin) = r.key();
+            if *u == rec.key_uuid && r.value().ops > 0 {
+                let d = r.value();
+                let entry = merged
+                    .entry((*ver, prin.clone()))
+                    .or_insert_with(|| UsageEntry {
+                        key_uuid: rec.key_uuid,
+                        version: *ver,
+                        principal: prin.clone(),
+                        op_count: 0,
+                        last_used_unix: 0,
+                    });
+                entry.op_count = entry.op_count.saturating_add(d.ops);
+                entry.last_used_unix = entry.last_used_unix.max(d.last_used_unix);
+            }
+        }
+        Ok(merged.into_values().collect())
+    }
+
+    /// Canary-verified zero-downtime key rotation (`v -> RetiredDecryptOnly`, `v+1 -> Enabled`).
+    pub fn rotate_key_verified(&self, key_ref: &str) -> Result<(KeyRecord, u32, u32), KeyError> {
+        let (rec, old_ver, new_ver, _warn) =
+            self.rotate_key_verified_with_options(key_ref, None)?;
+        Ok((rec, old_ver, new_ver))
+    }
+
+    /// Canary-verified rotation with optional `sample_ciphertext` roundtrip check and PQC warning.
+    ///
+    /// Reloads [`KeyRecord`] inside the `redb` write transaction and asserts
+    /// `active_version == expected_old_ver && state == Enabled` before committing cutover.
+    pub fn rotate_key_verified_with_options(
+        &self,
+        key_ref: &str,
+        sample_ciphertext: Option<&[u8]>,
+    ) -> Result<(KeyRecord, u32, u32, Option<&'static str>), KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::CreateKey)?;
+        let expected_old_ver = rec.active_version;
+        let old_state = Self::version_state(&rec, expected_old_ver)?;
+        if old_state != KeyVersionState::Enabled {
+            return Err(KeyError::StateDenied {
+                version: expected_old_ver,
+                state: old_state,
+                op: "rotate",
+            });
+        }
+
+        // 1. Verify historical canary (and optional caller sample ciphertext) for old active version.
+        let old_ver_rec = self.load_version(rec.key_uuid, expected_old_ver)?;
+        Self::verify_version_canary(&old_ver_rec, rec.key_uuid, expected_old_ver).map_err(|e| {
+            KeyError::RotationVerifyFailed(format!(
+                "historical v{expected_old_ver} canary failed: {e}"
+            ))
+        })?;
+        if let Some(sample_bytes) = sample_ciphertext {
+            let env = KmsEnvelopeV1::decode(sample_bytes).map_err(|e| {
+                KeyError::RotationVerifyFailed(format!("sample ciphertext decode failed: {e}"))
+            })?;
+            if env.key_uuid != rec.key_uuid || env.key_version != expected_old_ver {
+                return Err(KeyError::RotationVerifyFailed(
+                    "sample ciphertext does not match active key version".into(),
+                ));
+            }
+            let empty_ctx = EncryptionContext::new();
+            match &old_ver_rec.material {
+                KeyMaterialPayload::Symmetric(raw) if old_ver_rec.alg_id == AlgId::Aes256Gcm => {
+                    let key = checked_key_32(raw.as_slice())?;
+                    let _ = open_direct_envelope(&key, &env, &empty_ctx).map_err(|e| {
+                        KeyError::RotationVerifyFailed(format!(
+                            "sample ciphertext open failed: {e}"
+                        ))
+                    })?;
+                }
+                KeyMaterialPayload::Symmetric(raw)
+                    if old_ver_rec.alg_id == AlgId::Aes128GcmLegacy =>
+                {
+                    let key = checked_key_16(raw.as_slice())?;
+                    let _ = open_aes128_legacy_envelope(&key, &env, &empty_ctx).map_err(|e| {
+                        KeyError::RotationVerifyFailed(format!(
+                            "legacy sample ciphertext open failed: {e}"
+                        ))
+                    })?;
+                }
+                KeyMaterialPayload::Kem(kem_sk) => {
+                    let _ = hpke_open_secret(kem_sk, &env, &empty_ctx, None).map_err(|e| {
+                        KeyError::RotationVerifyFailed(format!(
+                            "sample ciphertext HPKE open failed: {e}"
+                        ))
+                    })?;
+                }
+                _ => {
+                    return Err(KeyError::RotationVerifyFailed(
+                        "sample ciphertext verification only supported for encrypt/KEM keys".into(),
+                    ));
+                }
+            }
+        }
+
+        // 2. Generate and verify new version `v + 1` with overflow guard.
+        let new_ver = expected_old_ver
+            .checked_add(1)
+            .ok_or_else(|| KeyError::RotationVerifyFailed("key version overflow".into()))?;
+        let (new_ver_rec, fp) = Self::generate_version_record(rec.alg_id, rec.key_uuid, new_ver)?;
+        Self::verify_version_canary(&new_ver_rec, rec.key_uuid, new_ver).map_err(|e| {
+            KeyError::RotationVerifyFailed(format!("new v{new_ver} canary failed: {e}"))
+        })?;
+
+        let ver_pt = Zeroizing::new(serde_json::to_vec(&new_ver_rec)?);
+        let ver_key = encode_uuid_version_key(rec.key_uuid.as_bytes(), new_ver);
+        let ver_blob = self
+            .store
+            .seal_value("key_versions", &ver_key, ver_pt.as_slice())?;
+
+        // 3. Atomic single-transaction cutover with live reload to close TOCTOU races.
+        let mut wtxn = self
+            .store
+            .db()
+            .begin_write()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        wtxn.set_durability(Durability::Immediate)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let mut delta = [0u8; 48];
+        let updated_rec = {
+            let mut t_keys = wtxn
+                .open_table(T_KEYS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let existing_blob = t_keys
+                .get(rec.key_uuid.as_bytes())
+                .map_err(|e| KeyError::Redb(e.to_string()))?
+                .ok_or_else(|| KeyError::NotFound(rec.key_uuid.to_string()))?;
+            let old_key_mac =
+                self.store
+                    .row_mac("keys", rec.key_uuid.as_bytes(), existing_blob.value());
+            let existing_pt =
+                self.store
+                    .open_value("keys", rec.key_uuid.as_bytes(), existing_blob.value())?;
+            drop(existing_blob);
+            let mut live_rec: KeyRecord = serde_json::from_slice(existing_pt.as_slice())?;
+            if live_rec.active_version != expected_old_ver {
+                return Err(KeyError::RotationVerifyFailed(format!(
+                    "concurrent rotation detected: expected v{expected_old_ver}, found v{}",
+                    live_rec.active_version
+                )));
+            }
+            let live_state = Self::version_state(&live_rec, expected_old_ver)?;
+            if live_state != KeyVersionState::Enabled {
+                return Err(KeyError::StateDenied {
+                    version: expected_old_ver,
+                    state: live_state,
+                    op: "rotate",
+                });
+            }
+            for v in &mut live_rec.versions {
+                if v.version == expected_old_ver {
+                    v.state = KeyVersionState::RetiredDecryptOnly;
+                }
+            }
+            live_rec.active_version = new_ver;
+            live_rec.versions.push(KeyVersionMeta {
+                version: new_ver,
+                state: KeyVersionState::Enabled,
+                created_at_unix: kms_os::unix_now_secs(),
+                deletion_deadline_unix: None,
+                public_key_spki_sha384: fp,
+            });
+            let key_pt = serde_json::to_vec(&live_rec)?;
+            let key_blob = self
+                .store
+                .seal_value("keys", live_rec.key_uuid.as_bytes(), &key_pt)?;
+            let mut t_vers = wtxn
+                .open_table(T_KEY_VERSIONS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            t_keys
+                .insert(live_rec.key_uuid.as_bytes(), key_blob.as_slice())
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            t_vers
+                .insert((live_rec.key_uuid.as_bytes(), new_ver), ver_blob.as_slice())
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            xor_digest_into(&mut delta, &old_key_mac);
+            xor_digest_into(
+                &mut delta,
+                &self
+                    .store
+                    .row_mac("keys", live_rec.key_uuid.as_bytes(), &key_blob),
+            );
+            xor_digest_into(
+                &mut delta,
+                &self.store.row_mac("key_versions", &ver_key, &ver_blob),
+            );
+            live_rec
+        };
+        self.store.commit_write_txn(wtxn, Some(delta))?;
+        self.cache_key_record(&updated_rec);
+        Ok((updated_rec, expected_old_ver, new_ver, warn))
+    }
+
+    /// Transitions a key version atomically in one ACID `redb` transaction (0 ms propagation lag).
+    pub fn transition_version(
+        &self,
+        key_ref: &str,
+        version: u32,
+        target: KeyVersionState,
+        deletion_window_secs: Option<u64>,
+        force_with_approval: bool,
+    ) -> Result<KeyRecord, KeyError> {
+        self.transition_version_with_options(
+            key_ref,
+            version,
+            target,
+            deletion_window_secs,
+            force_with_approval,
+            false,
+            false,
+        )
+    }
+
+    /// Transitions a key version with explicit emergency flags for `allow_active` and
+    /// `emergency_destroy` (bypassing `deletion_deadline_unix`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn transition_version_with_options(
+        &self,
+        key_ref: &str,
+        version: u32,
+        target: KeyVersionState,
+        deletion_window_secs: Option<u64>,
+        force_with_approval: bool,
+        allow_active: bool,
+        emergency_destroy: bool,
+    ) -> Result<KeyRecord, KeyError> {
+        if target == KeyVersionState::PendingDeletion
+            && let Some(win) = deletion_window_secs
+            && !(MIN_DELETION_WINDOW_SECS..=MAX_DELETION_WINDOW_SECS).contains(&win)
+        {
+            return Err(KeyError::InvalidDeletionWindow(win));
+        }
+
+        let initial_rec = self.get_key_by_ref(key_ref)?;
+        if target == KeyVersionState::PendingDeletion && !force_with_approval {
+            // Flush pending usage deltas before starting `wtxn` (avoids nested write txns in redb).
+            let _ = self.flush_usage_deltas()?;
+        }
+
+        let now = kms_os::unix_now_secs();
+        let mut wtxn = self
+            .store
+            .db()
+            .begin_write()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        wtxn.set_durability(Durability::Immediate)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let mut delta = [0u8; 48];
+        let updated_rec = {
+            if target == KeyVersionState::PendingDeletion && !force_with_approval {
+                // Also inspect in-memory deltas recorded between flush_usage_deltas() and wtxn.
+                let in_mem_recent = self.usage_deltas.iter().any(|r| {
+                    let (u, v, _) = r.key();
+                    *u == initial_rec.key_uuid
+                        && *v == version
+                        && r.value().ops > 0
+                        && now.saturating_sub(r.value().last_used_unix) < self.usage_cooldown_secs
+                });
+                if in_mem_recent {
+                    return Err(KeyError::KeyInActiveUse(format!(
+                        "{}:v{version}",
+                        initial_rec.alias
+                    )));
+                }
+                let t_usage = wtxn
+                    .open_table(T_USAGE_INDEX)
+                    .map_err(|e| KeyError::Redb(e.to_string()))?;
+                let start = (initial_rec.key_uuid.as_bytes(), version, "");
+                let end = (initial_rec.key_uuid.as_bytes(), version, "\u{10ffff}");
+                for item in t_usage
+                    .range(start..=end)
+                    .map_err(|e| KeyError::Redb(e.to_string()))?
+                {
+                    let (k, v) = item.map_err(|e| KeyError::Redb(e.to_string()))?;
+                    let (uuid_bytes, ver, principal) = k.value();
+                    let enc_key = encode_usage_key(uuid_bytes, ver, principal);
+                    let pt = self.store.open_value("usage_index", &enc_key, v.value())?;
+                    let entry: UsageEntry = serde_json::from_slice(pt.as_slice())?;
+                    if now.saturating_sub(entry.last_used_unix) < self.usage_cooldown_secs {
+                        return Err(KeyError::KeyInActiveUse(format!(
+                            "{}:v{version}",
+                            initial_rec.alias
+                        )));
+                    }
+                }
+            }
+
+            let mut t_keys = wtxn
+                .open_table(T_KEYS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let existing_blob = t_keys
+                .get(initial_rec.key_uuid.as_bytes())
+                .map_err(|e| KeyError::Redb(e.to_string()))?
+                .ok_or_else(|| KeyError::NotFound(initial_rec.key_uuid.to_string()))?;
+            let old_key_mac = self.store.row_mac(
+                "keys",
+                initial_rec.key_uuid.as_bytes(),
+                existing_blob.value(),
+            );
+            let existing_pt = self.store.open_value(
+                "keys",
+                initial_rec.key_uuid.as_bytes(),
+                existing_blob.value(),
+            )?;
+            drop(existing_blob);
+            let mut rec: KeyRecord = serde_json::from_slice(existing_pt.as_slice())?;
+
+            if version == rec.active_version
+                && matches!(
+                    target,
+                    KeyVersionState::RetiredDecryptOnly
+                        | KeyVersionState::Disabled
+                        | KeyVersionState::PendingDeletion
+                        | KeyVersionState::Destroyed
+                )
+                && !allow_active
+            {
+                return Err(KeyError::ActiveVersionDenied {
+                    alias: rec.alias.clone(),
+                    version,
+                    target,
+                });
+            }
+
+            let alias = rec.alias.clone();
+            let vmeta = rec
+                .versions
+                .iter_mut()
+                .find(|v| v.version == version)
+                .ok_or_else(|| KeyError::NotFound(format!("{alias}:v{version}")))?;
+            if !vmeta.state.can_transition_to(target) {
+                return Err(KeyError::InvalidTransition {
+                    from: vmeta.state,
+                    to: target,
+                });
+            }
+            if vmeta.state == KeyVersionState::PendingDeletion
+                && target == KeyVersionState::Destroyed
+                && !emergency_destroy
+            {
+                let deadline = vmeta.deletion_deadline_unix.unwrap_or(u64::MAX);
+                if now < deadline {
+                    return Err(KeyError::DeletionWindowActive {
+                        alias,
+                        version,
+                        deadline_unix: deadline,
+                    });
+                }
+            }
+            vmeta.state = target;
+            if target == KeyVersionState::PendingDeletion {
+                let win = deletion_window_secs.unwrap_or(DEFAULT_DELETION_WINDOW_SECS);
+                vmeta.deletion_deadline_unix = Some(now.saturating_add(win));
+            } else {
+                vmeta.deletion_deadline_unix = None;
+            }
+
+            let key_pt = serde_json::to_vec(&rec)?;
+            let key_blob = self
+                .store
+                .seal_value("keys", rec.key_uuid.as_bytes(), &key_pt)?;
+            t_keys
+                .insert(rec.key_uuid.as_bytes(), key_blob.as_slice())
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            xor_digest_into(&mut delta, &old_key_mac);
+            xor_digest_into(
+                &mut delta,
+                &self
+                    .store
+                    .row_mac("keys", rec.key_uuid.as_bytes(), &key_blob),
+            );
+            if target == KeyVersionState::Destroyed {
+                let mut t_vers = wtxn
+                    .open_table(T_KEY_VERSIONS)
+                    .map_err(|e| KeyError::Redb(e.to_string()))?;
+                if let Some(prev_v) = t_vers
+                    .remove((rec.key_uuid.as_bytes(), version))
+                    .map_err(|e| KeyError::Redb(e.to_string()))?
+                {
+                    let ek = encode_uuid_version_key(rec.key_uuid.as_bytes(), version);
+                    xor_digest_into(
+                        &mut delta,
+                        &self.store.row_mac("key_versions", &ek, prev_v.value()),
+                    );
+                }
+            }
+            rec
+        };
+        self.store.commit_write_txn(wtxn, Some(delta))?;
+        self.cache_key_record(&updated_rec);
+        Ok(updated_rec)
+    }
+
+    /// Checks for expired `PendingDeletion` versions via a cheap MVCC read first (skipping write
+    /// txns when idle) and also prunes stale monotonic signing rate-limit windows (`PERF-07`/`08`).
+    pub fn purge_expired_deletions(&self) -> Result<usize, KeyError> {
+        let now = kms_os::unix_now_secs();
+        let mono_now = Instant::now();
+        let window_dur = Duration::from_secs(DEFAULT_SIGNING_RATE_WINDOW_SECS);
+        self.signing_rate_windows.retain(|_, w| {
+            while w
+                .front()
+                .is_some_and(|&ts| mono_now.saturating_duration_since(ts) >= window_dur)
+            {
+                w.pop_front();
+            }
+            !w.is_empty()
+        });
+
+        let has_expired = {
+            let rtxn = self
+                .store
+                .db()
+                .begin_read()
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let t_keys = rtxn
+                .open_table(T_KEYS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let mut found = false;
+            for item in t_keys.iter().map_err(|e| KeyError::Redb(e.to_string()))? {
+                let (k, v) = item.map_err(|e| KeyError::Redb(e.to_string()))?;
+                let pt = self.store.open_value("keys", k.value(), v.value())?;
+                let rec: KeyRecord = serde_json::from_slice(pt.as_slice())?;
+                if rec.versions.iter().any(|vm| {
+                    vm.state == KeyVersionState::PendingDeletion
+                        && vm.deletion_deadline_unix.is_some_and(|d| now >= d)
+                }) {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        };
+        if !has_expired {
+            return Ok(0);
+        }
+
+        let mut wtxn = self
+            .store
+            .db()
+            .begin_write()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+        wtxn.set_durability(Durability::Immediate)
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
+
+        type PurgeUpdate = ([u8; 16], [u8; 48], Vec<u8>, KeyRecord, Vec<u32>);
+        let mut purged: usize = 0;
+        let mut updates: Vec<PurgeUpdate> = Vec::new();
+        {
+            let t_keys = wtxn
+                .open_table(T_KEYS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            for item in t_keys.iter().map_err(|e| KeyError::Redb(e.to_string()))? {
+                let (k, v) = item.map_err(|e| KeyError::Redb(e.to_string()))?;
+                let uuid_bytes: [u8; 16] = *k.value();
+                let old_mac = self.store.row_mac("keys", &uuid_bytes, v.value());
+                let pt = self.store.open_value("keys", &uuid_bytes, v.value())?;
+                let mut rec: KeyRecord = serde_json::from_slice(pt.as_slice())?;
+                let mut wiped_vers: Vec<u32> = Vec::new();
+                for vmeta in &mut rec.versions {
+                    if vmeta.state == KeyVersionState::PendingDeletion
+                        && vmeta.deletion_deadline_unix.is_some_and(|d| now >= d)
+                    {
+                        vmeta.state = KeyVersionState::Destroyed;
+                        vmeta.deletion_deadline_unix = None;
+                        wiped_vers.push(vmeta.version);
+                    }
+                }
+                if !wiped_vers.is_empty() {
+                    purged = purged.saturating_add(wiped_vers.len());
+                    let key_pt = serde_json::to_vec(&rec)?;
+                    let key_blob = self.store.seal_value("keys", &uuid_bytes, &key_pt)?;
+                    updates.push((uuid_bytes, old_mac, key_blob, rec, wiped_vers));
+                }
+            }
+        }
+
+        if updates.is_empty() {
+            return Ok(0);
+        }
+
+        let mut delta = [0u8; 48];
+        {
+            let mut t_keys = wtxn
+                .open_table(T_KEYS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let mut t_vers = wtxn
+                .open_table(T_KEY_VERSIONS)
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            for (uuid_bytes, old_mac, key_blob, _, wiped_vers) in &updates {
+                t_keys
+                    .insert(uuid_bytes, key_blob.as_slice())
+                    .map_err(|e| KeyError::Redb(e.to_string()))?;
+                xor_digest_into(&mut delta, old_mac);
+                xor_digest_into(
+                    &mut delta,
+                    &self.store.row_mac("keys", uuid_bytes, key_blob),
+                );
+                for ver in wiped_vers {
+                    if let Some(prev_v) = t_vers
+                        .remove((uuid_bytes, *ver))
+                        .map_err(|e| KeyError::Redb(e.to_string()))?
+                    {
+                        let ek = encode_uuid_version_key(uuid_bytes, *ver);
+                        xor_digest_into(
+                            &mut delta,
+                            &self.store.row_mac("key_versions", &ek, prev_v.value()),
+                        );
+                    }
+                }
+            }
+        }
+        self.store.commit_write_txn(wtxn, Some(delta))?;
+        for (_, _, _, rec, _) in &updates {
+            self.cache_key_record(rec);
+        }
+        Ok(purged)
+    }
+
+    pub fn get_public_key(
+        &self,
+        key_ref: &str,
+        version: Option<u32>,
+    ) -> Result<PublicKeyInfo, KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let ver = version.unwrap_or(rec.active_version);
+        let vr = self.load_version(rec.key_uuid, ver)?;
+        let pk = vr
+            .public_key
+            .ok_or_else(|| KeyError::UsageMismatch("symmetric key has no public key".into()))?;
+        let spki = spki_sha384_hex(&pk);
+        Ok(PublicKeyInfo {
+            key_uuid: rec.key_uuid,
+            alias: rec.alias,
+            version: ver,
+            alg_id: rec.alg_id,
+            public_key: pk,
+            spki_sha384: spki,
+        })
+    }
+
+    pub fn encrypt(
+        &self,
+        key_ref: &str,
+        plaintext: &[u8],
+        ctx: &EncryptionContext,
+        principal: &str,
+    ) -> Result<(KmsEnvelopeV1, Option<&'static str>), KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
+        let st = Self::version_state(&rec, rec.active_version)?;
+        if !st.allows_encrypt_or_sign() {
+            return Err(KeyError::StateDenied {
+                version: rec.active_version,
+                state: st,
+                op: "encrypt",
+            });
+        }
+        let vr = self.load_version(rec.key_uuid, rec.active_version)?;
+        let env = match vr.material {
+            KeyMaterialPayload::Symmetric(r) if rec.alg_id == AlgId::Aes256Gcm => {
+                let key = checked_key_32(r.as_slice())?;
+                seal_direct_envelope(&key, rec.key_uuid, rec.active_version, plaintext, ctx)?
+            }
+            KeyMaterialPayload::Symmetric(r) if rec.alg_id == AlgId::Aes128GcmLegacy => {
+                let key = checked_key_16(r.as_slice())?;
+                seal_aes128_legacy_envelope(&key, rec.key_uuid, rec.active_version, plaintext, ctx)?
+            }
+            _ => {
+                return Err(KeyError::UsageMismatch(
+                    "encrypt requires AES-256-GCM or AES-128-GCM key".into(),
+                ));
+            }
+        };
+        self.record_usage(rec.key_uuid, rec.active_version, principal);
+        Ok((env, warn))
+    }
+
+    fn decrypt_inner(
+        &self,
+        env: &KmsEnvelopeV1,
+        ctx: &EncryptionContext,
+        principal: &str,
+        allow_hpke: bool,
+        record_now: bool,
+    ) -> Result<DecryptOutput, KeyError> {
+        let rec = self.get_key_by_uuid(env.key_uuid)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
+        let st = Self::version_state(&rec, env.key_version)?;
+        if !st.allows_decrypt_or_verify() {
+            return Err(KeyError::StateDenied {
+                version: env.key_version,
+                state: st,
+                op: "decrypt",
+            });
+        }
+        let vr = self.load_version(rec.key_uuid, env.key_version)?;
+        let pt = match vr.material {
+            KeyMaterialPayload::Symmetric(r) if rec.alg_id == AlgId::Aes256Gcm => {
+                let key = checked_key_32(r.as_slice())?;
+                open_direct_envelope(&key, env, ctx)?
+            }
+            KeyMaterialPayload::Symmetric(r) if rec.alg_id == AlgId::Aes128GcmLegacy => {
+                let key = checked_key_16(r.as_slice())?;
+                open_aes128_legacy_envelope(&key, env, ctx)?
+            }
+            KeyMaterialPayload::Kem(kem_sk) if allow_hpke => {
+                hpke_open_secret(&kem_sk, env, ctx, None)?
+            }
+            KeyMaterialPayload::Kem(_) => {
+                return Err(KeyError::UsageMismatch(
+                    "HPKE envelope requires kms:HpkeOpen (POST /v1/hpke-open)".into(),
+                ));
+            }
+            _ => {
+                return Err(KeyError::UsageMismatch(
+                    "key does not support decrypt".into(),
+                ));
+            }
+        };
+        if record_now {
+            self.record_usage(rec.key_uuid, env.key_version, principal);
+        }
+        Ok((pt, rec, warn))
+    }
+
+    pub fn decrypt(
+        &self,
+        env: &KmsEnvelopeV1,
+        ctx: &EncryptionContext,
+        principal: &str,
+    ) -> Result<DecryptOutput, KeyError> {
+        self.decrypt_inner(env, ctx, principal, true, true)
+    }
+
+    /// Symmetric-only decrypt enforcing `SEC-03` (blocks HPKE envelopes from bypassing `kms:HpkeOpen`).
+    pub fn decrypt_symmetric_only(
+        &self,
+        env: &KmsEnvelopeV1,
+        ctx: &EncryptionContext,
+        principal: &str,
+    ) -> Result<DecryptOutput, KeyError> {
+        self.decrypt_inner(env, ctx, principal, false, true)
+    }
+
+    /// Opens an HPKE-sealed envelope (optionally with an RFC 9180 PSK `(psk, psk_id)`).
+    pub fn hpke_open(
+        &self,
+        env: &KmsEnvelopeV1,
+        ctx: &EncryptionContext,
+        psk: Option<(&[u8], &[u8])>,
+        principal: &str,
+    ) -> Result<DecryptOutput, KeyError> {
+        let rec = self.get_key_by_uuid(env.key_uuid)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
+        let st = Self::version_state(&rec, env.key_version)?;
+        if !st.allows_decrypt_or_verify() {
+            return Err(KeyError::StateDenied {
+                version: env.key_version,
+                state: st,
+                op: "hpke_open",
+            });
+        }
+        let vr = self.load_version(rec.key_uuid, env.key_version)?;
+        let pt = match vr.material {
+            KeyMaterialPayload::Kem(kem_sk) => hpke_open_secret(&kem_sk, env, ctx, psk)?,
+            _ => {
+                return Err(KeyError::UsageMismatch(
+                    "hpke_open requires a KEM key".into(),
+                ));
+            }
+        };
+        self.record_usage(rec.key_uuid, env.key_version, principal);
+        Ok((pt, rec, warn))
+    }
+
+    pub fn generate_data_key(
+        &self,
+        key_ref: &str,
+        ctx: &EncryptionContext,
+        principal: &str,
+    ) -> Result<DataKeyOutput, KeyError> {
+        let mut dek = Zeroizing::new([0u8; 32]);
+        fill_random(dek.as_mut())?;
+        let (wrapped, warn) = self.encrypt(key_ref, dek.as_slice(), ctx, principal)?;
+        Ok((dek, wrapped, warn))
+    }
+
+    /// Re-encrypts `source` under `dest_key_ref`, returning `(source_rec, new_env, source_warn, dest_warn)`
+    /// so transport can authorize and audit both source and destination keys plus PQC warnings.
+    pub fn re_encrypt_checked(
+        &self,
+        source: &KmsEnvelopeV1,
+        source_ctx: &EncryptionContext,
+        dest_key_ref: &str,
+        dest_ctx: &EncryptionContext,
+        principal: &str,
+    ) -> Result<ReEncryptCheckedOutput, KeyError> {
+        // SEC-03: restrict /v1/re-encrypt to symmetric envelopes (HPKE requires kms:HpkeOpen).
+        // SEC-20: defer source usage recording until destination encrypt succeeds.
+        let (plain, src_rec, src_warn) =
+            self.decrypt_inner(source, source_ctx, principal, false, false)?;
+        let (new_env, dst_warn) =
+            self.encrypt(dest_key_ref, plain.as_slice(), dest_ctx, principal)?;
+        self.record_usage(src_rec.key_uuid, source.key_version, principal);
+        Ok((src_rec, new_env, src_warn, dst_warn))
+    }
+
+    pub fn re_encrypt(
+        &self,
+        source: &KmsEnvelopeV1,
+        source_ctx: &EncryptionContext,
+        dest_key_ref: &str,
+        dest_ctx: &EncryptionContext,
+        principal: &str,
+    ) -> Result<(KmsEnvelopeV1, Option<&'static str>), KeyError> {
+        let (_, new_env, src_warn, dst_warn) =
+            self.re_encrypt_checked(source, source_ctx, dest_key_ref, dest_ctx, principal)?;
+        Ok((new_env, dst_warn.or(src_warn)))
+    }
+
+    pub fn encapsulate(&self, key_ref: &str, principal: &str) -> Result<EncapOutput, KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
+        let st = Self::version_state(&rec, rec.active_version)?;
+        if !st.allows_encrypt_or_sign() {
+            return Err(KeyError::StateDenied {
+                version: rec.active_version,
+                state: st,
+                op: "encapsulate",
+            });
+        }
+        let pk_info = self.get_public_key(key_ref, Some(rec.active_version))?;
+        let (ct, ss) = kem_encapsulate_public(rec.alg_id, &pk_info.public_key)?;
+        self.record_usage(rec.key_uuid, rec.active_version, principal);
+        Ok((ct, ss, rec.active_version, warn))
+    }
+
+    pub fn decapsulate(
+        &self,
+        key_ref: &str,
+        version: u32,
+        kem_ct: &[u8],
+        principal: &str,
+    ) -> Result<(kms_os::LockedBuf<32>, Option<&'static str>), KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
+        let st = Self::version_state(&rec, version)?;
+        if !st.allows_decrypt_or_verify() {
+            return Err(KeyError::StateDenied {
+                version,
+                state: st,
+                op: "decapsulate",
+            });
+        }
+        let vr = self.load_version(rec.key_uuid, version)?;
+        let kem_sk = match vr.material {
+            KeyMaterialPayload::Kem(k) => k,
+            _ => return Err(KeyError::UsageMismatch("key is not a KEM key".into())),
+        };
+        let ss = kem_decapsulate_secret(&kem_sk, kem_ct)?;
+        self.record_usage(rec.key_uuid, version, principal);
+        Ok((ss, warn))
+    }
+
+    pub fn sign(
+        &self,
+        key_ref: &str,
+        message: &[u8],
+        principal: &str,
+    ) -> Result<SignOutput, KeyError> {
+        self.sign_internal(key_ref, message, principal, false)
+    }
+
+    /// Signs using a rate-limit slot already reserved via [`Self::reserve_signing_rate_limit_slot`].
+    pub fn sign_with_reserved_slot(
+        &self,
+        key_ref: &str,
+        message: &[u8],
+        principal: &str,
+    ) -> Result<SignOutput, KeyError> {
+        self.sign_internal(key_ref, message, principal, true)
+    }
+
+    fn sign_internal(
+        &self,
+        key_ref: &str,
+        message: &[u8],
+        principal: &str,
+        slot_reserved: bool,
+    ) -> Result<SignOutput, KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
+        let st = Self::version_state(&rec, rec.active_version)?;
+        if !st.allows_encrypt_or_sign() {
+            return Err(KeyError::StateDenied {
+                version: rec.active_version,
+                state: st,
+                op: "sign",
+            });
+        }
+        let reserved_ts = if slot_reserved {
+            None
+        } else {
+            let summary = KeySummary {
+                key_uuid: rec.key_uuid,
+                alias: rec.alias.clone(),
+                alg_id: rec.alg_id,
+                usage: rec.usage,
+                active_version: rec.active_version,
+                step_up_required: rec.step_up_required,
+            };
+            self.reserve_signing_rate_limit_slot(&summary)?
+        };
+        let vr = match self.load_version(rec.key_uuid, rec.active_version) {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(ts) = reserved_ts {
+                    self.release_signing_rate_limit_slot(rec.key_uuid, ts);
+                }
+                return Err(e);
+            }
+        };
+        let sig_sk = match vr.material {
+            KeyMaterialPayload::Signing(s) => s,
+            _ => {
+                if let Some(ts) = reserved_ts {
+                    self.release_signing_rate_limit_slot(rec.key_uuid, ts);
+                }
+                return Err(KeyError::UsageMismatch("key is not a signing key".into()));
+            }
+        };
+        let sig = match sign_message(&sig_sk, message) {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(ts) = reserved_ts {
+                    self.release_signing_rate_limit_slot(rec.key_uuid, ts);
+                }
+                return Err(e.into());
+            }
+        };
+        self.record_usage(rec.key_uuid, rec.active_version, principal);
+        let ver = rec.active_version;
+        Ok((sig, ver, rec, warn))
+    }
+
+    pub fn verify(
+        &self,
+        key_ref: &str,
+        version: u32,
+        message: &[u8],
+        signature: &[u8],
+        principal: &str,
+    ) -> Result<(bool, Option<&'static str>), KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
+        let st = Self::version_state(&rec, version)?;
+        if !st.allows_decrypt_or_verify() {
+            return Err(KeyError::StateDenied {
+                version,
+                state: st,
+                op: "verify",
+            });
+        }
+        let pk_info = self.get_public_key(key_ref, Some(version))?;
+        let valid = verify_signature(rec.alg_id, &pk_info.public_key, message, signature)?;
+        self.record_usage(rec.key_uuid, version, principal);
+        Ok((valid, warn))
+    }
+
+    pub fn mac_generate(
+        &self,
+        key_ref: &str,
+        message: &[u8],
+        principal: &str,
+    ) -> Result<MacOutput, KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
+        let st = Self::version_state(&rec, rec.active_version)?;
+        if !st.allows_encrypt_or_sign() {
+            return Err(KeyError::StateDenied {
+                version: rec.active_version,
+                state: st,
+                op: "mac_generate",
+            });
+        }
+        let vr = self.load_version(rec.key_uuid, rec.active_version)?;
+        let raw = match vr.material {
+            KeyMaterialPayload::Mac(r) => r,
+            _ => return Err(KeyError::UsageMismatch("key is not a MAC key".into())),
+        };
+        let tag = match rec.alg_id {
+            AlgId::HmacSha384 => hmac_sha384(raw.as_slice(), message).to_vec(),
+            AlgId::HmacSha512 => hmac_sha512(raw.as_slice(), message).to_vec(),
+            _ => return Err(KeyError::UsageMismatch("unsupported MAC alg".into())),
+        };
+        self.record_usage(rec.key_uuid, rec.active_version, principal);
+        Ok((tag, rec.active_version, warn))
+    }
+
+    pub fn mac_verify(
+        &self,
+        key_ref: &str,
+        version: u32,
+        message: &[u8],
+        tag: &[u8],
+        principal: &str,
+    ) -> Result<(bool, Option<&'static str>), KeyError> {
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
+        let st = Self::version_state(&rec, version)?;
+        if !st.allows_decrypt_or_verify() {
+            return Err(KeyError::StateDenied {
+                version,
+                state: st,
+                op: "mac_verify",
+            });
+        }
+        let vr = self.load_version(rec.key_uuid, version)?;
+        let raw = match vr.material {
+            KeyMaterialPayload::Mac(r) => r,
+            _ => return Err(KeyError::UsageMismatch("key is not a MAC key".into())),
+        };
+        let ok = match rec.alg_id {
+            AlgId::HmacSha384 => hmac_sha384_verify(raw.as_slice(), message, tag).is_ok(),
+            AlgId::HmacSha512 => hmac_sha512_verify(raw.as_slice(), message, tag).is_ok(),
+            _ => return Err(KeyError::UsageMismatch("unsupported MAC alg".into())),
+        };
+        self.record_usage(rec.key_uuid, version, principal);
+        Ok((ok, warn))
+    }
+
+    pub fn derive_key(
+        &self,
+        key_ref: &str,
+        info: &[u8],
+        out_len: usize,
+        principal: &str,
+    ) -> Result<(Zeroizing<Vec<u8>>, u32), KeyError> {
+        let (out, ver, _warn) = self.derive_key_with_warning(key_ref, info, out_len, principal)?;
+        Ok((out, ver))
+    }
+
+    pub fn derive_key_with_warning(
+        &self,
+        key_ref: &str,
+        info: &[u8],
+        out_len: usize,
+        principal: &str,
+    ) -> Result<DeriveOutput, KeyError> {
+        self.derive_key_with_kdf(key_ref, DeriveKdf::HkdfSha384, info, out_len, principal)
+    }
+
+    /// Derives domain-separated bytes using `HKDF-SHA-384` (default) or `SP 800-108r1 Counter Mode`.
+    pub fn derive_key_with_kdf(
+        &self,
+        key_ref: &str,
+        kdf: DeriveKdf,
+        info: &[u8],
+        out_len: usize,
+        principal: &str,
+    ) -> Result<DeriveOutput, KeyError> {
+        if out_len == 0 || out_len > 1024 {
+            return Err(KeyError::UsageMismatch(
+                "out_len must be in 1..=1024".into(),
+            ));
+        }
+        let rec = self.get_key_by_ref(key_ref)?;
+        let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
+        let st = Self::version_state(&rec, rec.active_version)?;
+        if !st.allows_encrypt_or_sign() {
+            return Err(KeyError::StateDenied {
+                version: rec.active_version,
+                state: st,
+                op: "derive_key",
+            });
+        }
+        let vr = self.load_version(rec.key_uuid, rec.active_version)?;
+        let raw = match vr.material {
+            KeyMaterialPayload::Symmetric(r) | KeyMaterialPayload::Mac(r) => r,
+            _ => {
+                return Err(KeyError::UsageMismatch(
+                    "derive requires symmetric/MAC key".into(),
+                ));
+            }
+        };
+        let mut out = Zeroizing::new(vec![0u8; out_len]);
+        match kdf {
+            DeriveKdf::HkdfSha384 => hkdf_sha384_derive(
+                raw.as_slice(),
+                rec.key_uuid.as_bytes(),
+                info,
+                out.as_mut_slice(),
+            )?,
+            DeriveKdf::Sp800108CounterSha384 => sp800_108_counter_kdf_sha384(
+                raw.as_slice(),
+                info,
+                rec.key_uuid.as_bytes(),
+                out.as_mut_slice(),
+            )?,
+        }
+        self.record_usage(rec.key_uuid, rec.active_version, principal);
+        Ok((out, rec.active_version, warn))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kms_core::{derive_mek_subkeys, random_locked};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    fn temp_store() -> Result<(std::path::PathBuf, Arc<KmsStore>), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("rust-kms-keys-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path = dir.join("state.redb");
+        let mek = random_locked::<32>(true)?;
+        let uuid = Uuid::new_v4();
+        let store = Arc::new(KmsStore::create(
+            &path,
+            uuid,
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
+            "pq-hybrid",
+        )?);
+        Ok((dir, store))
+    }
+
+    #[test]
+    fn rotation_usage_gate_and_pq_strict_refusal() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = KeyManager::new(store, PqcPreset::PqHybrid);
+
+        let _ = mgr.create_key(
+            "prod/payments/db-kek",
+            AlgId::Aes256Gcm,
+            KeyUsage::EncryptDecrypt,
+        )?;
+        let ctx = EncryptionContext::new().insert("tenant_id", "acme");
+        let (env_v1, _) = mgr.encrypt("prod/payments/db-kek", b"v1-data", &ctx, "svc:app")?;
+        assert_eq!(env_v1.key_version, 1);
+
+        // Verified zero-downtime rotation v1 -> v2 (also test sample_ciphertext verification).
+        let (env_empty_ctx, _) = mgr.encrypt(
+            "prod/payments/db-kek",
+            b"sample",
+            &EncryptionContext::new(),
+            "svc:app",
+        )?;
+        let sample_bytes = env_empty_ctx.encode()?;
+        let (_, old_v, new_v, _) =
+            mgr.rotate_key_verified_with_options("prod/payments/db-kek", Some(&sample_bytes))?;
+        assert_eq!((old_v, new_v), (1, 2));
+        // Historical v1 still decrypts
+        let (pt, _, _) = mgr.decrypt(&env_v1, &ctx, "svc:app")?;
+        assert_eq!(pt.as_slice(), b"v1-data");
+        // New encryptions use v2
+        let (env_v2, _) = mgr.encrypt("prod/payments/db-kek", b"v2-data", &ctx, "svc:app")?;
+        assert_eq!(env_v2.key_version, 2);
+
+        // Disabling active version v2 is rejected without allow_active override.
+        assert!(matches!(
+            mgr.transition_version(
+                "prod/payments/db-kek",
+                2,
+                KeyVersionState::Disabled,
+                None,
+                false
+            ),
+            Err(KeyError::ActiveVersionDenied { .. })
+        ));
+
+        // Disabling retired v1 takes effect immediately; scheduling deletion is blocked by active usage.
+        let _ = mgr.transition_version(
+            "prod/payments/db-kek",
+            1,
+            KeyVersionState::Disabled,
+            None,
+            false,
+        )?;
+        assert!(mgr.decrypt(&env_v1, &ctx, "svc:app").is_err());
+        assert!(matches!(
+            mgr.transition_version(
+                "prod/payments/db-kek",
+                1,
+                KeyVersionState::PendingDeletion,
+                None,
+                false
+            ),
+            Err(KeyError::KeyInActiveUse(_))
+        ));
+        // Force with approval succeeds
+        let _ = mgr.transition_version(
+            "prod/payments/db-kek",
+            1,
+            KeyVersionState::PendingDeletion,
+            None,
+            true,
+        )?;
+
+        // Premature PendingDeletion -> Destroyed refused until deadline passes.
+        assert!(matches!(
+            mgr.transition_version(
+                "prod/payments/db-kek",
+                1,
+                KeyVersionState::Destroyed,
+                None,
+                true
+            ),
+            Err(KeyError::DeletionWindowActive { .. })
+        ));
+
+        // Audit-warn allows creating classical Ed25519 and surfaces warning.
+        mgr.set_pqc_preset(PqcPreset::AuditWarn);
+        let (_, create_warn) =
+            mgr.create_key_with_warning("dev/legacy/sig", AlgId::Ed25519, KeyUsage::SignVerify)?;
+        assert_eq!(create_warn, Some("NON_PQC_KEY_USED"));
+        let summary = mgr.get_key_summary("dev/legacy/sig")?;
+        assert!(!summary.step_up_required);
+        assert_eq!(summary.alias, "dev/legacy/sig");
+        let (sig, ver, _, warn) = mgr.sign("dev/legacy/sig", b"hi", "svc:legacy")?;
+        assert_eq!(warn, Some("NON_PQC_KEY_USED"));
+        mgr.set_pqc_preset(PqcPreset::PqStrict);
+        assert!(matches!(
+            mgr.sign("dev/legacy/sig", b"hi", "svc:legacy"),
+            Err(KeyError::PqcDenied(_))
+        ));
+        assert!(matches!(
+            mgr.verify("dev/legacy/sig", ver, b"hi", &sig, "svc:legacy"),
+            Err(KeyError::PqcDenied(_))
+        ));
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_deletion_window_rejected_and_purge_expired_deletions_wipes_secret()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
+        let rec = mgr.create_key(
+            "prod/payments/window-key",
+            AlgId::Aes256Gcm,
+            KeyUsage::EncryptDecrypt,
+        )?;
+        let _ = mgr.rotate_key_verified("prod/payments/window-key")?;
+        let _ = mgr.transition_version(
+            "prod/payments/window-key",
+            1,
+            KeyVersionState::Disabled,
+            None,
+            false,
+        )?;
+
+        assert!(matches!(
+            mgr.transition_version(
+                "prod/payments/window-key",
+                1,
+                KeyVersionState::PendingDeletion,
+                Some(MIN_DELETION_WINDOW_SECS - 1),
+                true
+            ),
+            Err(KeyError::InvalidDeletionWindow(_))
+        ));
+        assert!(matches!(
+            mgr.transition_version(
+                "prod/payments/window-key",
+                1,
+                KeyVersionState::PendingDeletion,
+                Some(MAX_DELETION_WINDOW_SECS + 1),
+                true
+            ),
+            Err(KeyError::InvalidDeletionWindow(_))
+        ));
+
+        let pending = mgr.transition_version(
+            "prod/payments/window-key",
+            1,
+            KeyVersionState::PendingDeletion,
+            Some(MIN_DELETION_WINDOW_SECS),
+            true,
+        )?;
+        assert_eq!(pending.versions[0].state, KeyVersionState::PendingDeletion);
+        assert_eq!(mgr.purge_expired_deletions()?, 0);
+
+        // Backdate deletion deadline to the past to exercise purge_expired_deletions().
+        let mut expired = pending;
+        expired.versions[0].deletion_deadline_unix =
+            Some(kms_os::unix_now_secs().saturating_sub(1));
+        let key_pt = serde_json::to_vec(&expired)?;
+        let key_blob = store.seal_value("keys", rec.key_uuid.as_bytes(), &key_pt)?;
+        {
+            let wtxn = store.db().begin_write()?;
+            let mut t = wtxn.open_table(T_KEYS)?;
+            t.insert(rec.key_uuid.as_bytes(), key_blob.as_slice())?;
+            drop(t);
+            wtxn.commit()?;
+        }
+
+        assert_eq!(mgr.purge_expired_deletions()?, 1);
+        let after = mgr.get_key_by_uuid(rec.key_uuid)?;
+        assert_eq!(after.versions[0].state, KeyVersionState::Destroyed);
+        assert!(after.versions[0].deletion_deadline_unix.is_none());
+        {
+            let rtxn = store.db().begin_read()?;
+            let t_vers = rtxn.open_table(T_KEY_VERSIONS)?;
+            assert!(t_vers.get((rec.key_uuid.as_bytes(), 1u32))?.is_none());
+            assert!(t_vers.get((rec.key_uuid.as_bytes(), 2u32))?.is_some());
+        }
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn ca_signing_rate_limits_eleventh_signature() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = KeyManager::new(store, PqcPreset::PqHybrid);
+        let _ = mgr.create_key("prod/ca/root-signing", AlgId::MlDsa65, KeyUsage::CaSigning)?;
+        let summary = mgr.get_key_summary("prod/ca/root-signing")?;
+        assert!(summary.step_up_required);
+
+        for i in 0..DEFAULT_SIGNING_RATE_LIMIT {
+            let msg = format!("cert-{i}");
+            let _ = mgr.sign("prod/ca/root-signing", msg.as_bytes(), "svc:ca")?;
+        }
+        assert!(matches!(
+            mgr.check_signing_rate_limit_available(&summary),
+            Err(KeyError::RateLimited { .. })
+        ));
+        assert!(matches!(
+            mgr.sign("prod/ca/root-signing", b"cert-11", "svc:ca"),
+            Err(KeyError::RateLimited { .. })
+        ));
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_live_rotation_v1_to_v2_stress_test() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = Arc::new(KeyManager::new(store, PqcPreset::PqHybrid));
+        let alias = "prod/payments/live-rotate";
+        let _ = mgr.create_key(alias, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+        let ctx = EncryptionContext::new().insert("tenant_id", "acme");
+        let (env_v1, _) = mgr.encrypt(alias, b"historical-v1", &ctx, "svc:app")?;
+        let env_v1 = Arc::new(env_v1);
+
+        let rotated = Arc::new(AtomicBool::new(false));
+        let mut handles = Vec::new();
+        for t in 0..4usize {
+            let mgr_c = mgr.clone();
+            let env_c = env_v1.clone();
+            let ctx_c = ctx.clone();
+            let rotated_c = rotated.clone();
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                let mut i = 0usize;
+                while !rotated_c.load(Ordering::Acquire) || i < 50 {
+                    let payload = format!("t{t}-m{i}");
+                    let (env, _) = mgr_c
+                        .encrypt(alias, payload.as_bytes(), &ctx_c, "svc:app")
+                        .map_err(|e| format!("encrypt failed: {e}"))?;
+                    let (pt, _, _) = mgr_c
+                        .decrypt(&env, &ctx_c, "svc:app")
+                        .map_err(|e| format!("decrypt new failed: {e}"))?;
+                    if pt.as_slice() != payload.as_bytes() {
+                        return Err("roundtrip mismatch".into());
+                    }
+                    let (pt_v1, _, _) = mgr_c
+                        .decrypt(&env_c, &ctx_c, "svc:app")
+                        .map_err(|e| format!("decrypt v1 failed: {e}"))?;
+                    if pt_v1.as_slice() != b"historical-v1" {
+                        return Err("v1 mismatch".into());
+                    }
+                    i += 1;
+                }
+                Ok(())
+            }));
+        }
+
+        let (_, old_v, new_v) = mgr.rotate_key_verified(alias)?;
+        assert_eq!((old_v, new_v), (1, 2));
+        rotated.store(true, Ordering::Release);
+
+        for h in handles {
+            h.join()
+                .map_err(|_| "rotation stress thread panicked".to_string())??;
+        }
+        let (env_post, _) = mgr.encrypt(alias, b"after", &ctx, "svc:app")?;
+        assert_eq!(env_post.key_version, 2);
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn alias_double_create_race_and_re_encrypt_checked() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = Arc::new(KeyManager::new(store, PqcPreset::PqHybrid));
+        let alias = "prod/payments/race-key";
+        let successes = Arc::new(AtomicUsize::new(0));
+        let conflicts = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..8usize {
+            let mgr_c = mgr.clone();
+            let ok_c = successes.clone();
+            let err_c = conflicts.clone();
+            handles.push(std::thread::spawn(move || -> Result<(), String> {
+                match mgr_c.create_key(alias, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt) {
+                    Ok(_) => {
+                        ok_c.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(KeyError::AlreadyExists(_)) => {
+                        err_c.fetch_add(1, Ordering::Relaxed);
+                        Ok(())
+                    }
+                    Err(e) => Err(format!("unexpected create error: {e}")),
+                }
+            }));
+        }
+        for h in handles {
+            h.join()
+                .map_err(|_| "alias race thread panicked".to_string())??;
+        }
+        assert_eq!(successes.load(Ordering::Relaxed), 1);
+        assert_eq!(conflicts.load(Ordering::Relaxed), 7);
+
+        let _ = mgr.create_key(
+            "prod/payments/dest-key",
+            AlgId::Aes256Gcm,
+            KeyUsage::EncryptDecrypt,
+        )?;
+        let ctx = EncryptionContext::new().insert("tenant_id", "acme");
+        let (src_env, _) = mgr.encrypt(alias, b"secret", &ctx, "svc:app")?;
+        let (src_rec, dst_env, src_warn, dst_warn) =
+            mgr.re_encrypt_checked(&src_env, &ctx, "prod/payments/dest-key", &ctx, "svc:app")?;
+        assert_eq!(src_rec.alias, alias);
+        assert!(src_warn.is_none());
+        assert!(dst_warn.is_none());
+        let (pt, dst_rec, _) = mgr.decrypt(&dst_env, &ctx, "svc:app")?;
+        assert_eq!(dst_rec.alias, "prod/payments/dest-key");
+        assert_eq!(pt.as_slice(), b"secret");
+
+        // Checked key length rejects short symmetric material without panicking.
+        assert!(matches!(
+            checked_key_32(&[1u8; 16]),
+            Err(KeyError::Crypto(CoreError::InvalidLength {
+                expected: 32,
+                got: 16
+            }))
+        ));
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn flush_usage_deltas_preserves_concurrent_increments() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (path, store) = temp_store()?;
+        let mgr = Arc::new(KeyManager::new(store, PqcPreset::PqHybrid));
+        let rec = mgr.create_key(
+            "prod/payments/usage-key",
+            AlgId::Aes256Gcm,
+            KeyUsage::EncryptDecrypt,
+        )?;
+        let done = Arc::new(AtomicBool::new(false));
+
+        let mut writers = Vec::new();
+        for _ in 0..4usize {
+            let mgr_c = mgr.clone();
+            let uuid = rec.key_uuid;
+            writers.push(std::thread::spawn(move || {
+                for _ in 0..250usize {
+                    mgr_c.record_usage(uuid, 1, "svc:worker");
+                }
+            }));
+        }
+        let mgr_f = mgr.clone();
+        let done_f = done.clone();
+        let flusher = std::thread::spawn(move || -> Result<(), String> {
+            while !done_f.load(Ordering::Acquire) {
+                mgr_f
+                    .flush_usage_deltas()
+                    .map_err(|e| format!("flush failed: {e}"))?;
+            }
+            Ok(())
+        });
+
+        for w in writers {
+            w.join().map_err(|_| "writer thread panicked".to_string())?;
+        }
+        done.store(true, Ordering::Release);
+        flusher
+            .join()
+            .map_err(|_| "flusher thread panicked".to_string())??;
+
+        let entries = mgr.get_usage("prod/payments/usage-key")?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].op_count, 1000);
+
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn aes128_legacy_roundtrip_audit_warn_and_pq_strict_refusal()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = KeyManager::new(store, PqcPreset::AuditWarn);
+        let (rec, warn) = mgr.create_key_with_warning(
+            "prod/legacy/aes128-key",
+            AlgId::Aes128GcmLegacy,
+            KeyUsage::EncryptDecrypt,
+        )?;
+        assert_eq!(warn, Some("NON_PQC_KEY_USED"));
+
+        let ctx = EncryptionContext::new().insert("app", "migration");
+        let (env, e_warn) = mgr.encrypt("prod/legacy/aes128-key", b"legacy-data", &ctx, "svc:m")?;
+        assert_eq!(e_warn, Some("NON_PQC_KEY_USED"));
+        let (pt, _, d_warn) = mgr.decrypt(&env, &ctx, "svc:m")?;
+        assert_eq!(pt.as_slice(), b"legacy-data");
+        assert_eq!(d_warn, Some("NON_PQC_KEY_USED"));
+
+        // Rotate with empty-context sample ciphertext verification on AES-128-GCM legacy key!
+        let (sample_env, _) = mgr.encrypt(
+            "prod/legacy/aes128-key",
+            b"rotation-probe",
+            &EncryptionContext::new(),
+            "svc:m",
+        )?;
+        let env_bytes = sample_env.encode()?;
+        let (rot, old_v, new_v, _) =
+            mgr.rotate_key_verified_with_options(&rec.alias, Some(&env_bytes))?;
+        assert_eq!((old_v, new_v), (1, 2));
+        assert_eq!(rot.active_version, 2);
+        let (pt_after, _, _) = mgr.decrypt(&env, &ctx, "svc:m")?;
+        assert_eq!(pt_after.as_slice(), b"legacy-data");
+
+        // Switching to pq-strict must refuse even decrypting stored AES-128-GCM key.
+        mgr.set_pqc_preset(PqcPreset::PqStrict);
+        assert!(matches!(
+            mgr.decrypt(&env, &ctx, "svc:m"),
+            Err(KeyError::PqcDenied(_))
+        ));
+        let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+}
