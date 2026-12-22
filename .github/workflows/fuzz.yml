@@ -1,0 +1,77 @@
+name: Continuous Fuzzing (Weekly / Dispatch)
+
+on:
+  schedule:
+    - cron: "0 2 * * 6"
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: "Max fuzz duration per target in seconds"
+        required: false
+        default: "300"
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_envelope_decode
+          - fuzz_ipc_frame
+          - fuzz_policy_eval
+          - fuzz_shamir_share
+          - fuzz_audit_verify
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: nightly
+      - name: Install dependencies and pinned cargo-fuzz
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev
+          cargo install --locked cargo-fuzz@0.13.2
+      - name: Run fuzz target (${{ matrix.target }})
+        env:
+          DURATION_SECS: ${{ inputs.duration_secs || '300' }}
+        run: |
+          set -euo pipefail
+          case "$DURATION_SECS" in
+            ''|*[!0-9]*) echo "Invalid duration_secs: $DURATION_SECS" >&2; exit 1 ;;
+          esac
+          TMP_CORPUS="$(mktemp -d)"
+          TMP_ART="$(mktemp -d)"
+          cargo +nightly fuzz run "${{ matrix.target }}" "$TMP_CORPUS" \
+            -- -max_total_time="$DURATION_SECS" -artifact_prefix="$TMP_ART/"
+          if [ -n "$(ls -A "$TMP_ART" 2>/dev/null || true)" ]; then
+            mkdir -p "fuzz/artifacts/${{ matrix.target }}"
+            cp -a "$TMP_ART"/. "fuzz/artifacts/${{ matrix.target }}/"
+            exit 1
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: fuzz-crash-${{ matrix.target }}
+          path: fuzz/artifacts/${{ matrix.target }}/
+          retention-days: 14
+          if-no-files-found: ignore
