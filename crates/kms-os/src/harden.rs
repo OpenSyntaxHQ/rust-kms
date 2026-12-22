@@ -716,8 +716,8 @@ fn apply_windows_protected_dacl(path: &Path) -> Result<(), OsError> {
     };
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid,
-        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, TOKEN_QUERY, TOKEN_USER,
-        TokenUser,
+        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
     };
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -851,13 +851,19 @@ fn apply_windows_protected_dacl(path: &Path) -> Result<(), OsError> {
         .encode_wide()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: `wide_path` is NUL-terminated UTF-16 and `dacl` stays valid while `sd` is alive.
+    // Set owner explicitly to the current process TokenUser SID too: elevated Windows
+    // Administrators otherwise default new files/dirs to BUILTIN\Administrators (S-1-5-32-544),
+    // which fails strict owner-SID verification.
+    // SAFETY: `wide_path` is NUL-terminated UTF-16; `current_user_sid` lives in `token_buf` and
+    // `dacl` stays valid while `sd` is alive.
     let rc = unsafe {
         SetNamedSecurityInfoW(
             wide_path.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-            std::ptr::null_mut(),
+            OWNER_SECURITY_INFORMATION
+                | DACL_SECURITY_INFORMATION
+                | PROTECTED_DACL_SECURITY_INFORMATION,
+            current_user_sid,
             std::ptr::null_mut(),
             dacl,
             std::ptr::null_mut(),
