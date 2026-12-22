@@ -135,6 +135,7 @@ jobs:
             exit 1
           fi
           printf '%s\n' "$out"
+          # shellcheck disable=SC2016
           grep -qF 'The `dev-server` feature (in-memory unsealed mode) is strictly forbidden in release builds.' <<<"$out"
       - name: Run swtpm TPM 2.0 sealing & PolicyAuthorize tests (--ignored)
         run: |
@@ -224,10 +225,13 @@ jobs:
           cargo install --force --locked bindgen-cli@0.73.2
       - name: Build, test & Gate 5 scan Windows (${{ matrix.profile }})
         run: |
+          $ErrorActionPreference = "Stop"
           $targetDir = "target\x86_64-pc-windows-msvc\release"
           if ("${{ matrix.profile }}" -eq "fips") {
             cargo test --workspace --locked --target x86_64-pc-windows-msvc --features "kms-daemon/fips,kms-cli/fips"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $dlls = Get-ChildItem -Path $targetDir -Filter "aws_lc_fips_*.dll" -Recurse
             if ($dlls.Count -lt 2) { throw "Missing companion aws_lc_fips_*.dll artifacts!" }
             $stage = "target\fips-stage"
@@ -236,13 +240,19 @@ jobs:
             Copy-Item "$targetDir\kms-cli.exe" $stage\
             $dlls | Copy-Item -Destination $stage\
             & "$stage\kms-daemon.exe" --fips-self-test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & "$stage\kms-cli.exe" info
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $scanFiles = Get-ChildItem -Path $stage -File | Where-Object { $_.Extension -in ".exe", ".dll" }
           } else {
             cargo test --workspace --locked --target x86_64-pc-windows-msvc --features "kms-daemon/prebuilt-nasm"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/prebuilt-nasm"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & "$targetDir\kms-daemon.exe" --self-test
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & "$targetDir\kms-cli.exe" info
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $scanFiles = @("$targetDir\kms-daemon.exe", "$targetDir\kms-cli.exe")
           }
           # Gate 5 (Windows): scan ASCII and UTF-16LE bytes for embedded static OpenSSL < 3.5.

@@ -1,0 +1,5 @@
+# Allow newer GitHub-hosted runner labels not yet in actionlint v1.7.12's built-in table.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm

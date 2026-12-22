@@ -83,8 +83,10 @@ jobs:
           cargo install --force --locked bindgen-cli@0.73.2
       - name: Clean-room Windows FIPS build, DLL staging & Gate 5 verification
         run: |
+          $ErrorActionPreference = "Stop"
           $targetDir = "target\x86_64-pc-windows-msvc\release"
           cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dlls = Get-ChildItem -Path $targetDir -Filter "aws_lc_fips_*.dll" -Recurse
           if ($dlls.Count -lt 2) { throw "Missing companion aws_lc_fips_*.dll artifacts!" }
           $stage = "stage-windows"
@@ -93,7 +95,9 @@ jobs:
           Copy-Item "$targetDir\kms-cli.exe" $stage\
           $dlls | Copy-Item -Destination $stage\
           & "$stage\kms-daemon.exe" --fips-self-test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$stage\kms-cli.exe" info
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $pat = 'OpenSSL ([0-2]|3\.[0-4])\.'
           $lines = @()
           foreach ($f in Get-ChildItem -Path $stage -File | Where-Object { $_.Extension -in ".exe", ".dll" }) {

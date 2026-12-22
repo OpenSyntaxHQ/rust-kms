@@ -140,3 +140,4 @@ jobs:
       - name: Check aarch64-pc-windows-msvc workspace (default)
         run: |
           cargo check --workspace --locked --target aarch64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
