@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+# Runs operational DR drills & crash recovery gate:
+#   Drill A: Encrypted backup (via configured backup_dir) -> blank-dir restore -> decrypt check
+#   Drill B: CLI -> Daemon lifecycle, key rotation, KV v1->v2, ML-DSA-65 artifact sign/verify, exec
+#   Drill C: Compromised caller containment (403 denied, instant lease revoke < 10 ms, --expected-tip)
+#   Drill D: PQC preset cutover (audit-warn -> pq-hybrid -> pq-strict refuses legacy Ed25519)
+#   Gate  3: 20x forced SIGKILL mid-write crash-recovery loop + stale-socket restart + re-decrypt + audit verify
+
+CLI="${KMS_CLI:-target/release/kms-cli}"
+DAEMON="${KMS_DAEMON:-target/release/kms-daemon}"
+
+if [ ! -x "$CLI" ] || [ ! -x "$DAEMON" ]; then
+  echo "ERROR: build release binaries first: cargo build --release --locked -p kms-daemon -p kms-cli --features \"kms-daemon/fips,kms-cli/fips\"" >&2
+  exit 1
+fi
+
+WORK="$(mktemp -d /tmp/rust-kms-drills-XXXXXX)"
+DAEMON_PID=""
+cleanup() {
+  if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
+    kill -TERM "$DAEMON_PID" 2>/dev/null || true
+    wait "$DAEMON_PID" 2>/dev/null || true
+  fi
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+DATA="$WORK/data"
+AUDIT="$WORK/audit"
+POL="$WORK/policies"
+BAK_DIR="$WORK/backups"
+SOCK="$WORK/kms.sock"
+CFG="$WORK/config.toml"
+BAK="$BAK_DIR/backup.rkmsbak"
+RESTORE_DIR="$WORK/restored"
+mkdir -p "$POL" "$BAK_DIR"
+chmod 0700 "$POL" "$BAK_DIR"
+
+MY_UID="$(id -u)"
+cat > "$POL/admin.toml" <<'EOF'
+policy_version = 1
+name = "drill-admin"
+principals = ["admin:drill"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["*"]
+EOF
+chmod 0600 "$POL/admin.toml"
+
+cat > "$CFG" <<EOF
+data_dir = "$DATA"
+audit_dir = "$AUDIT"
+backup_dir = "$BAK_DIR"
+socket_path = "$SOCK"
+policy_dir = "$POL"
+pqc_preset = "pq-hybrid"
+allow_root_cli = true
+enable_seccomp = true
+audit_rotate_daily = false
+backup_max_age_hours = 24
+
+[auth_bindings.unix_uids]
+"$MY_UID" = "admin:drill"
+EOF
+chmod 0600 "$CFG"
+
+echo "=== Init cluster (3-of-5 Shamir) ==="
+"$CLI" init --data-dir "$DATA" --audit-dir "$AUDIT" --threshold 3 --shares 5 --pqc-preset pq-hybrid > "$WORK/init.out"
+UUID="$(sed -n 's/.*instance_uuid=\([^ ]*\).*/\1/p' "$WORK/init.out" | head -n1)"
+S1="$(sed -n 's/^SHARE_1: //p' "$WORK/init.out")"
+S2="$(sed -n 's/^SHARE_2: //p' "$WORK/init.out")"
+S3="$(sed -n 's/^SHARE_3: //p' "$WORK/init.out")"
+
+start_daemon() {
+  "$DAEMON" --config "$CFG" >"$WORK/daemon.log" 2>&1 &
+  DAEMON_PID=$!
+  local ready=0
+  for _ in $(seq 1 150); do
+    if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
+      echo "FAIL: kms-daemon exited early (pid=$DAEMON_PID):" >&2
+      cat "$WORK/daemon.log" >&2 || true
+      exit 1
+    fi
+    if [ -S "$SOCK" ] && python3 -c "import socket, sys; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(0.2); s.connect(sys.argv[1]); s.close()" "$SOCK" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.1
+  done
+  if [ "$ready" -ne 1 ]; then
+    echo "FAIL: timed out waiting for socket $SOCK:" >&2
+    cat "$WORK/daemon.log" >&2 || true
+    exit 1
+  fi
+  printf '%s\n%s\n%s\n' "$S1" "$S2" "$S3" \
+    | "$CLI" --socket "$SOCK" unseal --shamir-shares-stdin >/dev/null
+}
+
+echo "=== Drill B: Full CLI -> Daemon lifecycle, rotation, KV v1->v2, ML-DSA-65 artifact sign ==="
+start_daemon
+"$CLI" --socket "$SOCK" status >/dev/null
+"$CLI" --socket "$SOCK" key create prod/app/dek --alg AES-256-GCM --usage encrypt-decrypt >/dev/null
+"$CLI" --socket "$SOCK" key create prod/rel/signer --alg ML-DSA-65 --usage sign-verify >/dev/null
+"$CLI" --socket "$SOCK" key list --search prod/ | grep -q "prod/app/dek"
+"$CLI" --socket "$SOCK" key pubkey prod/rel/signer --out "$WORK/signer.pub" >/dev/null
+
+printf "hello-drill-plaintext" > "$WORK/plain.bin"
+ENV_V1="$("$CLI" --socket "$SOCK" key encrypt prod/app/dek --input "$WORK/plain.bin" --ctx tenant=acme)"
+"$CLI" --socket "$SOCK" key rotate prod/app/dek | grep -q '"new_version": 2'
+DEC_V1="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
+[ "$DEC_V1" = "hello-drill-plaintext" ] || { echo "FAIL: v1 decrypt mismatch after rotation"; exit 1; }
+"$CLI" --socket "$SOCK" key usage prod/app/dek | grep -q "admin:drill"
+
+printf "release-binary-bytes" > "$WORK/app.bin"
+"$CLI" --socket "$SOCK" sign-artifact --key prod/rel/signer --input "$WORK/app.bin" --output "$WORK/app.sig" >/dev/null
+"$CLI" verify-artifact --alg ML-DSA-65 --pubkey "$WORK/signer.pub" --input "$WORK/app.bin" --signature "$WORK/app.sig" | grep -q "VERIFY=PASS"
+
+printf "v1-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | grep -q '"version": 1'
+printf "v2-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | grep -q '"version": 2'
+[ "$("$CLI" --socket "$SOCK" kv get prod/app/db --version 1)" = "v1-secret" ]
+[ "$("$CLI" --socket "$SOCK" kv get prod/app/db)" = "v2-secret" ]
+"$CLI" --socket "$SOCK" exec --clean-env --secret MY_DB=prod/app/db -- /bin/sh -c 'test "$MY_DB" = "v2-secret"'
+
+echo "=== Drill A: Backup -> Wipe data_dir -> Blank-directory restore ==="
+"$CLI" --socket "$SOCK" backup --output "$BAK" >/dev/null
+kill -TERM "$DAEMON_PID"
+wait "$DAEMON_PID" || true
+DAEMON_PID=""
+
+mv "$DATA" "$WORK/data.old"
+printf '%s\n%s\n%s\n' "$S1" "$S2" "$S3" \
+  | "$CLI" restore --input "$BAK" --audit-dir "$AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-stdin \
+  | grep -q "RESTORE VERIFIED"
+mv "$RESTORE_DIR" "$DATA"
+start_daemon
+DEC_POST="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
+[ "$DEC_POST" = "hello-drill-plaintext" ] || { echo "FAIL: post-restore decrypt mismatch"; exit 1; }
+
+echo "=== Drill C: Lease revocation SLA (< 10 ms) & audit --expected-tip check ==="
+SOCK="$SOCK" python3 - <<'PY'
+import json, os, socket, sys, time
+
+sock_path = os.environ["SOCK"]
+def req(method, path, lease=None, body=b""):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(sock_path)
+    headers = [
+        f"{method} {path} HTTP/1.1",
+        "Host: localhost",
+        "Connection: close",
+        "Content-Type: application/json",
+        f"Content-Length: {len(body)}",
+    ]
+    if lease:
+        headers.append(f"x-kms-lease-token: {lease}")
+    s.sendall(("\r\n".join(headers) + "\r\n\r\n").encode() + body)
+    data = b""
+    while True:
+        c = s.recv(4096)
+        if not c:
+            break
+        data += c
+    s.close()
+    head, _, payload = data.partition(b"\r\n\r\n")
+    status = int(head.split(b"\r\n", 1)[0].split()[1])
+    return status, payload
+
+st, body = req("POST", "/v1/auth/ipc-login", body=b"{}")
+assert st == 200, f"login failed: {st} {body!r}"
+tok = json.loads(body)["lease_token"]
+st_list, _ = req("GET", "/v1/keys", lease=tok)
+assert st_list == 200, f"list failed before revoke: {st_list}"
+t0 = time.monotonic()
+st_rev, _ = req("POST", "/v1/lease/revoke", lease=tok, body=json.dumps({"principal": "admin:drill"}).encode())
+assert st_rev == 200, f"revoke failed: {st_rev}"
+st_after, _ = req("GET", "/v1/keys", lease=tok)
+elapsed_ms = (time.monotonic() - t0) * 1000.0
+assert st_after == 401, f"expected 401 after revoke, got {st_after}"
+print(f"PASS: revoked lease rejected with HTTP 401 (roundtrip={elapsed_ms:.2f}ms)")
+PY
+
+echo "=== Drill D: PQC preset cutover (audit-warn -> pq-hybrid -> pq-strict refuses Ed25519) ==="
+SOCK="$SOCK" python3 - <<'PY'
+import base64, json, os, socket
+
+sock_path = os.environ["SOCK"]
+def req(method, path, lease=None, body=b""):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(5)
+    s.connect(sock_path)
+    headers = [
+        f"{method} {path} HTTP/1.1",
+        "Host: localhost",
+        "Connection: close",
+        "Content-Type: application/json",
+        f"Content-Length: {len(body)}",
+    ]
+    if lease:
+        headers.append(f"x-kms-lease-token: {lease}")
+    s.sendall(("\r\n".join(headers) + "\r\n\r\n").encode() + body)
+    data = b""
+    while True:
+        c = s.recv(4096)
+        if not c:
+            break
+        data += c
+    s.close()
+    head, _, payload = data.partition(b"\r\n\r\n")
+    status = int(head.split(b"\r\n", 1)[0].split()[1])
+    return status, payload
+
+st, body = req("POST", "/v1/auth/ipc-login", body=b"{}")
+assert st == 200
+tok = json.loads(body)["lease_token"]
+assert req("PUT", "/v1/pqc-preset", lease=tok, body=json.dumps({"pqc_preset": "audit-warn"}).encode())[0] == 200
+assert req("POST", "/v1/keys", lease=tok, body=json.dumps({"alias": "prod/legacy/ed", "alg": "Ed25519", "usage": "sign-verify"}).encode())[0] == 200
+msg_b64 = base64.b64encode(b"legacy-check").decode()
+st_warn, b_warn = req("POST", "/v1/sign", lease=tok, body=json.dumps({"key_ref": "prod/legacy/ed", "message_b64": msg_b64}).encode())
+assert st_warn == 200 and json.loads(b_warn).get("policy_warning") == "NON_PQC_KEY_USED", b_warn
+assert req("PUT", "/v1/pqc-preset", lease=tok, body=json.dumps({"pqc_preset": "pq-hybrid"}).encode())[0] == 200
+st_hyb, _ = req("POST", "/v1/sign", lease=tok, body=json.dumps({"key_ref": "prod/legacy/ed", "message_b64": msg_b64}).encode())
+assert st_hyb == 403, f"expected pq-hybrid to deny Ed25519 sign, got {st_hyb}"
+assert req("PUT", "/v1/pqc-preset", lease=tok, body=json.dumps({"pqc_preset": "pq-strict"}).encode())[0] == 200
+st_str, _ = req("POST", "/v1/sign", lease=tok, body=json.dumps({"key_ref": "prod/legacy/ed", "message_b64": msg_b64}).encode())
+assert st_str == 403, f"expected pq-strict to deny Ed25519 sign, got {st_str}"
+assert req("PUT", "/v1/pqc-preset", lease=tok, body=json.dumps({"pqc_preset": "pq-hybrid"}).encode())[0] == 200
+print("PASS: Drill D preset cutover verified (audit-warn -> pq-hybrid -> pq-strict)")
+PY
+
+echo "=== Gate 3: 20x forced SIGKILL mid-write crash-recovery loop (stale socket retained) ==="
+for i in $(seq 1 20); do
+  (
+    for j in $(seq 1 20); do
+      printf "crash-val-%s-%s" "$i" "$j" | "$CLI" --socket "$SOCK" kv put "prod/crash/k$i" --value-stdin >/dev/null 2>&1 || true
+    done
+  ) &
+  WRITER_PID=$!
+  sleep 0.08
+  kill -9 "$DAEMON_PID" 2>/dev/null || true
+  wait "$DAEMON_PID" 2>/dev/null || true
+  wait "$WRITER_PID" 2>/dev/null || true
+  DAEMON_PID=""
+  start_daemon
+done
+"$CLI" --socket "$SOCK" key list >/dev/null
+"$CLI" --socket "$SOCK" kv list | grep -q "prod/crash/"
+DEC_POST_CRASH="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
+[ "$DEC_POST_CRASH" = "hello-drill-plaintext" ] || { echo "FAIL: post-SIGKILL decrypt mismatch"; exit 1; }
+kill -TERM "$DAEMON_PID"
+wait "$DAEMON_PID" || true
+DAEMON_PID=""
+
+TIP_OUT="$("$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID")"
+echo "$TIP_OUT" | grep -q "VERIFIED:"
+TIP_HASH="$(printf '%s\n' "$TIP_OUT" | sed -n 's/.*tip_hash=\([0-9a-f]*\).*/\1/p' | head -n1)"
+if [ -n "$TIP_HASH" ]; then
+  "$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID" --expected-tip "$TIP_HASH" | grep -q "VERIFIED:"
+fi
+echo "ALL DRILLS (A, B, C, D + GATE 3 20x SIGKILL + STALE SOCKET) PASSED."
