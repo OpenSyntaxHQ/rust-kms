@@ -84,7 +84,9 @@ jobs:
           actionlint -color
           shellcheck scripts/*.sh
       - name: Run zizmor workflow security audit
-        run: zizmor --persona=auditor .github/
+        # Fail on low/medium/high findings; skip pure informational style hints
+        # (e.g. anonymous job names and dtolnay/rust-toolchain superfluous-actions).
+        run: zizmor --min-severity=low --persona=auditor .github/
       - name: Run gitleaks secret scan
         uses: gitleaks/gitleaks-action@dcedce43c6f43de0b836d1fe38946645c9c638dc # v2
         env:

@@ -12,6 +12,10 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: false
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
@@ -42,9 +46,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev
       - name: Run storage_vs_sqlite benchmark (${{ inputs.mode }})
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
           mkdir -p bench-out
-          if [ "${{ inputs.mode }}" = "full" ]; then
+          if [ "$MODE" = "full" ]; then
             cargo bench -p kms-store --bench storage_vs_sqlite --locked | tee bench-out/storage_vs_sqlite.txt
           else
             cargo bench -p kms-store --bench storage_vs_sqlite --locked -- --test | tee bench-out/storage_vs_sqlite.txt

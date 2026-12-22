@@ -31,14 +31,17 @@ jobs:
           persist-credentials: false
       - id: filter
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" != "pull_request" ]; then
+          if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
-          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -vqE '^(docs/.*\.md|.*\.md)$'; then
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          if git diff --name-only "origin/${BASE_REF}...HEAD" | grep -vqE '^(docs/.*\.md|.*\.md)$'; then
             echo "code=true" >> "$GITHUB_OUTPUT"
           else
             echo "code=false" >> "$GITHUB_OUTPUT"
@@ -117,15 +120,20 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
       - name: Install Linux dependencies
+        env:
+          APT_EXTRA: ${{ matrix.apt_extra }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev swtpm swtpm-tools ${{ matrix.apt_extra }}
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev swtpm swtpm-tools ${APT_EXTRA:+"$APT_EXTRA"}
       - name: Build & test (${{ matrix.profile }})
+        env:
+          FEATURES: ${{ matrix.features }}
+          SELF_TEST_FLAG: ${{ matrix.self_test_flag }}
         run: |
           set -euo pipefail
-          cargo test --workspace --locked --features "${{ matrix.features }}"
-          cargo build --release --locked -p kms-daemon -p kms-cli --features "${{ matrix.features }}"
-          ./target/release/kms-daemon ${{ matrix.self_test_flag }}
+          cargo test --workspace --locked --features "$FEATURES"
+          cargo build --release --locked -p kms-daemon -p kms-cli --features "$FEATURES"
+          ./target/release/kms-daemon "$SELF_TEST_FLAG"
           ./target/release/kms-cli info
       - name: Verify dev-server is rejected in release builds
         run: |
@@ -138,6 +146,8 @@ jobs:
           # shellcheck disable=SC2016
           grep -qF 'The `dev-server` feature (in-memory unsealed mode) is strictly forbidden in release builds.' <<<"$out"
       - name: Run swtpm TPM 2.0 sealing & PolicyAuthorize tests (--ignored)
+        env:
+          SEAL_FEATURES: ${{ matrix.seal_features }}
         run: |
           set -euo pipefail
           TMP_TPM="$(mktemp -d)"
@@ -182,7 +192,7 @@ jobs:
           fi
           # Run ONLY swtpm_* ignored tests (exclude live_tpm_smoke which expects /dev/tpmrm0).
           KMS_TPM_TCTI="swtpm:host=127.0.0.1,port=${TPM_PORT}" \
-            cargo test -p kms-seal --features "${{ matrix.seal_features }}" --locked -- --ignored swtpm_ --test-threads=1
+            cargo test -p kms-seal --features "$SEAL_FEATURES" --locked -- --ignored swtpm_ --test-threads=1
       - name: Run Gate 5 binary scan only (avoid duplicate deny/audit installs)
         run: ./scripts/pqc-audit-gates.sh --binary-only --require-binary
 
@@ -224,10 +234,12 @@ jobs:
           echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
           cargo install --force --locked bindgen-cli@0.73.2
       - name: Build, test & Gate 5 scan Windows (${{ matrix.profile }})
+        env:
+          PROFILE: ${{ matrix.profile }}
         run: |
           $ErrorActionPreference = "Stop"
           $targetDir = "target\x86_64-pc-windows-msvc\release"
-          if ("${{ matrix.profile }}" -eq "fips") {
+          if ($env:PROFILE -eq "fips") {
             cargo test --workspace --locked --target x86_64-pc-windows-msvc --features "kms-daemon/fips,kms-cli/fips"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips"
@@ -276,10 +288,15 @@ jobs:
     steps:
       - name: Assert all required jobs succeeded or were cleanly skipped
         shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          FMT_RESULT: ${{ needs.fmt-clippy-fuzzcheck.result }}
+          LINUX_RESULT: ${{ needs.linux-build-and-test.result }}
+          WINDOWS_RESULT: ${{ needs.windows-build-and-test.result }}
         run: |
           set -euo pipefail
-          [ "${{ needs.changes.result }}" = "success" ]
-          for r in "${{ needs.fmt-clippy-fuzzcheck.result }}" "${{ needs.linux-build-and-test.result }}" "${{ needs.windows-build-and-test.result }}"; do
+          [ "$CHANGES_RESULT" = "success" ]
+          for r in "$FMT_RESULT" "$LINUX_RESULT" "$WINDOWS_RESULT"; do
             case "$r" in
               success|skipped) ;;
               *) echo "FAIL: upstream job result=$r" >&2; exit 1 ;;
