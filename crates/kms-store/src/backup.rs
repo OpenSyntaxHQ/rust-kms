@@ -7,10 +7,17 @@ use kms_core::{
     hkdf_sha384_locked, hpke_open_secret, hpke_seal_to_public, random_locked, sha384, sign_message,
     verify_signature,
 };
+use redb::{
+    Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, Value,
+    WriteTransaction,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::schema::{META_LAST_CREATED_BACKUP, META_LAST_VERIFIED_BACKUP, SCHEMA_VERSION};
+use crate::schema::{
+    META_LAST_CREATED_BACKUP, META_LAST_VERIFIED_BACKUP, SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS,
+    T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_USAGE_INDEX, T_USED_NONCES,
+};
 use crate::store::{KmsStore, StoreError};
 
 /// Legacy JSON-framed backup magic retained for identification.
@@ -543,9 +550,59 @@ pub fn create_encrypted_backup(
     )
 }
 
+struct TempSnapGuard(std::path::PathBuf);
+
+impl Drop for TempSnapGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn copy_table<K: Key + 'static, V: Value + 'static>(
+    src: &ReadTransaction,
+    dst: &WriteTransaction,
+    def: TableDefinition<K, V>,
+) -> Result<(), StoreError> {
+    let src_t = src.open_table(def)?;
+    let mut dst_t = dst.open_table(def)?;
+    for entry in src_t.iter()? {
+        let (k, v) = entry?;
+        dst_t.insert(k.value(), v.value())?;
+    }
+    Ok(())
+}
+
+/// Copies a consistent committed MVCC snapshot into a fresh temp `redb` file, closes it
+/// (releasing Windows `LockFileEx` locks), reads the raw bytes, and deletes the temp file.
+/// This avoids OS Error 33 (`ERROR_LOCK_VIOLATION`) on Windows and compacts out dead pages.
+fn snapshot_db_bytes(store: &KmsStore, snap_parent: &Path) -> Result<Vec<u8>, StoreError> {
+    let snap_path = snap_parent.join(format!(".rust-kms-snap-{}.redb", Uuid::new_v4()));
+    let _guard = TempSnapGuard(snap_path.clone());
+    {
+        let _write_lock = store.db().begin_write()?;
+        let rtxn = store.db().begin_read()?;
+        let snap_db = Database::create(&snap_path)?;
+        let wtxn = snap_db.begin_write()?;
+        copy_table(&rtxn, &wtxn, T_META)?;
+        copy_table(&rtxn, &wtxn, T_KEYS)?;
+        copy_table(&rtxn, &wtxn, T_KEY_VERSIONS)?;
+        copy_table(&rtxn, &wtxn, T_ALIASES)?;
+        copy_table(&rtxn, &wtxn, T_USAGE_INDEX)?;
+        copy_table(&rtxn, &wtxn, T_POLICIES)?;
+        copy_table(&rtxn, &wtxn, T_LEASES)?;
+        copy_table(&rtxn, &wtxn, T_KV_SECRETS)?;
+        copy_table(&rtxn, &wtxn, T_USED_NONCES)?;
+        wtxn.commit()?;
+        drop(rtxn);
+        snap_db.close()?;
+    }
+    read_file_capped(&snap_path, MAX_BACKUP_DB_BYTES)
+}
+
 /// Creates a `RKMSBAK2` encrypted backup supporting offline PQ-HPKE recipient encryption and
-/// optional `ML-DSA-65` manifest signing. Holds an exclusive `redb` write transaction lock
-/// while reading `db_path` so concurrent writers cannot tear the snapshot.
+/// optional `ML-DSA-65` manifest signing. Snapshots committed state via an MVCC read transaction
+/// while holding the `redb` write lock so concurrent writers cannot tear the snapshot and Windows
+/// `LockFileEx` locks do not block reads.
 #[allow(clippy::too_many_arguments)]
 pub fn create_encrypted_backup_with_options(
     store: &KmsStore,
@@ -581,13 +638,13 @@ pub fn create_encrypted_backup_with_options(
             "refusing to overwrite symlink backup output path",
         )));
     }
-    // Hold exclusive redb write txn lock while snapshotting committed DB bytes (no torn reads).
-    let (db_bytes, sealed_mek_bytes) = {
-        let _write_lock = store.db().begin_write()?;
-        let db_bytes = read_file_capped(db_path, MAX_BACKUP_DB_BYTES)?;
-        let sealed_mek_bytes = read_file_capped(sealed_mek_path, MAX_SEALED_MEK_LEN)?;
-        (db_bytes, sealed_mek_bytes)
-    };
+    let snap_parent = output_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .or_else(|| db_path.parent().filter(|p| !p.as_os_str().is_empty()))
+        .unwrap_or_else(|| Path::new("."));
+    let db_bytes = snapshot_db_bytes(store, snap_parent)?;
+    let sealed_mek_bytes = read_file_capped(sealed_mek_path, MAX_SEALED_MEK_LEN)?;
     let now = kms_os::unix_now_secs();
 
     let (backup_mode, recipient_kem_alg, wrapped_cek_bytes, cek_opt) = match options.recipient_kem {
