@@ -318,7 +318,16 @@ fn acquire_exclusive_lock(dir: &Path) -> Result<File, AuditError> {
         f
     };
     #[cfg(not(unix))]
-    let file = opts.open(&lock_path)?;
+    let file = {
+        let f = opts.open(&lock_path)?;
+        match f.try_lock() {
+            Ok(()) => f,
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(AuditError::AlreadyLocked(dir.display().to_string()));
+            }
+            Err(std::fs::TryLockError::Error(err)) => return Err(AuditError::Io(err)),
+        }
+    };
     Ok(file)
 }
 
