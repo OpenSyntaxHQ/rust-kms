@@ -1,0 +1,277 @@
+name: Rust KMS CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  changes:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - id: filter
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          if git diff --name-only "origin/${{ github.base_ref }}...HEAD" | grep -vqE '^(docs/.*\.md|.*\.md)$'; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "code=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  fmt-clippy-fuzzcheck:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: linux-lint
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev golang-go
+      - name: Check formatting, clippy, dev-server debug build & fuzz targets compile
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --all-targets --locked --features "kms-daemon/fips,kms-daemon/tpm2,kms-cli/fips,kms-cli/tpm2" -- -D warnings
+          cargo check --locked -p kms-daemon --features dev-server
+          cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
+
+  linux-build-and-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: default
+            features: "kms-daemon/tpm2,kms-cli/tpm2"
+            seal_features: "tpm2"
+            self_test_flag: "--self-test"
+            apt_extra: ""
+          - profile: fips
+            features: "kms-daemon/fips,kms-cli/fips,kms-daemon/tpm2,kms-cli/tpm2"
+            seal_features: "tpm2,fips"
+            self_test_flag: "--fips-self-test"
+            apt_extra: "golang-go"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: linux-${{ matrix.profile }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+      - name: Install Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev swtpm swtpm-tools ${{ matrix.apt_extra }}
+      - name: Build & test (${{ matrix.profile }})
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked --features "${{ matrix.features }}"
+          cargo build --release --locked -p kms-daemon -p kms-cli --features "${{ matrix.features }}"
+          ./target/release/kms-daemon ${{ matrix.self_test_flag }}
+          ./target/release/kms-cli info
+      - name: Verify dev-server is rejected in release builds
+        run: |
+          set -euo pipefail
+          if out="$(cargo build --release --locked -p kms-daemon --features dev-server 2>&1)"; then
+            echo "FAIL: release dev-server build should have failed" >&2
+            exit 1
+          fi
+          printf '%s\n' "$out"
+          grep -qF 'The `dev-server` feature (in-memory unsealed mode) is strictly forbidden in release builds.' <<<"$out"
+      - name: Run swtpm TPM 2.0 sealing & PolicyAuthorize tests (--ignored)
+        run: |
+          set -euo pipefail
+          TMP_TPM="$(mktemp -d)"
+          read -r TPM_PORT CTRL_PORT < <(python3 -c '
+          import socket
+          for _ in range(50):
+              s1 = socket.socket()
+              s1.bind(("127.0.0.1", 0))
+              p = s1.getsockname()[1]
+              s2 = socket.socket()
+              try:
+                  s2.bind(("127.0.0.1", p + 1))
+                  print(p, p + 1)
+                  s1.close(); s2.close()
+                  break
+              except OSError:
+                  s1.close(); s2.close()
+          else:
+              raise SystemExit("no adjacent free ports for swtpm")')
+          swtpm socket --tpm2 \
+            --tpmstate dir="$TMP_TPM" \
+            --ctrl "type=tcp,port=${CTRL_PORT},bindaddr=127.0.0.1" \
+            --server "type=tcp,port=${TPM_PORT},bindaddr=127.0.0.1" \
+            --flags not-need-init,startup-clear &
+          SWTPM_PID=$!
+          trap 'kill "$SWTPM_PID" 2>/dev/null || true; rm -rf "$TMP_TPM"' EXIT
+          ready=0
+          for _ in $(seq 1 50); do
+            if ! kill -0 "$SWTPM_PID" 2>/dev/null; then
+              echo "FAIL: swtpm exited prematurely" >&2
+              exit 1
+            fi
+            if python3 -c "import socket; s = socket.create_connection(('127.0.0.1', ${TPM_PORT}), 0.2); s.close(); s = socket.create_connection(('127.0.0.1', ${CTRL_PORT}), 0.2); s.close()" 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "FAIL: swtpm did not become ready on 127.0.0.1:${TPM_PORT}" >&2
+            exit 1
+          fi
+          # Run ONLY swtpm_* ignored tests (exclude live_tpm_smoke which expects /dev/tpmrm0).
+          KMS_TPM_TCTI="swtpm:host=127.0.0.1,port=${TPM_PORT}" \
+            cargo test -p kms-seal --features "${{ matrix.seal_features }}" --locked -- --ignored swtpm_ --test-threads=1
+      - name: Run Gate 5 binary scan only (avoid duplicate deny/audit installs)
+        run: ./scripts/pqc-audit-gates.sh --binary-only --require-binary
+
+  windows-build-and-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [default, fips]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: win-${{ matrix.profile }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+      - name: Install Windows FIPS toolchain
+        if: matrix.profile == 'fips'
+        run: |
+          # Pin exact Chocolatey package versions from `choco list` after first verified runner build.
+          choco install -y nasm ninja cmake llvm golang
+          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
+          echo "C:\Program Files\CMake\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          echo "C:\Program Files\Go\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
+          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          cargo install --force --locked bindgen-cli@0.73.2
+      - name: Build, test & Gate 5 scan Windows (${{ matrix.profile }})
+        run: |
+          $targetDir = "target\x86_64-pc-windows-msvc\release"
+          if ("${{ matrix.profile }}" -eq "fips") {
+            cargo test --workspace --locked --target x86_64-pc-windows-msvc --features "kms-daemon/fips,kms-cli/fips"
+            cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips"
+            $dlls = Get-ChildItem -Path $targetDir -Filter "aws_lc_fips_*.dll" -Recurse
+            if ($dlls.Count -lt 2) { throw "Missing companion aws_lc_fips_*.dll artifacts!" }
+            $stage = "target\fips-stage"
+            New-Item -ItemType Directory -Force -Path $stage | Out-Null
+            Copy-Item "$targetDir\kms-daemon.exe" $stage\
+            Copy-Item "$targetDir\kms-cli.exe" $stage\
+            $dlls | Copy-Item -Destination $stage\
+            & "$stage\kms-daemon.exe" --fips-self-test
+            & "$stage\kms-cli.exe" info
+            $scanFiles = Get-ChildItem -Path $stage -File | Where-Object { $_.Extension -in ".exe", ".dll" }
+          } else {
+            cargo test --workspace --locked --target x86_64-pc-windows-msvc --features "kms-daemon/prebuilt-nasm"
+            cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/prebuilt-nasm"
+            & "$targetDir\kms-daemon.exe" --self-test
+            & "$targetDir\kms-cli.exe" info
+            $scanFiles = @("$targetDir\kms-daemon.exe", "$targetDir\kms-cli.exe")
+          }
+          # Gate 5 (Windows): scan ASCII and UTF-16LE bytes for embedded static OpenSSL < 3.5.
+          $pat = 'OpenSSL ([0-2]|3\.[0-4])\.'
+          foreach ($f in $scanFiles) {
+            $bytes = [System.IO.File]::ReadAllBytes($f)
+            $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
+            $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
+            if ([regex]::IsMatch($ascii, $pat) -or [regex]::IsMatch($utf16, $pat)) {
+              throw "FAIL: Static OpenSSL < 3.5 detected in $f"
+            }
+          }
+
+  ci-gate:
+    # Single deterministic required check for branch protection (safe with docs-only skip).
+    needs: [changes, fmt-clippy-fuzzcheck, linux-build-and-test, windows-build-and-test]
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Assert all required jobs succeeded or were cleanly skipped
+        shell: bash
+        run: |
+          set -euo pipefail
+          [ "${{ needs.changes.result }}" = "success" ]
+          for r in "${{ needs.fmt-clippy-fuzzcheck.result }}" "${{ needs.linux-build-and-test.result }}" "${{ needs.windows-build-and-test.result }}"; do
+            case "$r" in
+              success|skipped) ;;
+              *) echo "FAIL: upstream job result=$r" >&2; exit 1 ;;
+            esac
+          done
