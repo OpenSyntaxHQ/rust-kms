@@ -1,0 +1,142 @@
+name: MSRV & Cross-Target Feature Matrix
+
+on:
+  schedule:
+    - cron: "30 4 * * 0"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/*/Cargo.toml"
+      - "bins/*/Cargo.toml"
+      - "fuzz/Cargo.toml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: msrv-matrix-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  msrv-1-90:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: "1.90.0"
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: linux-msrv-1-90
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev
+      - name: Check workspace at declared MSRV 1.90.0
+        run: |
+          cargo check --workspace --locked
+          cargo check --workspace --locked --features "kms-daemon/tpm2,kms-cli/tpm2"
+
+  feature-matrix:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: linux-feature-matrix
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev golang-go
+      - name: Install pinned cargo-hack
+        run: cargo install --locked cargo-hack@0.6.48
+      - name: Check valid daemon/cli feature combinations
+        run: |
+          cargo check --locked -p kms-daemon -p kms-cli --features "kms-daemon/tpm2,kms-cli/tpm2"
+          cargo check --locked -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips"
+          cargo check --locked -p kms-daemon --features dev-server
+          cargo hack check --locked --each-feature -p kms-policy -p kms-os -p kms-audit -p kms-store -p kms-auth -p kms-keys -p kms-sdk
+          cargo check --locked -p kms-core --no-default-features --features fips
+          cargo check --locked -p kms-core --no-default-features --features non-fips
+
+  cross-aarch64-linux:
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-unknown-linux-gnu
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: linux-arm64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev golang-go
+      - name: Check & test aarch64-unknown-linux-gnu (default + fips/tpm2)
+        run: |
+          cargo test --workspace --locked
+          cargo check --workspace --locked --features "kms-daemon/fips,kms-daemon/tpm2,kms-cli/fips,kms-cli/tpm2"
+
+  cross-aarch64-windows:
+    # Active shipping target confirmed — compile-check cross-target on Windows x64 runner via clang-cl.
+    runs-on: windows-2022
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: "1.100.1"
+          targets: aarch64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+        with:
+          shared-key: win-arm64-check
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: false
+      - name: Check aarch64-pc-windows-msvc workspace (default)
+        run: |
+          cargo check --workspace --locked --target aarch64-pc-windows-msvc
