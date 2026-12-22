@@ -68,8 +68,8 @@ mod tests {
 
         // Mutated share fails checksum check
         let mut bad = shares[0].to_string();
-        bad.pop();
-        bad.push(if bad.ends_with('A') { 'B' } else { 'A' });
+        let last = bad.pop().ok_or("empty share")?;
+        bad.push(if last == 'A' { 'B' } else { 'A' });
         let with_bad = vec![bad, shares[1].to_string(), shares[2].to_string()];
         assert!(
             provider
