@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+
+[package]
+name = "rust-kms-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "AGPL-3.0-only"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+kms-core = { path = "../crates/kms-core" }
+kms-policy = { path = "../crates/kms-policy" }
+kms-store = { path = "../crates/kms-store" }
+kms-seal = { path = "../crates/kms-seal" }
+kms-audit = { path = "../crates/kms-audit" }
+kms-transport = { path = "../crates/kms-transport" }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+uuid = "1.29.3"
+
+[[bin]]
+name = "fuzz_envelope_decode"
+path = "fuzz_targets/fuzz_envelope_decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ipc_frame"
+path = "fuzz_targets/fuzz_ipc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_policy_eval"
+path = "fuzz_targets/fuzz_policy_eval.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_shamir_share"
+path = "fuzz_targets/fuzz_shamir_share.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_audit_verify"
+path = "fuzz_targets/fuzz_audit_verify.rs"
+test = false
+doc = false
+bench = false
