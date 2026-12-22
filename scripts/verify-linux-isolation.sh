@@ -160,6 +160,8 @@ chown root:kms /etc/rust-kms/policies/default.toml
 chmod 0640 /etc/rust-kms/policies/default.toml
 
 INIT_OUT="$TMPDIR_ISO/init.out"
+# Script runs as root; redirect intentionally writes to root-owned $INIT_OUT (0700 tmpdir), not as `kms`.
+# shellcheck disable=SC2024
 sudo -u kms /usr/local/bin/kms-cli init \
   --data-dir /var/lib/rust-kms \
   --audit-dir /var/log/rust-kms \

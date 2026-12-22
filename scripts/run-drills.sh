@@ -123,6 +123,7 @@ printf "v1-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | 
 printf "v2-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | grep -q '"version": 2'
 [ "$("$CLI" --socket "$SOCK" kv get prod/app/db --version 1)" = "v1-secret" ]
 [ "$("$CLI" --socket "$SOCK" kv get prod/app/db)" = "v2-secret" ]
+# shellcheck disable=SC2016
 "$CLI" --socket "$SOCK" exec --clean-env --secret MY_DB=prod/app/db -- /bin/sh -c 'test "$MY_DB" = "v2-secret"'
 
 echo "=== Drill A: Backup -> Wipe data_dir -> Blank-directory restore ==="
