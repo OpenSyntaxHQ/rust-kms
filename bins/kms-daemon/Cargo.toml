@@ -14,7 +14,6 @@ default = []
 fips = ["kms-core/fips", "kms-seal/fips", "kms-transport/fips"]
 prebuilt-nasm = ["kms-core/prebuilt-nasm"]
 tpm2 = ["kms-seal/tpm2"]
-dev-server = []
 
 [dependencies]
 kms-os.workspace = true

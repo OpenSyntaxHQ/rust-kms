@@ -21,7 +21,6 @@ In scope:
 - CLI, daemon, and SDK security boundaries (`kms-daemon`, `kms-cli`, `kms-sdk`)
 
 Out of scope:
-- Vulnerabilities requiring the `dev-server` feature (development-only, rejected in release builds)
 - Known unfinished or platform-pending components (such as unimplemented Windows CNG backends)
 - Issues reported solely against unpatched third-party dependencies without demonstrating impact in `rust-kms` (please report upstream and let us know)
 

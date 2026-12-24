@@ -86,13 +86,12 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev golang-go
-      - name: Check formatting, clippy, dev-server debug build & fuzz targets compile
+      - name: Check formatting, Clippy, and fuzz target compilation
         run: |
           cargo fmt --all -- --check
           cargo fmt --manifest-path fuzz/Cargo.toml -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
           cargo clippy --workspace --all-targets --locked --features "kms-daemon/fips,kms-daemon/tpm2,kms-cli/fips,kms-cli/tpm2" -- -D warnings
-          cargo check --locked -p kms-daemon --features dev-server
           cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
 
   linux-build-and-test:
@@ -147,16 +146,6 @@ jobs:
           cargo build --release --locked -p kms-daemon -p kms-cli --features "$FEATURES"
           ./target/release/kms-daemon "$SELF_TEST_FLAG"
           ./target/release/kms-cli info
-      - name: Verify dev-server is rejected in release builds
-        run: |
-          set -euo pipefail
-          if out="$(cargo build --release --locked -p kms-daemon --features dev-server 2>&1)"; then
-            echo "FAIL: release dev-server build should have failed" >&2
-            exit 1
-          fi
-          printf '%s\n' "$out"
-          # shellcheck disable=SC2016
-          grep -qF 'The `dev-server` feature (in-memory unsealed mode) is strictly forbidden in release builds.' <<<"$out"
       - name: Run swtpm TPM 2.0 sealing & PolicyAuthorize tests (--ignored)
         env:
           SEAL_FEATURES: ${{ matrix.seal_features }}

@@ -81,7 +81,6 @@ jobs:
         run: |
           cargo check --locked -p kms-daemon -p kms-cli --features "kms-daemon/tpm2,kms-cli/tpm2"
           cargo check --locked -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips"
-          cargo check --locked -p kms-daemon --features dev-server
           cargo hack check --locked --each-feature -p kms-policy -p kms-os -p kms-audit -p kms-store -p kms-auth -p kms-keys -p kms-sdk
           cargo check --locked -p kms-core --no-default-features --features fips
           cargo check --locked -p kms-core --no-default-features --features non-fips

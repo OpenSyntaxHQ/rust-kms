@@ -1,8 +1,3 @@
-#[cfg(all(feature = "dev-server", not(debug_assertions)))]
-compile_error!(
-    "The `dev-server` feature (in-memory unsealed mode) is strictly forbidden in release builds."
-);
-
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
