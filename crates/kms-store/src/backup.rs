@@ -149,17 +149,7 @@ fn read_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, StoreError
 }
 
 fn sync_dir(dir: &Path) -> Result<(), StoreError> {
-    #[cfg(unix)]
-    {
-        if let Ok(d) = std::fs::File::open(dir) {
-            d.sync_all()?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
-    }
-    Ok(())
+    Ok(kms_os::offline::sync_dir(dir)?)
 }
 
 fn write_file_atomic_exclusive(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
@@ -818,57 +808,6 @@ pub fn create_encrypted_backup_with_options(
     Ok(manifest)
 }
 
-fn create_staging_dir(target_dir: &Path) -> Result<std::path::PathBuf, StoreError> {
-    let staging = target_dir.join(format!(".restore-staging-{}", Uuid::new_v4()));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new().mode(0o700).create(&staging)?;
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(&staging)?;
-        if let Err(e) = kms_os::set_private_path_permissions(&staging, 0o700) {
-            let _ = std::fs::remove_dir(&staging);
-            return Err(StoreError::Io(std::io::Error::other(e.to_string())));
-        }
-    }
-    Ok(staging)
-}
-
-fn commit_staging_to_empty_target(staging: &Path, target_dir: &Path) -> Result<(), StoreError> {
-    let pairs = [
-        (staging.join("state.redb"), target_dir.join("state.redb")),
-        (staging.join("sealed.mek"), target_dir.join("sealed.mek")),
-    ];
-    let mut placed = Vec::new();
-    let res = (|| -> Result<(), StoreError> {
-        for (src, dst) in &pairs {
-            #[cfg(unix)]
-            {
-                std::fs::hard_link(src, dst)?;
-                placed.push(dst.clone());
-            }
-            #[cfg(not(unix))]
-            {
-                if std::fs::symlink_metadata(dst).is_ok() {
-                    return Err(StoreError::AlreadyExists(dst.display().to_string()));
-                }
-                std::fs::rename(src, dst)?;
-                placed.push(dst.clone());
-            }
-        }
-        sync_dir(target_dir)?;
-        Ok(())
-    })();
-    if res.is_err() {
-        for dst in placed {
-            let _ = std::fs::remove_file(dst);
-        }
-    }
-    res
-}
-
 fn stage_restore_files(
     parsed: &ParsedBackupV2<'_>,
     db_bytes: &[u8],
@@ -890,257 +829,251 @@ fn stage_restore_files(
     Ok(())
 }
 
-/// Decrypts and verifies a `mek-seed` `RKMSBAK2` backup bundle into an empty non-symlink `0700`
-/// `target_dir` via a `0700` staging directory.
+/// A bounded archive image shared by preflight and payload verification.
+pub struct BackupReader {
+    bytes: Vec<u8>,
+    manifest: BackupManifest,
+    sealed: Vec<u8>,
+}
+
+impl std::fmt::Debug for BackupReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BackupReader")
+            .field("instance", &self.manifest.instance_uuid)
+            .finish_non_exhaustive()
+    }
+}
+
+enum Unlock<'a> {
+    Seed(&'a [u8; 32]),
+    Recipient(&'a StoredKemSecret),
+}
+
+impl BackupReader {
+    pub fn open(path: &Path, pin: Option<(AlgId, &[u8])>) -> Result<Self, StoreError> {
+        let bytes = read_file_capped(
+            path,
+            MAX_BACKUP_DB_BYTES
+                + MAX_MANIFEST_LEN
+                + MAX_SEALED_MEK_LEN
+                + MAX_WRAPPED_CEK_LEN
+                + MAX_SIG_LEN
+                + 1024,
+        )?;
+        let parsed = parse_backup_v2(&bytes)?;
+        let m = &parsed.manifest;
+        if m.schema_version != SCHEMA_VERSION {
+            return Err(StoreError::SchemaMismatch {
+                found: m.schema_version,
+                expected: SCHEMA_VERSION,
+            });
+        }
+        verify_manifest_signature(&parsed, pin)?;
+        if m.manifest_sig_alg.is_some() != m.manifest_sig_pubkey_hex.is_some()
+            || m.manifest_sig_alg.is_some() == parsed.sig_bytes.is_empty()
+            || !ct_eq(
+                hex::encode(sha384(parsed.sealed_mek_bytes)).as_bytes(),
+                m.sealed_mek_sha384.as_bytes(),
+            )
+        {
+            return Err(StoreError::MetaMacMismatch("invalid backup header".into()));
+        }
+        match m.backup_mode.as_str() {
+            BACKUP_MODE_MEK_SEED
+                if m.recipient_kem_alg.is_none() && parsed.wrapped_cek_bytes.is_empty() => {}
+            BACKUP_MODE_PQ_HPKE if m.hkdf_salt_hex.is_none() => {
+                let env = KmsEnvelopeV1::decode(parsed.wrapped_cek_bytes)?;
+                if env.key_uuid != m.instance_uuid
+                    || env.key_version != 1
+                    || !env.alg_id.is_kem()
+                    || env.mode != kms_core::EnvelopeMode::HpkeBase
+                    || m.recipient_kem_alg.as_deref() != Some(env.alg_id.as_str())
+                {
+                    return Err(StoreError::MetaMacMismatch(
+                        "recipient envelope mismatch".into(),
+                    ));
+                }
+            }
+            _ => {
+                return Err(StoreError::MetaMacMismatch(
+                    "invalid backup mode or parameters".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            sealed: parsed.sealed_mek_bytes.to_vec(),
+            manifest: parsed.manifest,
+            bytes,
+        })
+    }
+
+    pub fn manifest(&self) -> &BackupManifest {
+        &self.manifest
+    }
+    pub fn sealed_mek(&self) -> &[u8] {
+        &self.sealed
+    }
+
+    fn stage(&self, unlock: Unlock<'_>, dir: &Path) -> Result<(), StoreError> {
+        ensure_dir_empty(dir)?;
+        let parsed = parse_backup_v2(&self.bytes)?;
+        let plain = match unlock {
+            Unlock::Seed(seed) if self.manifest.backup_mode == BACKUP_MODE_MEK_SEED => {
+                let key = derive_backup_enc_key(seed, &self.manifest)?;
+                aes256_gcm_open_raw(
+                    key.as_bytes(),
+                    &parsed.nonce,
+                    parsed.aad_bytes,
+                    parsed.ct_bytes,
+                )?
+            }
+            Unlock::Recipient(secret)
+                if self.manifest.recipient_kem_alg.as_deref() == Some(secret.alg_id.as_str()) =>
+            {
+                let env = KmsEnvelopeV1::decode(parsed.wrapped_cek_bytes)?;
+                let cek = hpke_open_secret(
+                    secret,
+                    &env,
+                    &hpke_backup_context(self.manifest.instance_uuid),
+                    None,
+                )?;
+                let key: &[u8; 32] = cek
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| StoreError::MetaMacMismatch("invalid CEK length".into()))?;
+                aes256_gcm_open_raw(key, &parsed.nonce, parsed.aad_bytes, parsed.ct_bytes)?
+            }
+            _ => {
+                return Err(StoreError::MetaMacMismatch(
+                    "backup mode or recipient mismatch".into(),
+                ));
+            }
+        };
+        stage_restore_files(&parsed, &plain, dir)
+    }
+
+    /// Verify the archive and the authenticated store in the private installation workspace.
+    pub fn stage_verified(
+        &self,
+        op: &crate::install::Install,
+        keys: DerivedSubkeys,
+        recipient: Option<&StoredKemSecret>,
+    ) -> Result<KmsStore, StoreError> {
+        if op.journal().instance != self.manifest.instance_uuid
+            || op.journal().phase != crate::install::Phase::Preparing
+        {
+            return Err(StoreError::StateRootMismatch);
+        }
+        let unlock = recipient.map_or(
+            Unlock::Seed(keys.backup_kek_seed.as_bytes()),
+            Unlock::Recipient,
+        );
+        let staging = op.stage();
+        self.stage(unlock, &staging)?;
+        let mut store = KmsStore::open(&staging.join("state.redb"), keys)?;
+        if store.instance_uuid() != self.manifest.instance_uuid || !store.check_integrity()? {
+            return Err(StoreError::StateRootMismatch);
+        }
+        store.put_meta(
+            META_LAST_VERIFIED_BACKUP,
+            &kms_os::unix_now_secs().to_be_bytes(),
+        )?;
+        Ok(store)
+    }
+
+    fn begin(&self, dir: &Path) -> Result<crate::install::Install, StoreError> {
+        let lock = kms_os::offline::InstanceLock::acquire(dir)?;
+        for entry in std::fs::read_dir(dir)? {
+            if entry?.file_name() != kms_os::offline::LOCK {
+                return Err(StoreError::AlreadyExists(dir.display().to_string()));
+            }
+        }
+        Ok(crate::install::Install::begin(
+            lock,
+            self.manifest.instance_uuid,
+            crate::install::Kind::Extract,
+            None,
+            false,
+            false,
+        )?)
+    }
+
+    fn extract(self, dir: &Path, unlock: Unlock<'_>) -> Result<BackupManifest, StoreError> {
+        let mut op = self.begin(dir)?;
+        if let Err(error) = self.stage(unlock, &op.stage()) {
+            op.rollback()?;
+            return Err(error);
+        }
+        op.prepare()?;
+        op.publish(|_| Ok(()))?;
+        op.finish()?;
+        Ok(self.manifest)
+    }
+
+    fn restore(
+        self,
+        dir: &Path,
+        keys: DerivedSubkeys,
+        recipient: Option<&StoredKemSecret>,
+    ) -> Result<(BackupManifest, KmsStore), StoreError> {
+        let mut op = self.begin(dir)?;
+        let staged = match self.stage_verified(&op, keys, recipient) {
+            Ok(store) => store,
+            Err(error) => {
+                op.rollback()?;
+                return Err(error);
+            }
+        };
+        let keys = staged.into_subkeys();
+        op.prepare()?;
+        op.publish(|target| {
+            let uuid = KmsStore::verify_offline(&target.join("state.redb"), &keys)
+                .map_err(std::io::Error::other)?;
+            if uuid != self.manifest.instance_uuid {
+                return Err(std::io::Error::other(
+                    "installed database identity mismatch",
+                ));
+            }
+            Ok(())
+        })?;
+        let lock = op.finish()?;
+        let store = KmsStore::open(&lock.dir().join("state.redb"), keys)?;
+        Ok((self.manifest, store))
+    }
+}
+
 pub fn restore_encrypted_backup(
-    backup_path: &Path,
-    backup_kek_seed: &[u8; 32],
-    target_dir: &Path,
+    path: &Path,
+    seed: &[u8; 32],
+    dir: &Path,
 ) -> Result<BackupManifest, StoreError> {
-    kms_os::verify_private_directory(target_dir)
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-    ensure_dir_empty(target_dir)?;
-
-    let raw = read_file_capped(
-        backup_path,
-        MAX_BACKUP_DB_BYTES
-            + MAX_MANIFEST_LEN
-            + MAX_SEALED_MEK_LEN
-            + MAX_WRAPPED_CEK_LEN
-            + MAX_SIG_LEN
-            + 1024,
-    )?;
-    let parsed = parse_backup_v2(&raw)?;
-    if parsed.manifest.schema_version != SCHEMA_VERSION {
-        return Err(StoreError::SchemaMismatch {
-            found: parsed.manifest.schema_version,
-            expected: SCHEMA_VERSION,
-        });
-    }
-    if parsed.manifest.backup_mode != BACKUP_MODE_MEK_SEED {
-        return Err(StoreError::MetaMacMismatch(format!(
-            "backup mode `{}` requires PQ-HPKE restore",
-            parsed.manifest.backup_mode
-        )));
-    }
-    verify_manifest_signature(&parsed, None)?;
-    let enc_key = derive_backup_enc_key(backup_kek_seed, &parsed.manifest)?;
-    let plain = aes256_gcm_open_raw(
-        enc_key.as_bytes(),
-        &parsed.nonce,
-        parsed.aad_bytes,
-        parsed.ct_bytes,
-    )?;
-    let staging = create_staging_dir(target_dir)?;
-    let res = (|| -> Result<(), StoreError> {
-        stage_restore_files(&parsed, plain.as_slice(), &staging)?;
-        commit_staging_to_empty_target(&staging, target_dir)?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&staging);
-    res?;
-    Ok(parsed.manifest)
+    BackupReader::open(path, None)?.extract(dir, Unlock::Seed(seed))
 }
 
-/// Restores a `mek-seed` `RKMSBAK2` backup into a sibling/child `0700` staging directory,
-/// verifies `KmsStore::open` + `check_integrity()`, commits into the verified-empty `target_dir`
-/// only after verification passes, and updates `META_LAST_VERIFIED_BACKUP`.
 pub fn restore_encrypted_backup_verified(
-    backup_path: &Path,
-    subkeys: DerivedSubkeys,
-    target_dir: &Path,
-    verify_signing_pubkey: Option<(AlgId, &[u8])>,
+    path: &Path,
+    keys: DerivedSubkeys,
+    dir: &Path,
+    pin: Option<(AlgId, &[u8])>,
 ) -> Result<(BackupManifest, KmsStore), StoreError> {
-    kms_os::verify_private_directory(target_dir)
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-    ensure_dir_empty(target_dir)?;
-
-    let raw = read_file_capped(
-        backup_path,
-        MAX_BACKUP_DB_BYTES
-            + MAX_MANIFEST_LEN
-            + MAX_SEALED_MEK_LEN
-            + MAX_WRAPPED_CEK_LEN
-            + MAX_SIG_LEN
-            + 1024,
-    )?;
-    let parsed = parse_backup_v2(&raw)?;
-    if parsed.manifest.schema_version != SCHEMA_VERSION {
-        return Err(StoreError::SchemaMismatch {
-            found: parsed.manifest.schema_version,
-            expected: SCHEMA_VERSION,
-        });
-    }
-    if parsed.manifest.backup_mode != BACKUP_MODE_MEK_SEED {
-        return Err(StoreError::MetaMacMismatch(format!(
-            "backup mode `{}` requires PQ-HPKE restore",
-            parsed.manifest.backup_mode
-        )));
-    }
-    verify_manifest_signature(&parsed, verify_signing_pubkey)?;
-    let enc_key = derive_backup_enc_key(subkeys.backup_kek_seed.as_bytes(), &parsed.manifest)?;
-    let plain = aes256_gcm_open_raw(
-        enc_key.as_bytes(),
-        &parsed.nonce,
-        parsed.aad_bytes,
-        parsed.ct_bytes,
-    )?;
-    let staging = create_staging_dir(target_dir)?;
-    let store_res = (|| -> Result<KmsStore, StoreError> {
-        stage_restore_files(&parsed, plain.as_slice(), &staging)?;
-        let mut staged_store = KmsStore::open(&staging.join("state.redb"), subkeys)?;
-        if parsed.manifest.instance_uuid != staged_store.instance_uuid() {
-            return Err(StoreError::MetaMacMismatch(
-                "backup manifest instance_uuid does not match database".into(),
-            ));
-        }
-        if !staged_store.check_integrity()? {
-            return Err(StoreError::MetaMacMismatch(
-                "restored database failed redb integrity check".into(),
-            ));
-        }
-        let now = kms_os::unix_now_secs();
-        staged_store.put_meta(META_LAST_VERIFIED_BACKUP, &now.to_be_bytes())?;
-        let kept_subkeys = staged_store.into_subkeys();
-        commit_staging_to_empty_target(&staging, target_dir)?;
-        KmsStore::open(&target_dir.join("state.redb"), kept_subkeys)
-    })();
-    let _ = std::fs::remove_dir_all(&staging);
-    Ok((parsed.manifest, store_res?))
+    BackupReader::open(path, pin)?.restore(dir, keys, None)
 }
 
-/// Restores a `pq-hpke` `RKMSBAK2` backup using the offline recipient's KEM private key into an
-/// empty non-symlink `0700` `target_dir` via a `0700` staging directory.
 pub fn restore_encrypted_backup_pq_hpke(
-    backup_path: &Path,
-    recipient_kem: &StoredKemSecret,
-    target_dir: &Path,
-    verify_signing_pubkey: Option<(AlgId, &[u8])>,
+    path: &Path,
+    secret: &StoredKemSecret,
+    dir: &Path,
+    pin: Option<(AlgId, &[u8])>,
 ) -> Result<BackupManifest, StoreError> {
-    kms_os::verify_private_directory(target_dir)
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-    ensure_dir_empty(target_dir)?;
-
-    let raw = read_file_capped(
-        backup_path,
-        MAX_BACKUP_DB_BYTES
-            + MAX_MANIFEST_LEN
-            + MAX_SEALED_MEK_LEN
-            + MAX_WRAPPED_CEK_LEN
-            + MAX_SIG_LEN
-            + 1024,
-    )?;
-    let parsed = parse_backup_v2(&raw)?;
-    if parsed.manifest.schema_version != SCHEMA_VERSION {
-        return Err(StoreError::SchemaMismatch {
-            found: parsed.manifest.schema_version,
-            expected: SCHEMA_VERSION,
-        });
-    }
-    if parsed.manifest.backup_mode != BACKUP_MODE_PQ_HPKE {
-        return Err(StoreError::MetaMacMismatch(format!(
-            "backup mode `{}` is not pq-hpke",
-            parsed.manifest.backup_mode
-        )));
-    }
-    if parsed.manifest.recipient_kem_alg.as_deref() != Some(recipient_kem.alg_id.as_str()) {
-        return Err(StoreError::MetaMacMismatch(
-            "backup recipient_kem_alg mismatch".into(),
-        ));
-    }
-    verify_manifest_signature(&parsed, verify_signing_pubkey)?;
-
-    let env = KmsEnvelopeV1::decode(parsed.wrapped_cek_bytes)?;
-    let ctx = hpke_backup_context(parsed.manifest.instance_uuid);
-    let cek_vec = hpke_open_secret(recipient_kem, &env, &ctx, None)?;
-    let cek: [u8; 32] = cek_vec
-        .as_slice()
-        .try_into()
-        .map_err(|_| StoreError::MetaMacMismatch("unwrapped backup CEK length != 32".into()))?;
-    let plain = aes256_gcm_open_raw(&cek, &parsed.nonce, parsed.aad_bytes, parsed.ct_bytes)?;
-    let staging = create_staging_dir(target_dir)?;
-    let res = (|| -> Result<(), StoreError> {
-        stage_restore_files(&parsed, plain.as_slice(), &staging)?;
-        commit_staging_to_empty_target(&staging, target_dir)?;
-        Ok(())
-    })();
-    let _ = std::fs::remove_dir_all(&staging);
-    res?;
-    Ok(parsed.manifest)
+    BackupReader::open(path, pin)?.extract(dir, Unlock::Recipient(secret))
 }
 
-/// Restores a `pq-hpke` `RKMSBAK2` backup via a `0700` staging directory, verifies
-/// `KmsStore::open` + `check_integrity()`, commits into the verified-empty `target_dir` only
-/// after verification succeeds, and updates `META_LAST_VERIFIED_BACKUP`.
 pub fn restore_encrypted_backup_pq_hpke_verified(
-    backup_path: &Path,
-    recipient_kem: &StoredKemSecret,
-    subkeys: DerivedSubkeys,
-    target_dir: &Path,
-    verify_signing_pubkey: Option<(AlgId, &[u8])>,
+    path: &Path,
+    secret: &StoredKemSecret,
+    keys: DerivedSubkeys,
+    dir: &Path,
+    pin: Option<(AlgId, &[u8])>,
 ) -> Result<(BackupManifest, KmsStore), StoreError> {
-    kms_os::verify_private_directory(target_dir)
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-    ensure_dir_empty(target_dir)?;
-
-    let raw = read_file_capped(
-        backup_path,
-        MAX_BACKUP_DB_BYTES
-            + MAX_MANIFEST_LEN
-            + MAX_SEALED_MEK_LEN
-            + MAX_WRAPPED_CEK_LEN
-            + MAX_SIG_LEN
-            + 1024,
-    )?;
-    let parsed = parse_backup_v2(&raw)?;
-    if parsed.manifest.schema_version != SCHEMA_VERSION {
-        return Err(StoreError::SchemaMismatch {
-            found: parsed.manifest.schema_version,
-            expected: SCHEMA_VERSION,
-        });
-    }
-    if parsed.manifest.backup_mode != BACKUP_MODE_PQ_HPKE {
-        return Err(StoreError::MetaMacMismatch(format!(
-            "backup mode `{}` is not pq-hpke",
-            parsed.manifest.backup_mode
-        )));
-    }
-    if parsed.manifest.recipient_kem_alg.as_deref() != Some(recipient_kem.alg_id.as_str()) {
-        return Err(StoreError::MetaMacMismatch(
-            "backup recipient_kem_alg mismatch".into(),
-        ));
-    }
-    verify_manifest_signature(&parsed, verify_signing_pubkey)?;
-
-    let env = KmsEnvelopeV1::decode(parsed.wrapped_cek_bytes)?;
-    let ctx = hpke_backup_context(parsed.manifest.instance_uuid);
-    let cek_vec = hpke_open_secret(recipient_kem, &env, &ctx, None)?;
-    let cek: [u8; 32] = cek_vec
-        .as_slice()
-        .try_into()
-        .map_err(|_| StoreError::MetaMacMismatch("unwrapped backup CEK length != 32".into()))?;
-    let plain = aes256_gcm_open_raw(&cek, &parsed.nonce, parsed.aad_bytes, parsed.ct_bytes)?;
-
-    let staging = create_staging_dir(target_dir)?;
-    let store_res = (|| -> Result<KmsStore, StoreError> {
-        stage_restore_files(&parsed, plain.as_slice(), &staging)?;
-        let mut staged_store = KmsStore::open(&staging.join("state.redb"), subkeys)?;
-        if parsed.manifest.instance_uuid != staged_store.instance_uuid() {
-            return Err(StoreError::MetaMacMismatch(
-                "backup manifest instance_uuid does not match database".into(),
-            ));
-        }
-        if !staged_store.check_integrity()? {
-            return Err(StoreError::MetaMacMismatch(
-                "restored database failed redb integrity check".into(),
-            ));
-        }
-        let now = kms_os::unix_now_secs();
-        staged_store.put_meta(META_LAST_VERIFIED_BACKUP, &now.to_be_bytes())?;
-        let kept_subkeys = staged_store.into_subkeys();
-        commit_staging_to_empty_target(&staging, target_dir)?;
-        KmsStore::open(&target_dir.join("state.redb"), kept_subkeys)
-    })();
-    let _ = std::fs::remove_dir_all(&staging);
-    Ok((parsed.manifest, store_res?))
+    BackupReader::open(path, pin)?.restore(dir, keys, Some(secret))
 }

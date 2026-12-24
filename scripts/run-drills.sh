@@ -66,6 +66,21 @@ backup_max_age_hours = 24
 [auth_bindings.unix_uids]
 "$MY_UID" = "admin:drill"
 EOF
+RESTORE_ARGS=()
+if [ "${KMS_DRILL_RECIPIENT:-0}" = 1 ]; then
+  printf '%s\n' 'synthetic drill recipient passphrase' > "$WORK/recipient.pass"
+  "$CLI" backup-recipient generate --alg ML-KEM-768 --key-file "$WORK/recipient.key" \
+    --public-key-file "$WORK/recipient.pub" --passphrase-file "$WORK/recipient.pass"
+  {
+    printf 'backup_recipient_alg = "ML-KEM-768"\n'
+    printf 'backup_signing_key_alias = "prod/rel/signer"\n'
+    printf 'backup_recipient_pubkey_b64 = "%s"\n' "$(cat "$WORK/recipient.pub")"
+    cat "$CFG"
+  } > "$WORK/config-recipient.toml"
+  mv "$WORK/config-recipient.toml" "$CFG"
+  RESTORE_ARGS+=(--recipient-key-file "$WORK/recipient.key" --recipient-passphrase-file "$WORK/recipient.pass"
+    --verify-signing-pubkey "$WORK/signer.pub")
+fi
 chmod 0600 "$CFG"
 
 echo "=== Init cluster (3-of-5 Shamir) ==="
@@ -74,6 +89,16 @@ UUID="$(sed -n 's/.*instance_uuid=\([^ ]*\).*/\1/p' "$WORK/init.out" | head -n1)
 S1="$(sed -n 's/^SHARE_1: //p' "$WORK/init.out")"
 S2="$(sed -n 's/^SHARE_2: //p' "$WORK/init.out")"
 S3="$(sed -n 's/^SHARE_3: //p' "$WORK/init.out")"
+
+# A previous CLI process may have died and released its lock during installation.
+# Startup must reject the marker before relying on the instance state.
+printf '{}\n' > "$DATA/.kms-operation.json"
+if timeout 5s "$DAEMON" --config "$CFG" > "$WORK/pending-journal.log" 2>&1; then
+  echo "FAIL: daemon admitted an incomplete offline operation" >&2
+  exit 1
+fi
+grep 'incomplete operation' "$WORK/pending-journal.log" >/dev/null
+rm "$DATA/.kms-operation.json"
 
 start_daemon() {
   "$DAEMON" --config "$CFG" >"$WORK/daemon.log" 2>&1 &
@@ -105,27 +130,58 @@ start_daemon
 "$CLI" --socket "$SOCK" status >/dev/null
 "$CLI" --socket "$SOCK" key create prod/app/dek --alg AES-256-GCM --usage encrypt-decrypt >/dev/null
 "$CLI" --socket "$SOCK" key create prod/rel/signer --alg ML-DSA-65 --usage sign-verify >/dev/null
-"$CLI" --socket "$SOCK" key list --search prod/ | grep -q "prod/app/dek"
+"$CLI" --socket "$SOCK" key list --search prod/ | grep "prod/app/dek" >/dev/null
 "$CLI" --socket "$SOCK" key pubkey prod/rel/signer --out "$WORK/signer.pub" >/dev/null
 
 printf "hello-drill-plaintext" > "$WORK/plain.bin"
 ENV_V1="$("$CLI" --socket "$SOCK" key encrypt prod/app/dek --input "$WORK/plain.bin" --ctx tenant=acme)"
-"$CLI" --socket "$SOCK" key rotate prod/app/dek | grep -q '"new_version": 2'
+"$CLI" --socket "$SOCK" key rotate prod/app/dek | grep '"new_version": 2' >/dev/null
 DEC_V1="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
 [ "$DEC_V1" = "hello-drill-plaintext" ] || { echo "FAIL: v1 decrypt mismatch after rotation"; exit 1; }
-"$CLI" --socket "$SOCK" key usage prod/app/dek | grep -q "admin:drill"
+"$CLI" --socket "$SOCK" key usage prod/app/dek | grep "admin:drill" >/dev/null
 
 printf "release-binary-bytes" > "$WORK/app.bin"
 "$CLI" --socket "$SOCK" sign-artifact --key prod/rel/signer --input "$WORK/app.bin" --output "$WORK/app.sig" >/dev/null
-"$CLI" verify-artifact --alg ML-DSA-65 --pubkey "$WORK/signer.pub" --input "$WORK/app.bin" --signature "$WORK/app.sig" | grep -q "VERIFY=PASS"
+"$CLI" verify-artifact --alg ML-DSA-65 --pubkey "$WORK/signer.pub" --input "$WORK/app.bin" --signature "$WORK/app.sig" | grep "VERIFY=PASS" >/dev/null
 
-printf "v1-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | grep -q '"version": 1'
-printf "v2-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | grep -q '"version": 2'
+printf "v1-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | grep '"version": 1' >/dev/null
+printf "v2-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | grep '"version": 2' >/dev/null
 [ "$("$CLI" --socket "$SOCK" kv get prod/app/db --version 1)" = "v1-secret" ]
 [ "$("$CLI" --socket "$SOCK" kv get prod/app/db)" = "v2-secret" ]
 # shellcheck disable=SC2016
 "$CLI" --socket "$SOCK" exec --clean-env --secret MY_DB=prod/app/db -- /bin/sh -c 'test "$MY_DB" = "v2-secret"'
 
+# Persist a narrower list deny to exercise F01 after restoring managed policies.
+cat >> "$POL/admin.toml" <<'EOF'
+[[rules]]
+effect = "deny"
+resources = ["prod/rel/signer"]
+actions = ["kms:ListKeys"]
+EOF
+"$CLI" --socket "$SOCK" policy apply --dir "$POL" >/dev/null
+cat > "$WORK/recovery-check.py" <<'PYTHON'
+import http.client, json, os, socket
+class LocalConnection(http.client.HTTPConnection):
+    def connect(self):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.settimeout(3)
+        self.sock.connect(os.environ["SOCK"])
+conn = LocalConnection("localhost")
+if os.environ["RECOVERY_STAGE"] == "before":
+    conn.request("POST", "/v1/auth/ipc-login", json.dumps({"scope": "recovery-drill"}), {"Content-Type": "application/json"})
+    response = conn.getresponse()
+    assert response.status == 200
+    with open(os.environ["LEASE_PATH"], "w", encoding="utf-8") as token:
+        token.write(json.load(response)["lease_token"])
+else:
+    with open(os.environ["LEASE_PATH"], encoding="utf-8") as token:
+        conn.request("GET", "/v1/keys", headers={"x-kms-lease-token": token.read()})
+    response = conn.getresponse()
+    assert response.status == 200
+    aliases = {item["alias"] for item in json.load(response)["keys"]}
+    assert "prod/app/dek" in aliases and "prod/rel/signer" not in aliases
+PYTHON
+SOCK="$SOCK" LEASE_PATH="$WORK/recovery.lease" RECOVERY_STAGE=before python3 "$WORK/recovery-check.py"
 echo "=== Drill A: Backup -> Wipe data_dir -> Blank-directory restore ==="
 "$CLI" --socket "$SOCK" backup --output "$BAK" >/dev/null
 kill -TERM "$DAEMON_PID"
@@ -134,11 +190,13 @@ DAEMON_PID=""
 
 mv "$DATA" "$WORK/data.old"
 printf '%s\n%s\n%s\n' "$S1" "$S2" "$S3" \
-  | "$CLI" restore --input "$BAK" --audit-dir "$AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-stdin \
-  | grep -q "RESTORE VERIFIED"
+  | "$CLI" restore --input "$BAK" --audit-dir "$AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-stdin "${RESTORE_ARGS[@]}" \
+  | grep "RESTORE VERIFIED" >/dev/null
 mv "$RESTORE_DIR" "$DATA"
 start_daemon
+SOCK="$SOCK" LEASE_PATH="$WORK/recovery.lease" RECOVERY_STAGE=after python3 "$WORK/recovery-check.py"
 DEC_POST="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
+[ "$("$CLI" --socket "$SOCK" kv get prod/app/db --version 1)" = "v1-secret" ]
 [ "$DEC_POST" = "hello-drill-plaintext" ] || { echo "FAIL: post-restore decrypt mismatch"; exit 1; }
 
 echo "=== Drill C: Lease revocation SLA (< 10 ms) & audit --expected-tip check ==="
@@ -249,7 +307,7 @@ for i in $(seq 1 20); do
   start_daemon
 done
 "$CLI" --socket "$SOCK" key list >/dev/null
-"$CLI" --socket "$SOCK" kv list | grep -q "prod/crash/"
+"$CLI" --socket "$SOCK" kv list | grep "prod/crash/" >/dev/null
 DEC_POST_CRASH="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
 [ "$DEC_POST_CRASH" = "hello-drill-plaintext" ] || { echo "FAIL: post-SIGKILL decrypt mismatch"; exit 1; }
 kill -TERM "$DAEMON_PID"
@@ -257,9 +315,9 @@ wait "$DAEMON_PID" || true
 DAEMON_PID=""
 
 TIP_OUT="$("$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID")"
-echo "$TIP_OUT" | grep -q "VERIFIED:"
+echo "$TIP_OUT" | grep "VERIFIED:" >/dev/null
 TIP_HASH="$(printf '%s\n' "$TIP_OUT" | sed -n 's/.*tip_hash=\([0-9a-f]*\).*/\1/p' | head -n1)"
 if [ -n "$TIP_HASH" ]; then
-  "$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID" --expected-tip "$TIP_HASH" | grep -q "VERIFIED:"
+  "$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID" --expected-tip "$TIP_HASH" | grep "VERIFIED:" >/dev/null
 fi
 echo "ALL DRILLS (A, B, C, D + GATE 3 20x SIGKILL + STALE SOCKET) PASSED."

@@ -2,6 +2,7 @@
 
 pub mod aead;
 pub mod backup;
+pub mod install;
 pub mod schema;
 pub mod store;
 
@@ -302,7 +303,9 @@ mod tests {
             )
             .is_err()
         );
-        assert!(std::fs::read_dir(empty_tamper_dst.path())?.next().is_none());
+        for entry in std::fs::read_dir(empty_tamper_dst.path())? {
+            assert_eq!(entry?.file_name(), kms_os::offline::LOCK);
+        }
 
         // Non-empty target dir must be refused
         assert!(
@@ -396,6 +399,57 @@ mod tests {
             Some((AlgId::MlDsa65, &sign_sk.public_key)),
         )?;
         assert_eq!(restored_pq.audit_seq, 99);
+        Ok(())
+    }
+
+    #[test]
+    fn verified_recipient_restore_supported_kems() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let path = dir.path().join("state.redb");
+        let seal = dir.path().join("sealed.mek");
+        kms_os::offline::create_private(&seal, b"synthetic sealed artifact")?;
+        let uuid = Uuid::new_v4();
+        let mek = random_locked::<32>(true)?;
+        let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
+        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let sign = generate_signing_keypair(AlgId::MlDsa65)?;
+        for alg in [
+            AlgId::MlKem768,
+            AlgId::MlKem1024,
+            AlgId::MlKem768P256,
+            AlgId::MlKem1024P384,
+            AlgId::HybridX25519MlKem768,
+        ] {
+            let recipient = generate_kem_keypair(alg)?;
+            let public = recipient.public_key_bytes();
+            let backup = dir.path().join(format!("{}.rkmsbak", alg.as_str()));
+            create_encrypted_backup_with_options(
+                &store,
+                &path,
+                &seal,
+                &backup,
+                1,
+                "11".repeat(48),
+                BackupOptions {
+                    recipient_kem: Some((alg, &public)),
+                    signing_key: Some(&sign),
+                    header_signer: None,
+                    audit_hmac_enabled: false,
+                },
+            )?;
+            let target = tempdir()?;
+            kms_os::set_private_path_permissions(target.path(), 0o700)?;
+            let (manifest, recovered) = restore_encrypted_backup_pq_hpke_verified(
+                &backup,
+                &recipient,
+                derive()?,
+                target.path(),
+                Some((sign.alg_id, &sign.public_key)),
+            )?;
+            assert_eq!(manifest.recipient_kem_alg.as_deref(), Some(alg.as_str()));
+            assert_eq!(recovered.instance_uuid(), uuid);
+        }
         Ok(())
     }
 

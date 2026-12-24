@@ -991,6 +991,63 @@ mod tests {
     }
 
     #[test]
+    fn backup_restore_preserves_approval_snapshot() -> Result<(), Box<dyn std::error::Error>> {
+        struct Scratch(std::path::PathBuf);
+        impl Drop for Scratch {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let root =
+            Scratch(std::env::temp_dir().join(format!("kms-auth-restore-{}", Uuid::new_v4())));
+        kms_os::offline::private_dir(&root.0)?;
+        let source = root.0.join("source");
+        let target = root.0.join("target");
+        for dir in [&source, &target] {
+            kms_os::offline::private_dir(dir)?;
+        }
+        let db = source.join("state.redb");
+        let sealed = source.join("sealed.mek");
+        let archive = source.join("backup.rkmsbak");
+        kms_os::offline::create_private(&sealed, b"synthetic seal")?;
+        let uuid = uuid::Uuid::new_v4();
+        let mek = kms_core::random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
+        let store = Arc::new(KmsStore::create(&db, uuid, derive()?, "pq-hybrid")?);
+        let leases = LeaseManager::load(store.clone())?;
+        let (principal, action, resource, peer) =
+            ("svc:test", "kms:Sign", "prod/app/key", "unix:uid=1");
+        let active = leases.issue_step_up(principal, action, resource, peer)?;
+        let consumed = leases.issue_step_up(principal, action, "prod/app/other", peer)?;
+        leases.consume_step_up(&consumed.token, principal, action, "prod/app/other", peer)?;
+        let expires = kms_os::unix_now_secs() + STEP_UP_TTL_SECS;
+        let nonce = "backup-test-nonce";
+        assert!(leases.consume_step_up_nonce(nonce, expires)?);
+        kms_store::create_encrypted_backup(&store, &db, &sealed, &archive, 1, "00".repeat(48))?;
+        let (_, restored) =
+            kms_store::restore_encrypted_backup_verified(&archive, derive()?, &target, None)?;
+        let restored = LeaseManager::load(Arc::new(restored))?;
+        assert!(!restored.consume_step_up_nonce(nonce, expires)?);
+        assert!(
+            restored
+                .consume_step_up(&consumed.token, principal, action, "prod/app/other", peer)
+                .is_err()
+        );
+        assert!(
+            restored
+                .consume_step_up(&active.token, principal, action, resource, "unix:uid=2")
+                .is_err()
+        );
+        restored.consume_step_up(&active.token, principal, action, resource, peer)?;
+        assert!(
+            restored
+                .consume_step_up(&active.token, principal, action, resource, peer)
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn revoke_by_hash_and_step_up_binding() -> Result<(), Box<dyn std::error::Error>> {
         let (path, store) = temp_store()?;
         let mgr = LeaseManager::load(store)?;

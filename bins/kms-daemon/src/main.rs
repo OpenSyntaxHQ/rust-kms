@@ -665,6 +665,9 @@ fn parse_recipient_kem(
                 .filter(|a| a.is_kem())
                 .ok_or_else(|| format!("invalid backup_recipient_alg `{alg_s}`"))?;
             let pk = B64.decode(pk_b64.trim())?;
+            // Exercise the actual compiled provider before accepting this backup configuration.
+            kms_core::kem_encapsulate_public(alg, &pk)
+                .map_err(|_| "unsupported or invalid backup recipient public key")?;
             Ok(Some((alg, pk)))
         }
         (None, None) => Ok(None),
@@ -787,6 +790,8 @@ async fn run_daemon(
 
     // MANDATORY FIRST ACTION: Harden process dumps, umask, and data_dir permissions (0700).
     harden_process(&cfg.data_dir)?;
+    let instance_lock = kms_os::offline::InstanceLock::acquire(&cfg.data_dir)?;
+    instance_lock.require_clean()?;
     if std::fs::symlink_metadata(&cfg.audit_dir).is_ok() {
         verify_private_dir_mode(&cfg.audit_dir, 0o027)?;
     }

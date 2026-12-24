@@ -60,6 +60,7 @@ pub fn verify_audit_dir_with_checkpoint(
         None,
         Some((checkpoint_seq, checkpoint_hash)),
         None,
+        |_| {},
     )?;
     Ok(tip)
 }
@@ -79,6 +80,7 @@ pub fn verify_audit_dir_with_checkpoint_and_hmac_key(
         None,
         Some((checkpoint_seq, checkpoint_hash)),
         Some(audit_hmac_key),
+        |_| {},
     )?;
     Ok(tip)
 }
@@ -89,7 +91,48 @@ pub(crate) fn verify_audit_dir_internal(
     expected_tip_hash: Option<&str>,
     audit_hmac_key: Option<&[u8; 48]>,
 ) -> Result<(AuditTip, String), AuditError> {
-    verify_audit_dir_internal_with_cp(dir, instance_uuid, expected_tip_hash, None, audit_hmac_key)
+    verify_audit_dir_internal_with_cp(
+        dir,
+        instance_uuid,
+        expected_tip_hash,
+        None,
+        audit_hmac_key,
+        |_| {},
+    )
+}
+
+/// Verify the full chain and locate a single correlated server outcome.
+pub fn verify_operation_event(
+    dir: &Path,
+    instance: Uuid,
+    key: Option<&[u8; 48]>,
+    checkpoint: Option<(u64, &str)>,
+    operation: Uuid,
+    action: &str,
+) -> Result<bool, AuditError> {
+    let trace = operation.to_string();
+    let resource = instance.to_string();
+    let mut count = 0usize;
+    verify_audit_dir_internal_with_cp(dir, instance, None, checkpoint, key, |rec| {
+        if rec.trace_id == trace
+            && rec.user == crate::SERVER_AUDIT_PRINCIPAL
+            && rec.peer == "internal:daemon"
+            && rec.action == action
+            && rec.resource == resource
+            && checkpoint.is_none_or(|(seq, _)| rec.seq > seq)
+            && rec.outcome == "ALLOW"
+        {
+            count = count.saturating_add(1);
+        }
+    })?;
+    if count > 1 {
+        return Err(AuditError::IntegrityViolation {
+            file: dir.display().to_string(),
+            seq: None,
+            reason: "duplicate offline operation audit event".into(),
+        });
+    }
+    Ok(count == 1)
 }
 
 fn verify_audit_dir_internal_with_cp(
@@ -98,6 +141,7 @@ fn verify_audit_dir_internal_with_cp(
     expected_tip_hash: Option<&str>,
     checkpoint: Option<(u64, &str)>,
     audit_hmac_key: Option<&[u8; 48]>,
+    mut visit: impl FnMut(&crate::AuditRecord),
 ) -> Result<(AuditTip, String), AuditError> {
     let dir_meta = std::fs::symlink_metadata(dir)?;
     if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
@@ -345,6 +389,7 @@ fn verify_audit_dir_internal_with_cp(
             expected_prev = computed;
             last_hash_hex = computed_hex;
             last_seq = rec.seq;
+            visit(&rec);
             last_action = rec.action;
             expected_seq += 1;
             total_records += 1;

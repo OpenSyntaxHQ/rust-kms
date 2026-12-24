@@ -1,3 +1,6 @@
+mod recipient;
+mod recovery;
+
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -5,10 +8,7 @@ use std::process::Command;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Parser, Subcommand};
-use kms_audit::{
-    AuditWriter, verify_audit_dir, verify_audit_dir_with_checkpoint,
-    verify_audit_dir_with_checkpoint_and_hmac_key, verify_audit_dir_with_hmac_key,
-};
+use kms_audit::{verify_audit_dir, verify_audit_dir_with_hmac_key};
 use kms_core::{
     AlgId, EncryptionContext, derive_mek_subkeys, random_locked, sha384, sha384_reader,
     spki_sha384_hex, verify_signature,
@@ -22,7 +22,8 @@ use kms_seal::{
     Argon2idSealProvider, Pbkdf2SealProvider, SealProvider, SealedMekFile, ShamirMetadata,
     ShamirSealProvider, UnsealInput,
 };
-use kms_store::{KmsStore, read_backup_sealed_mek_verified, restore_encrypted_backup_verified};
+use kms_store::backup::{BACKUP_MODE_PQ_HPKE, BackupReader};
+use kms_store::install::{Install, Kind};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -162,8 +163,28 @@ enum Commands {
         /// Algorithm of `--verify-signing-pubkey` (default: `ML-DSA-65`).
         #[arg(long, default_value = "ML-DSA-65")]
         verify_signing_alg: String,
+        #[arg(long)]
+        recipient_key_file: Option<PathBuf>,
+        #[arg(long)]
+        recipient_passphrase_file: Option<PathBuf>,
+        #[arg(long, conflicts_with = "recipient_passphrase_file")]
+        recipient_passphrase_stdin: bool,
+        #[arg(long)]
+        shamir_escrow_file: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         force: bool,
+    },
+    /// Provision an offline recipient key.
+    BackupRecipient {
+        #[command(subcommand)]
+        sub: RecipientCmd,
+    },
+    /// Inspect or complete an interrupted offline operation.
+    RecoverOperation {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[command(subcommand)]
+        sub: RecoveryCmd,
     },
     /// Check Linux TPM 2.0 availability and live PCR 0/7 values.
     Tpm {
@@ -736,6 +757,49 @@ fn unseal_sealed_file(
     Err("provide --shamir-shares, --passphrase-stdin/--passphrase-file, or --tpm".into())
 }
 
+#[derive(Debug, Subcommand)]
+enum RecipientCmd {
+    Generate {
+        #[arg(long)]
+        alg: String,
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        public_key_file: PathBuf,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        #[arg(long, conflicts_with = "passphrase_file")]
+        passphrase_stdin: bool,
+    },
+    /// Import a compatible private key streamed by an external custody system.
+    Import {
+        #[arg(long)]
+        key_file: PathBuf,
+        #[arg(long)]
+        public_key_file: PathBuf,
+        #[arg(long)]
+        passphrase_file: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RecoveryCmd {
+    Status,
+    Rollback,
+    Resume {
+        #[arg(long)]
+        audit_hmac_key_file: Option<PathBuf>,
+        #[arg(long)]
+        shamir_shares_file: Option<PathBuf>,
+        #[arg(long)]
+        passphrase_file: Option<PathBuf>,
+        #[arg(long)]
+        tpm: bool,
+        #[arg(long, requires = "tpm")]
+        tpm_tcti: Option<String>,
+    },
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     run().await.map_err(|err| {
@@ -792,20 +856,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let _: PqcPreset = serde_json::from_str(&quoted)
                 .map_err(|_| format!("invalid pqc_preset `{pqc_preset}`"))?;
 
-            let sealed_path = data_dir.join("sealed.mek");
-            let db_path = data_dir.join("state.redb");
-            if std::fs::symlink_metadata(&sealed_path).is_ok()
-                || std::fs::symlink_metadata(&db_path).is_ok()
+            if usize::from(passphrase_stdin)
+                + usize::from(passphrase_file.is_some())
+                + usize::from(tpm)
+                > 1
+                || (tpm_tcti.is_some() && !tpm)
             {
-                return Err(format!(
-                    "refusing to overwrite existing KMS state in `{}`",
-                    data_dir.display()
-                )
-                .into());
+                return Err("choose one primary seal provider".into());
             }
-
-            ensure_non_symlink_dir(&data_dir, 0o700)?;
-            ensure_non_symlink_dir(&audit_dir, 0o750)?;
+            let audit_hmac_key = load_audit_hmac_key(audit_hmac_key_file.as_deref())?;
+            let lock = recovery::lock_target(&data_dir)?;
+            lock.require_clean()?;
+            match std::fs::symlink_metadata(&audit_dir) {
+                Ok(_) => verify_private_dir_mode(&audit_dir, 0o027)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    ensure_non_symlink_dir(&audit_dir, 0o750)?
+                }
+                Err(e) => return Err(e.into()),
+            }
 
             let uuid = Uuid::new_v4();
             let mek = random_locked::<32>(true)?;
@@ -842,34 +910,45 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 shamir_sealed.clone()
             };
 
-            write_file_0600_atomic(&sealed_path, &serde_json::to_vec_pretty(&primary_sealed)?)?;
-            if primary_sealed.provider_id != shamir_sealed.provider_id {
-                write_file_0600_atomic(
-                    &data_dir.join("sealed.mek.shamir-escrow"),
-                    &serde_json::to_vec_pretty(&shamir_sealed)?,
-                )?;
-            }
-
-            let subkeys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
-            let _store = KmsStore::create(&db_path, uuid, subkeys, &pqc_preset)?;
-            let audit_hmac_key = load_audit_hmac_key(audit_hmac_key_file.as_deref())?;
-            let audit = AuditWriter::open_with_options(
-                audit_dir,
+            let mut op = Install::begin(
+                lock,
                 uuid,
-                kms_audit::DEFAULT_SEGMENT_MAX_BYTES,
+                Kind::Init,
+                Some(&audit_dir),
+                audit_hmac_key.is_some(),
                 false,
-                audit_hmac_key.as_deref().copied(),
             )?;
-            let _ = audit
-                .append_server("kms:Init", &pqc_preset, "ALLOW", None)
-                .await?;
-            println!(
+            let ready = (|| -> Result<_, Box<dyn std::error::Error>> {
+                recovery::stage_init(&op, &mek, &primary_sealed, &shamir_sealed, &pqc_preset)?;
+                let audit = recovery::open_audit(&audit_dir, uuid, audit_hmac_key.as_deref())?;
+                op.prepare()?;
+                let mut output = std::io::stdout().lock();
+                for (i, share) in envelopes.iter().enumerate() {
+                    writeln!(output, "SHARE_{}: {}", i + 1, share.as_str())?;
+                }
+                output.flush()?;
+                Ok(audit)
+            })();
+            let audit = match ready {
+                Ok(audit) => audit,
+                Err(err) => return Err(recovery::rollback_error(op, err)),
+            };
+            let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
+            op.publish(|target| recovery::verify_target(target, keys, uuid))
+                .map_err(|e| format!("initialization publication requires recovery: {e}"))?;
+            recovery::finish_audited(op, &audit, audit_hmac_key.as_deref())
+                .await
+                .map_err(|e| {
+                    format!("instance published, audit or cleanup reconciliation required: {e}")
+                })?;
+            writeln!(
+                std::io::stdout().lock(),
                 "Initialized instance_uuid={uuid} provider={}",
                 primary_sealed.provider_id
-            );
-            for (i, env) in envelopes.iter().enumerate() {
-                println!("SHARE_{}: {}", i + 1, env.as_str());
-            }
+            )
+            .map_err(|e| {
+                format!("instance {uuid} initialized, could not write the confirmation: {e}")
+            })?;
         }
         Commands::Unseal {
             shamir_shares,
@@ -1306,205 +1385,257 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             audit_hmac_key_file,
             verify_signing_pubkey,
             verify_signing_alg,
+            recipient_key_file,
+            recipient_passphrase_file,
+            recipient_passphrase_stdin,
+            shamir_escrow_file,
             force,
         } => {
             harden_process_memory_and_dumps()?;
-            if shamir_shares.is_some() {
-                eprintln!(
-                    "WARN: --shamir-shares exposes secrets in process argv; prefer --shamir-shares-stdin or --shamir-shares-file"
-                );
-            }
             if !matches!(
                 target_dir.components().next_back(),
                 Some(Component::Normal(_))
             ) {
-                return Err(format!(
-                    "target_dir `{}` must end with a normal directory name",
-                    target_dir.display()
-                )
-                .into());
+                return Err("target-dir must end in a normal directory name".into());
             }
-            let target_meta = match std::fs::symlink_metadata(&target_dir) {
-                Ok(m) => {
-                    if m.file_type().is_symlink() || !m.is_dir() {
-                        return Err(format!(
-                            "target_dir `{}` must be a non-symlink directory",
-                            target_dir.display()
-                        )
-                        .into());
-                    }
-                    Some(m)
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e.into()),
-            };
-            if !force
-                && target_meta.is_some()
-                && (std::fs::symlink_metadata(target_dir.join("state.redb")).is_ok()
-                    || std::fs::symlink_metadata(target_dir.join("sealed.mek")).is_ok())
+            if usize::from(shamir_shares_stdin)
+                + usize::from(passphrase_stdin)
+                + usize::from(recipient_passphrase_stdin)
+                > 1
             {
-                return Err(format!(
-                    "target directory `{}` already contains KMS state (pass --force to replace)",
-                    target_dir.display()
-                )
-                .into());
+                return Err("only one credential source can use stdin".into());
             }
-
-            let audit_hmac_key = load_audit_hmac_key(audit_hmac_key_file.as_deref())?;
-            let pinned_sig: Option<(AlgId, Vec<u8>)> = match verify_signing_pubkey {
-                Some(ref pk_path) => {
+            let shamir_count = usize::from(shamir_shares.is_some())
+                + usize::from(shamir_shares_stdin)
+                + usize::from(shamir_shares_file.is_some());
+            if shamir_count
+                + usize::from(passphrase_stdin)
+                + usize::from(passphrase_file.is_some())
+                + usize::from(tpm)
+                != 1
+                || (shamir_escrow_file.is_some() && shamir_count != 1)
+                || (tpm_tcti.is_some() && !tpm)
+            {
+                return Err("choose one MEK recovery method and one input source".into());
+            }
+            if shamir_shares.is_some() {
+                eprintln!("WARN: --shamir-shares exposes secrets in process argv");
+            }
+            let audit_key = load_audit_hmac_key(audit_hmac_key_file.as_deref())?;
+            let pin = verify_signing_pubkey
+                .map(|path| -> Result<_, Box<dyn std::error::Error>> {
                     let alg = AlgId::parse_name(&verify_signing_alg)
-                        .ok_or("unknown --verify-signing-alg")?;
-                    let pk_b64 = std::fs::read_to_string(pk_path)?;
-                    let pk = B64.decode(pk_b64.trim())?;
-                    Some((alg, pk))
-                }
-                None => None,
-            };
-            let pinned_ref = pinned_sig.as_ref().map(|(a, pk)| (*a, pk.as_slice()));
-
-            // SEC-07: verify backup manifest signature BEFORE invoking KDF/TPM unseal on sealed.mek!
-            let (outer_manifest, sealed_bytes) =
-                read_backup_sealed_mek_verified(&input, pinned_ref)?;
-            if outer_manifest.audit_hmac_enabled && audit_hmac_key.is_none() {
-                return Err(
-                    "backup manifest indicates keyed audit HMAC checkpoints were active; pass --audit-hmac-key-file"
-                        .into(),
-                );
+                        .ok_or("unknown signing algorithm")?;
+                    let text =
+                        read_capped_string(std::fs::File::open(path)?, 32 * 1024, "signing pin")?;
+                    Ok((alg, B64.decode(text.trim())?))
+                })
+                .transpose()?;
+            let reader = BackupReader::open(
+                &input,
+                pin.as_ref().map(|(alg, key)| (*alg, key.as_slice())),
+            )?;
+            let manifest = reader.manifest();
+            let is_recipient = manifest.backup_mode == BACKUP_MODE_PQ_HPKE;
+            if is_recipient != recipient_key_file.is_some()
+                || is_recipient
+                    != (recipient_passphrase_file.is_some() || recipient_passphrase_stdin)
+            {
+                return Err("recipient backups require a protected recipient key and its passphrase, while seed backups accept neither".into());
             }
-            let sealed: SealedMekFile = serde_json::from_slice(&sealed_bytes)?;
+            if manifest.audit_hmac_enabled && audit_key.is_none() {
+                return Err("backup requires its audit HMAC key".into());
+            }
+            let sealed: SealedMekFile = serde_json::from_slice(reader.sealed_mek())?;
             sealed.validate_header()?;
-
-            let raw_shares = read_shamir_shares(
+            if sealed.instance_uuid != manifest.instance_uuid {
+                return Err("backup seal instance mismatch".into());
+            }
+            let escrow = shamir_escrow_file
+                .as_deref()
+                .map(recovery::read_seal)
+                .transpose()?;
+            if let Some(escrow) = &escrow
+                && (escrow.instance_uuid != sealed.instance_uuid
+                    || escrow.provider_id != kms_seal::PROVIDER_SHAMIR_V1)
+            {
+                return Err("escrow instance or provider mismatch".into());
+            }
+            let shares = read_shamir_shares(
                 shamir_shares.as_deref(),
                 shamir_shares_stdin,
                 shamir_shares_file.as_deref(),
             )?;
             let pass = read_passphrase(passphrase_stdin, passphrase_file.as_deref())?;
             let mek = unseal_sealed_file(
-                &sealed,
-                raw_shares.as_deref().map(String::as_str),
+                escrow.as_ref().unwrap_or(&sealed),
+                shares.as_deref().map(String::as_str),
                 pass.as_ref(),
                 tpm,
                 tpm_tcti,
             )?;
-            let subkeys = derive_mek_subkeys(&mek, sealed.instance_uuid.as_bytes())?;
-
-            // Stage in a sibling 0700 directory, verify integrity + audit checkpoint BEFORE swap.
-            let parent = target_dir
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            match std::fs::symlink_metadata(parent) {
-                Ok(m) => {
-                    if m.file_type().is_symlink() || !m.is_dir() {
-                        return Err(format!(
-                            "parent `{}` of target_dir must be a non-symlink directory",
-                            parent.display()
-                        )
-                        .into());
-                    }
+            sealed.verify_mek(&mek)?;
+            let secret = match recipient_key_file {
+                Some(path) => {
+                    let pass = read_passphrase(
+                        recipient_passphrase_stdin,
+                        recipient_passphrase_file.as_deref(),
+                    )?
+                    .ok_or("recipient passphrase required")?;
+                    Some(recipient::load(
+                        &path,
+                        &pass,
+                        manifest.recipient_kem_alg.as_deref(),
+                    )?)
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    let mut builder = std::fs::DirBuilder::new();
-                    builder.recursive(true);
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::DirBuilderExt;
-                        builder.mode(0o700);
-                    }
-                    builder.create(parent)?;
-                    #[cfg(target_os = "windows")]
-                    kms_os::set_private_path_permissions(parent, 0o700)?;
+                None => None,
+            };
+            let uuid = manifest.instance_uuid;
+            let lock = recovery::lock_target(&target_dir)?;
+            let mut op = Install::begin(
+                lock,
+                uuid,
+                Kind::Restore {
+                    seq: manifest.audit_seq,
+                    tip: manifest.audit_tip_hash.clone(),
+                },
+                Some(&audit_dir),
+                audit_key.is_some(),
+                force,
+            )?;
+            let ready = (|| -> Result<_, Box<dyn std::error::Error>> {
+                recovery::audit_check(&op, audit_key.as_deref())?;
+                let audit = recovery::open_audit(&audit_dir, uuid, audit_key.as_deref())?;
+                recovery::audit_check(&op, audit_key.as_deref())?;
+                let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
+                drop(reader.stage_verified(&op, keys, secret.as_ref())?);
+                if let Some(escrow) = &escrow {
+                    recovery::keep_original(&sealed, escrow, &op.stage())?;
                 }
-                Err(e) => return Err(e.into()),
-            }
-            let staging = parent.join(format!(".kms-restore-staging-{}", Uuid::new_v4()));
-            ensure_non_symlink_dir(&staging, 0o700)?;
-
-            let res = (|| -> Result<_, Box<dyn std::error::Error>> {
-                let (manifest, _store) =
-                    restore_encrypted_backup_verified(&input, subkeys, &staging, pinned_ref)?;
-                let _tip = match audit_hmac_key.as_ref() {
-                    Some(k) => verify_audit_dir_with_checkpoint_and_hmac_key(
-                        &audit_dir,
-                        manifest.instance_uuid,
-                        manifest.audit_seq,
-                        &manifest.audit_tip_hash,
-                        k,
-                    )?,
-                    None => verify_audit_dir_with_checkpoint(
-                        &audit_dir,
-                        manifest.instance_uuid,
-                        manifest.audit_seq,
-                        &manifest.audit_tip_hash,
-                    )?,
-                };
-                Ok(manifest)
+                op.prepare()?;
+                Ok(audit)
             })();
-            let manifest = match res {
-                Ok(m) => m,
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(e);
+            let audit = match ready {
+                Ok(audit) => audit,
+                Err(err) => return Err(recovery::rollback_error(op, err)),
+            };
+            let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
+            op.publish(|target| recovery::verify_target(target, keys, uuid))
+                .map_err(|e| format!("restore publication requires recovery: {e}"))?;
+            recovery::finish_audited(op, &audit, audit_key.as_deref())
+                .await
+                .map_err(|e| {
+                    format!("restore published, audit or cleanup reconciliation required: {e}")
+                })?;
+            writeln!(
+                std::io::stdout().lock(),
+                "RESTORE VERIFIED for instance_uuid={uuid} audit_seq={}",
+                manifest.audit_seq
+            )
+            .map_err(|e| {
+                format!("instance {uuid} restored, could not write the confirmation: {e}")
+            })?;
+        }
+        Commands::BackupRecipient { sub } => {
+            harden_process_memory_and_dumps()?;
+            let (secret, key_file, public_key_file, pass) = match sub {
+                RecipientCmd::Generate {
+                    alg,
+                    key_file,
+                    public_key_file,
+                    passphrase_file,
+                    passphrase_stdin,
+                } => {
+                    let alg = AlgId::parse_name(&alg)
+                        .filter(|a| a.is_kem())
+                        .ok_or("unknown recipient KEM")?;
+                    let pass = read_passphrase(passphrase_stdin, passphrase_file.as_deref())?
+                        .ok_or("recipient passphrase required")?;
+                    (
+                        kms_core::generate_kem_keypair(alg)?,
+                        key_file,
+                        public_key_file,
+                        pass,
+                    )
+                }
+                RecipientCmd::Import {
+                    key_file,
+                    public_key_file,
+                    passphrase_file,
+                } => {
+                    let pass = read_passphrase(false, Some(&passphrase_file))?
+                        .ok_or("recipient passphrase required")?;
+                    let input = read_capped_bytes(
+                        std::io::stdin(),
+                        MAX_SECRET_INPUT_BYTES,
+                        "recipient import",
+                    )?;
+                    let secret =
+                        serde_json::from_slice(&input).map_err(|_| "invalid recipient key")?;
+                    (secret, key_file, public_key_file, pass)
                 }
             };
-
-            // Atomic sibling directory swap (with rollback directory on `--force`).
-            if target_meta.is_some() {
-                if !force {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(format!(
-                        "target directory `{}` exists (pass --force to replace)",
-                        target_dir.display()
-                    )
-                    .into());
+            recipient::save(&secret, &key_file, &public_key_file, &pass)?;
+        }
+        Commands::RecoverOperation { data_dir, sub } => {
+            harden_process_memory_and_dumps()?;
+            let op = Install::load(kms_os::offline::InstanceLock::acquire(&data_dir)?)?;
+            match sub {
+                RecoveryCmd::Status => {
+                    let j = op.journal();
+                    println!(
+                        "operation={} instance={} kind={:?} phase={:?}",
+                        j.id, j.instance, j.kind, j.phase
+                    );
                 }
-                let rollback = parent.join(format!(".kms-restore-rollback-{}", Uuid::new_v4()));
-                if let Err(e) = std::fs::rename(&target_dir, &rollback) {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(e.into());
-                }
-                if let Err(e) = std::fs::rename(&staging, &target_dir) {
-                    let _ = std::fs::rename(&rollback, &target_dir);
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(format!("restore swap failed (rolled back): {e}").into());
-                }
-                #[cfg(unix)]
-                if let Ok(d) = std::fs::File::open(parent) {
-                    let _ = d.sync_all();
-                }
-                let _ = std::fs::remove_dir_all(&rollback);
-            } else {
-                if let Err(e) = std::fs::rename(&staging, &target_dir) {
-                    let _ = std::fs::remove_dir_all(&staging);
-                    return Err(e.into());
-                }
-                #[cfg(unix)]
-                if let Ok(d) = std::fs::File::open(parent) {
-                    let _ = d.sync_all();
+                RecoveryCmd::Rollback => op.rollback()?,
+                RecoveryCmd::Resume {
+                    audit_hmac_key_file,
+                    shamir_shares_file,
+                    passphrase_file,
+                    tpm,
+                    tpm_tcti,
+                } => {
+                    op.check_published()?;
+                    let j = op.journal();
+                    if usize::from(shamir_shares_file.is_some())
+                        + usize::from(passphrase_file.is_some())
+                        + usize::from(tpm)
+                        != 1
+                    {
+                        return Err(
+                            "supply one MEK recovery method to verify the published instance"
+                                .into(),
+                        );
+                    }
+                    let audit_key = load_audit_hmac_key(audit_hmac_key_file.as_deref())?;
+                    if j.keyed && audit_key.is_none() {
+                        return Err("operation requires its audit HMAC key".into());
+                    }
+                    let sealed = recovery::read_seal(&op.target().join("sealed.mek"))?;
+                    let shares = read_shamir_shares(None, false, shamir_shares_file.as_deref())?;
+                    let pass = read_passphrase(false, passphrase_file.as_deref())?;
+                    let mek = unseal_sealed_file(
+                        &sealed,
+                        shares.as_deref().map(String::as_str),
+                        pass.as_ref(),
+                        tpm,
+                        tpm_tcti,
+                    )?;
+                    let keys = derive_mek_subkeys(&mek, j.instance.as_bytes())?;
+                    recovery::verify_target(op.target(), keys, j.instance)?;
+                    if matches!(j.kind, Kind::Extract) {
+                        op.finish()?;
+                        return Ok(());
+                    }
+                    let audit = recovery::open_audit(
+                        j.audit_dir.as_deref().ok_or("missing audit directory")?,
+                        j.instance,
+                        audit_key.as_deref(),
+                    )?;
+                    recovery::finish_audited(op, &audit, audit_key.as_deref()).await?;
                 }
             }
-
-            let audit = AuditWriter::open_with_options(
-                audit_dir,
-                manifest.instance_uuid,
-                kms_audit::DEFAULT_SEGMENT_MAX_BYTES,
-                false,
-                audit_hmac_key.as_deref().copied(),
-            )?;
-            let _ = audit
-                .append_server(
-                    "kms:RestoreVerified",
-                    &input.display().to_string(),
-                    "ALLOW",
-                    None,
-                )
-                .await?;
-            println!(
-                "RESTORE VERIFIED for instance_uuid={} audit_seq={}",
-                manifest.instance_uuid, manifest.audit_seq
-            );
         }
         Commands::Tpm { sub } => match sub {
             TpmCmd::SmokeCheck { tcti } => {
@@ -1532,7 +1663,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 shamir_shares_stdin,
             } => {
                 harden_process_memory_and_dumps()?;
-                kms_os::verify_private_directory(&data_dir)?;
+                let instance_lock = kms_os::offline::InstanceLock::acquire(&data_dir)?;
+                instance_lock.require_clean()?;
                 #[cfg(all(target_os = "linux", feature = "tpm2"))]
                 {
                     let escrow_path = data_dir.join("sealed.mek.shamir-escrow");

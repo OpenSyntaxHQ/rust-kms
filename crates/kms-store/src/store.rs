@@ -235,6 +235,82 @@ macro_rules! scan_tables_xor {
     }};
 }
 
+fn verify_store_path(path: &Path) -> Result<(), StoreError> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        kms_os::verify_private_directory(parent)
+            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    }
+    kms_os::verify_private_file(path)
+        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    Ok(())
+}
+
+fn verify_read_transaction(
+    rtxn: &redb::ReadTransaction,
+    aead_key: &Aes256GcmKey,
+    meta_mac: &HmacSha384Key,
+) -> Result<(Uuid, u64, [u8; 48]), StoreError> {
+    let meta = rtxn.open_table(T_META)?;
+    let read_m = |k: &str| -> Result<Vec<u8>, StoreError> {
+        let raw = meta
+            .get(k)?
+            .ok_or_else(|| StoreError::MetaMacMismatch(format!("missing {k}")))?;
+        meta_mac_verify(meta_mac, k, raw.value())
+    };
+
+    let uuid_raw = read_m(META_INSTANCE_UUID)?;
+    let uuid_bytes: [u8; 16] = uuid_raw
+        .try_into()
+        .map_err(|_| StoreError::MetaMacMismatch("invalid instance_uuid length".into()))?;
+    let instance_uuid = Uuid::from_bytes(uuid_bytes);
+
+    let ver_raw = read_m(META_SCHEMA_VERSION)?;
+    let ver_bytes: [u8; 4] = ver_raw
+        .try_into()
+        .map_err(|_| StoreError::MetaMacMismatch("invalid schema_version".into()))?;
+    let found_ver = u32::from_be_bytes(ver_bytes);
+    if found_ver != SCHEMA_VERSION {
+        return Err(StoreError::SchemaMismatch {
+            found: found_ver,
+            expected: SCHEMA_VERSION,
+        });
+    }
+
+    let epoch_raw = read_m(META_RECORD_EPOCH)?;
+    let epoch_bytes: [u8; 8] = epoch_raw
+        .try_into()
+        .map_err(|_| StoreError::MetaMacMismatch("invalid record_epoch".into()))?;
+    let epoch = u64::from_be_bytes(epoch_bytes);
+
+    let canary_blob = read_m(META_CANARY_BLOB)?;
+    let canary_digest = read_m(META_CANARY_DIGEST)?;
+    let plain = open_record_with_key(
+        aead_key,
+        instance_uuid.as_bytes(),
+        "meta",
+        CANARY_KEY_NAME,
+        &canary_blob,
+        Some(epoch),
+    )
+    .map_err(|_| StoreError::CanaryMismatch)?;
+    if !kms_core::ct_eq(&sha384(plain.as_slice()), &canary_digest) {
+        return Err(StoreError::CanaryMismatch);
+    }
+
+    let tables_xor = scan_tables_xor!(meta_mac, rtxn);
+    let stored_root = read_m(META_STATE_ROOT)?;
+    let preset_raw = read_m(META_PQC_PRESET)?;
+    let managed = read_m(META_POLICIES_MANAGED)? == b"1";
+    let computed_root =
+        compute_final_state_root(meta_mac, &tables_xor, epoch, &preset_raw, managed);
+    if !kms_core::ct_eq(&stored_root, &computed_root) {
+        return Err(StoreError::StateRootMismatch);
+    }
+    Ok((instance_uuid, epoch, tables_xor))
+}
+
 impl KmsStore {
     /// Creates and initializes a new encrypted `redb` database with canary & MAC'd metadata.
     ///
@@ -353,77 +429,12 @@ impl KmsStore {
     /// Opens an existing database, verifying file/dir permissions, schema version, `T_META` HMACs,
     /// canary decryption, and table-state integrity root.
     pub fn open(path: &Path, subkeys: DerivedSubkeys) -> Result<Self, StoreError> {
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            kms_os::verify_private_directory(parent)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        kms_os::verify_private_file(path)
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        verify_store_path(path)?;
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
         let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
         let db = Database::open(path)?;
-        let (instance_uuid, epoch, tables_xor) = {
-            let rtxn = db.begin_read()?;
-            let meta = rtxn.open_table(T_META)?;
-            let read_m = |k: &str| -> Result<Vec<u8>, StoreError> {
-                let raw = meta
-                    .get(k)?
-                    .ok_or_else(|| StoreError::MetaMacMismatch(format!("missing {k}")))?;
-                meta_mac_verify(&meta_mac, k, raw.value())
-            };
-
-            let uuid_raw = read_m(META_INSTANCE_UUID)?;
-            let uuid_bytes: [u8; 16] = uuid_raw
-                .try_into()
-                .map_err(|_| StoreError::MetaMacMismatch("invalid instance_uuid length".into()))?;
-            let instance_uuid = Uuid::from_bytes(uuid_bytes);
-
-            let ver_raw = read_m(META_SCHEMA_VERSION)?;
-            let ver_bytes: [u8; 4] = ver_raw
-                .try_into()
-                .map_err(|_| StoreError::MetaMacMismatch("invalid schema_version".into()))?;
-            let found_ver = u32::from_be_bytes(ver_bytes);
-            if found_ver != SCHEMA_VERSION {
-                return Err(StoreError::SchemaMismatch {
-                    found: found_ver,
-                    expected: SCHEMA_VERSION,
-                });
-            }
-
-            let epoch_raw = read_m(META_RECORD_EPOCH)?;
-            let epoch_bytes: [u8; 8] = epoch_raw
-                .try_into()
-                .map_err(|_| StoreError::MetaMacMismatch("invalid record_epoch".into()))?;
-            let epoch = u64::from_be_bytes(epoch_bytes);
-
-            let canary_blob = read_m(META_CANARY_BLOB)?;
-            let canary_digest = read_m(META_CANARY_DIGEST)?;
-            let plain = open_record_with_key(
-                &aead_key,
-                instance_uuid.as_bytes(),
-                "meta",
-                CANARY_KEY_NAME,
-                &canary_blob,
-                Some(epoch),
-            )
-            .map_err(|_| StoreError::CanaryMismatch)?;
-            if !kms_core::ct_eq(&sha384(plain.as_slice()), &canary_digest) {
-                return Err(StoreError::CanaryMismatch);
-            }
-
-            let tables_xor = scan_tables_xor!(&meta_mac, &rtxn);
-            let stored_root = read_m(META_STATE_ROOT)?;
-            let preset_raw = read_m(META_PQC_PRESET)?;
-            let managed = read_m(META_POLICIES_MANAGED)? == b"1";
-            let computed_root =
-                compute_final_state_root(&meta_mac, &tables_xor, epoch, &preset_raw, managed);
-            if !kms_core::ct_eq(&stored_root, &computed_root) {
-                return Err(StoreError::StateRootMismatch);
-            }
-            (instance_uuid, epoch, tables_xor)
-        };
+        let (instance_uuid, epoch, tables_xor) =
+            verify_read_transaction(&db.begin_read()?, &aead_key, &meta_mac)?;
 
         Ok(Self {
             db,
@@ -435,6 +446,20 @@ impl KmsStore {
             needs_reopen: AtomicBool::new(false),
             tables_xor: Mutex::new(tables_xor),
         })
+    }
+
+    /// Verify an offline image without modifying redb's on-disk bookkeeping.
+    pub fn verify_offline(path: &Path, subkeys: &DerivedSubkeys) -> Result<Uuid, StoreError> {
+        verify_store_path(path)?;
+        let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
+        let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
+        let db = Database::builder()
+            .set_check_integrity_on_open(true)
+            .open_read_only(path)?;
+        let (instance_uuid, _, _) =
+            verify_read_transaction(&db.begin_read()?, &aead_key, &meta_mac)?;
+        db.close()?;
+        Ok(instance_uuid)
     }
 
     pub fn instance_uuid(&self) -> Uuid {

@@ -53,6 +53,7 @@ jobs:
       - name: Execute operational Drills A-D + Gate 3 crash loop
         run: |
           ./scripts/run-drills.sh
+          KMS_DRILL_RECIPIENT=1 ./scripts/run-drills.sh
 
   linux-isolation-ephemeral-vm:
     # Destructive root-level isolation check: ONLY run on ephemeral GitHub-hosted runners.

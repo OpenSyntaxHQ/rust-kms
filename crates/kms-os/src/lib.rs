@@ -4,6 +4,7 @@ pub mod error;
 pub mod harden;
 pub mod locked_buf;
 pub mod log_scrub;
+pub mod offline;
 pub mod seccomp;
 
 pub use error::OsError;
