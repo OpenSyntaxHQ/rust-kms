@@ -29,6 +29,11 @@ profile rust-kms /usr/local/bin/kms-daemon flags=(enforce,attach_disconnected) {
   /var/lib/rust-kms/ r,
   /var/lib/rust-kms/* rwk,
 
+  # preflight_schema repairs a private copy after an interrupted redb write.
+  # Allow creation and cleanup of the probe and locking only its database.
+  owner /var/lib/rust-kms/.schema-probe-????????-????-4???-????-????????????/ rw,
+  owner /var/lib/rust-kms/.schema-probe-????????-????-4???-????-????????????/state.redb rwk,
+
   # Fail-closed SHA-384 hash-chained audit logs (2750 dir, 0640 segments, flock lockfile)
   /var/log/rust-kms/ r,
   /var/log/rust-kms/* rwk,

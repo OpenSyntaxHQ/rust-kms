@@ -91,13 +91,12 @@ jobs:
           $targetDir = "target\x86_64-pc-windows-msvc\release"
           cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $dlls = Get-ChildItem -Path $targetDir -Filter "aws_lc_fips_*.dll" -Recurse
-          if ($dlls.Count -lt 2) { throw "Missing companion aws_lc_fips_*.dll artifacts!" }
+          $runtime = & ./scripts/windows-fips-runtime.ps1 -TargetDir $targetDir
           $stage = "stage-windows"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
           Copy-Item "$targetDir\kms-daemon.exe" $stage\
           Copy-Item "$targetDir\kms-cli.exe" $stage\
-          $dlls | Copy-Item -Destination $stage\
+          Copy-Item -LiteralPath $runtime.FullName -Destination $stage
           & "$stage\kms-daemon.exe" --fips-self-test
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$stage\kms-cli.exe" info

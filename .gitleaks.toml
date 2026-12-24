@@ -1,0 +1,18 @@
+[extend]
+useDefault = true
+
+# Public vectors verified against tests/kat/PROVENANCE.md. Match only the
+# original imports so later edits and other detection rules remain scanned.
+[[allowlists]]
+description = "RFC 9180 HPKE test keys"
+targetRules = ["generic-api-key"]
+condition = "AND"
+commits = ["a69937ff48df9481d07c04a62ad7b12835091f90"]
+paths = ['''^tests/kat/rfc9180_hpke\.json$''']
+
+[[allowlists]]
+description = "Wycheproof AES-GCM and HMAC test keys"
+targetRules = ["generic-api-key"]
+condition = "AND"
+commits = ["2eb68b1b146350adb20d5e8a406c322e443b6923"]
+paths = ['''^tests/kat/wycheproof/(aes_gcm|hmac_sha384|hmac_sha512)_test\.json$''']
