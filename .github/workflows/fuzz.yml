@@ -52,6 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev
           cargo install --locked cargo-fuzz@0.13.2
       - name: Run fuzz target (${{ matrix.target }})
+        id: fuzz
         env:
           DURATION_SECS: ${{ inputs.duration_secs || '300' }}
           FUZZ_TARGET: ${{ matrix.target }}
@@ -60,19 +61,21 @@ jobs:
           case "$DURATION_SECS" in
             ''|*[!0-9]*) echo "Invalid duration_secs: $DURATION_SECS" >&2; exit 1 ;;
           esac
-          TMP_CORPUS="$(mktemp -d)"
-          TMP_ART="$(mktemp -d)"
-          cargo +nightly fuzz run "$FUZZ_TARGET" "$TMP_CORPUS" \
-            -- -max_total_time="$DURATION_SECS" -artifact_prefix="$TMP_ART/"
-          if [ -n "$(ls -A "$TMP_ART" 2>/dev/null || true)" ]; then
-            mkdir -p "fuzz/artifacts/$FUZZ_TARGET"
-            cp -a "$TMP_ART"/. "fuzz/artifacts/$FUZZ_TARGET/"
+          corpus_dir="$(mktemp -d "$RUNNER_TEMP/$FUZZ_TARGET-corpus.XXXXXX")"
+          artifact_dir="$(mktemp -d "$RUNNER_TEMP/$FUZZ_TARGET-artifacts.XXXXXX")"
+          printf 'artifact_dir=%s\n' "$artifact_dir" >> "$GITHUB_OUTPUT"
+          cargo +nightly fuzz run "$FUZZ_TARGET" "$corpus_dir" \
+            -- -max_total_time="$DURATION_SECS" -artifact_prefix="$artifact_dir/"
+          shopt -s nullglob
+          artifacts=("$artifact_dir"/*)
+          if (( ${#artifacts[@]} > 0 )); then
+            echo "Fuzz target produced an artifact despite exiting successfully" >&2
             exit 1
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        if: failure()
+        if: ${{ failure() && steps.fuzz.outputs.artifact_dir != '' }}
         with:
           name: fuzz-crash-${{ matrix.target }}
-          path: fuzz/artifacts/${{ matrix.target }}/
+          path: ${{ steps.fuzz.outputs.artifact_dir }}
           retention-days: 14
           if-no-files-found: ignore
