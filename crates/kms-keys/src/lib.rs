@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -20,7 +20,7 @@ use kms_store::{
     KmsStore, StoreError, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_USAGE_INDEX, encode_usage_key,
     encode_uuid_version_key,
 };
-use redb::{Durability, ReadableDatabase, ReadableTable};
+use redb::{Durability, ReadTransaction, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -36,8 +36,6 @@ pub const DEFAULT_USAGE_COOLDOWN_SECS: u64 = 7 * 24 * 3600;
 pub const DEFAULT_SIGNING_RATE_LIMIT: usize = 10;
 /// Default sliding-window duration for `ca-signing` and `release-signing` rate limiting.
 pub const DEFAULT_SIGNING_RATE_WINDOW_SECS: u64 = 60;
-/// Maximum cached `KeyRecord` / alias entries held in memory (invalidated on every write).
-const MAX_KEY_CACHE_ENTRIES: usize = 4_096;
 /// Maximum un-flushed `(key_uuid, version, principal)` deltas before collapsing into overflow.
 const MAX_PENDING_USAGE_DELTAS: usize = 10_000;
 
@@ -294,6 +292,9 @@ pub enum KeyError {
 
     #[error("redb error: {0}")]
     Redb(String),
+
+    #[error("key lifecycle lock poisoned")]
+    LifecycleLockPoisoned,
 }
 
 fn checked_key_32(raw: &[u8]) -> Result<Zeroizing<[u8; 32]>, KeyError> {
@@ -329,6 +330,8 @@ fn canary_bound_message(key_uuid: Uuid, version: u32, nonce_msg: &[u8]) -> Vec<u
 }
 
 /// Key manager coordinating `redb` ACID lifecycle, PQC presets, usage deltas, rate limiting, and rotation.
+///
+/// Share one manager per live store so all managed key use and lifecycle writes are ordered together.
 #[derive(Debug)]
 pub struct KeyManager {
     store: Arc<KmsStore>,
@@ -338,9 +341,9 @@ pub struct KeyManager {
     flush_guard: Mutex<()>,
     /// Monotonic sliding-window timestamps for `ca-signing` and `release-signing` keys.
     signing_rate_windows: DashMap<Uuid, VecDeque<Instant>>,
-    /// Bounded read-through caches invalidated synchronously on every key mutation.
-    key_cache: DashMap<Uuid, KeyRecord>,
-    alias_cache: DashMap<String, Uuid>,
+    /// Covers eligibility, material use, and usage recording on the read side, and
+    /// lifecycle commits on the write side. Acquire before the flush mutex or redb writer.
+    lifecycle: RwLock<()>,
     usage_cooldown_secs: u64,
 }
 
@@ -352,8 +355,7 @@ impl KeyManager {
             usage_deltas: DashMap::new(),
             flush_guard: Mutex::new(()),
             signing_rate_windows: DashMap::new(),
-            key_cache: DashMap::new(),
-            alias_cache: DashMap::new(),
+            lifecycle: RwLock::new(()),
             usage_cooldown_secs: DEFAULT_USAGE_COOLDOWN_SECS,
         }
     }
@@ -371,19 +373,22 @@ impl KeyManager {
         self.preset.store(preset_to_u8(preset), Ordering::Release);
     }
 
-    fn cache_key_record(&self, rec: &KeyRecord) {
-        if self.key_cache.len() >= MAX_KEY_CACHE_ENTRIES
-            && !self.key_cache.contains_key(&rec.key_uuid)
-        {
-            self.key_cache.clear();
+    fn lifecycle_read(&self) -> Result<RwLockReadGuard<'_, ()>, KeyError> {
+        let guard = self
+            .lifecycle
+            .read()
+            .map_err(|_| KeyError::LifecycleLockPoisoned)?;
+        // A waiter behind an ambiguous commit must fail until the store is reopened.
+        if self.store.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown.into());
         }
-        self.key_cache.insert(rec.key_uuid, rec.clone());
-        if self.alias_cache.len() >= MAX_KEY_CACHE_ENTRIES
-            && !self.alias_cache.contains_key(&rec.alias)
-        {
-            self.alias_cache.clear();
-        }
-        self.alias_cache.insert(rec.alias.clone(), rec.key_uuid);
+        Ok(guard)
+    }
+
+    fn lifecycle_write(&self) -> Result<RwLockWriteGuard<'_, ()>, KeyError> {
+        self.lifecycle
+            .write()
+            .map_err(|_| KeyError::LifecycleLockPoisoned)
     }
 
     fn check_alg_policy(
@@ -829,8 +834,16 @@ impl KeyManager {
         let warn = self.check_alg_policy(alg_id, CryptoOpKind::CreateKey)?;
 
         // Fast pre-check before expensive key generation; authoritative check runs inside `wtxn`.
-        if self.resolve_alias_opt(alias)?.is_some() {
-            return Err(KeyError::AlreadyExists(alias.to_string()));
+        let _lifecycle = self.lifecycle_write()?;
+        {
+            let rtxn = self
+                .store
+                .db()
+                .begin_read()
+                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            if self.resolve_alias_opt(&rtxn, alias)?.is_some() {
+                return Err(KeyError::AlreadyExists(alias.to_string()));
+            }
         }
 
         let uuid = Uuid::new_v4();
@@ -914,19 +927,14 @@ impl KeyManager {
             );
         }
         self.store.commit_write_txn(wtxn, Some(delta))?;
-        self.cache_key_record(&key_rec);
         Ok((key_rec, warn))
     }
 
-    fn resolve_alias_opt(&self, alias: &str) -> Result<Option<Uuid>, KeyError> {
-        if let Some(u) = self.alias_cache.get(alias).map(|r| *r.value()) {
-            return Ok(Some(u));
-        }
-        let rtxn = self
-            .store
-            .db()
-            .begin_read()
-            .map_err(|e| KeyError::Redb(e.to_string()))?;
+    fn resolve_alias_opt(
+        &self,
+        rtxn: &ReadTransaction,
+        alias: &str,
+    ) -> Result<Option<Uuid>, KeyError> {
         let t = rtxn
             .open_table(T_ALIASES)
             .map_err(|e| KeyError::Redb(e.to_string()))?;
@@ -939,12 +947,7 @@ impl KeyManager {
                     .as_slice()
                     .try_into()
                     .map_err(|_| KeyError::NotFound(alias.to_string()))?;
-                let uuid = Uuid::from_bytes(bytes);
-                if self.alias_cache.len() >= MAX_KEY_CACHE_ENTRIES {
-                    self.alias_cache.clear();
-                }
-                self.alias_cache.insert(alias.to_string(), uuid);
-                Ok(Some(uuid))
+                Ok(Some(Uuid::from_bytes(bytes)))
             }
             None => Ok(None),
         }
@@ -952,13 +955,18 @@ impl KeyManager {
 
     /// Resolves either a UUID string or canonical human alias into its [`KeyRecord`].
     pub fn get_key_by_ref(&self, key_ref: &str) -> Result<KeyRecord, KeyError> {
+        let rtxn = self
+            .store
+            .db()
+            .begin_read()
+            .map_err(|e| KeyError::Redb(e.to_string()))?;
         let uuid = if let Ok(u) = Uuid::parse_str(key_ref) {
             u
         } else {
-            self.resolve_alias_opt(key_ref)?
+            self.resolve_alias_opt(&rtxn, key_ref)?
                 .ok_or_else(|| KeyError::NotFound(key_ref.to_string()))?
         };
-        self.get_key_by_uuid(uuid)
+        self.read_key(&rtxn, uuid)
     }
 
     /// Returns alias, step-up requirement, and usage metadata without loading secret key bytes.
@@ -975,14 +983,15 @@ impl KeyManager {
     }
 
     pub fn get_key_by_uuid(&self, uuid: Uuid) -> Result<KeyRecord, KeyError> {
-        if let Some(rec) = self.key_cache.get(&uuid).map(|r| r.value().clone()) {
-            return Ok(rec);
-        }
         let rtxn = self
             .store
             .db()
             .begin_read()
             .map_err(|e| KeyError::Redb(e.to_string()))?;
+        self.read_key(&rtxn, uuid)
+    }
+
+    fn read_key(&self, rtxn: &ReadTransaction, uuid: Uuid) -> Result<KeyRecord, KeyError> {
         let t = rtxn
             .open_table(T_KEYS)
             .map_err(|e| KeyError::Redb(e.to_string()))?;
@@ -991,9 +1000,7 @@ impl KeyManager {
             .map_err(|e| KeyError::Redb(e.to_string()))?
             .ok_or_else(|| KeyError::NotFound(uuid.to_string()))?;
         let pt = self.store.open_value("keys", uuid.as_bytes(), v.value())?;
-        let rec: KeyRecord = serde_json::from_slice(pt.as_slice())?;
-        self.cache_key_record(&rec);
-        Ok(rec)
+        Ok(serde_json::from_slice(pt.as_slice())?)
     }
 
     fn load_version(&self, uuid: Uuid, version: u32) -> Result<KeyVersionRecord, KeyError> {
@@ -1109,6 +1116,7 @@ impl KeyManager {
         key_ref: &str,
         sample_ciphertext: Option<&[u8]>,
     ) -> Result<(KeyRecord, u32, u32, Option<&'static str>), KeyError> {
+        let _lifecycle = self.lifecycle_write()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::CreateKey)?;
         let expected_old_ver = rec.active_version;
@@ -1266,11 +1274,10 @@ impl KeyManager {
             live_rec
         };
         self.store.commit_write_txn(wtxn, Some(delta))?;
-        self.cache_key_record(&updated_rec);
         Ok((updated_rec, expected_old_ver, new_ver, warn))
     }
 
-    /// Transitions a key version atomically in one ACID `redb` transaction (0 ms propagation lag).
+    /// Commits a version transition after in-progress managed key use has finished.
     pub fn transition_version(
         &self,
         key_ref: &str,
@@ -1310,9 +1317,11 @@ impl KeyManager {
             return Err(KeyError::InvalidDeletionWindow(win));
         }
 
+        let _lifecycle = self.lifecycle_write()?;
         let initial_rec = self.get_key_by_ref(key_ref)?;
         if target == KeyVersionState::PendingDeletion && !force_with_approval {
-            // Flush pending usage deltas before starting `wtxn` (avoids nested write txns in redb).
+            // All admitted key use recorded its deltas before the lifecycle writer acquired
+            // the lock. Flush those deltas before opening the transition's redb writer.
             let _ = self.flush_usage_deltas()?;
         }
 
@@ -1327,20 +1336,6 @@ impl KeyManager {
         let mut delta = [0u8; 48];
         let updated_rec = {
             if target == KeyVersionState::PendingDeletion && !force_with_approval {
-                // Also inspect in-memory deltas recorded between flush_usage_deltas() and wtxn.
-                let in_mem_recent = self.usage_deltas.iter().any(|r| {
-                    let (u, v, _) = r.key();
-                    *u == initial_rec.key_uuid
-                        && *v == version
-                        && r.value().ops > 0
-                        && now.saturating_sub(r.value().last_used_unix) < self.usage_cooldown_secs
-                });
-                if in_mem_recent {
-                    return Err(KeyError::KeyInActiveUse(format!(
-                        "{}:v{version}",
-                        initial_rec.alias
-                    )));
-                }
                 let t_usage = wtxn
                     .open_table(T_USAGE_INDEX)
                     .map_err(|e| KeyError::Redb(e.to_string()))?;
@@ -1466,7 +1461,6 @@ impl KeyManager {
             rec
         };
         self.store.commit_write_txn(wtxn, Some(delta))?;
-        self.cache_key_record(&updated_rec);
         Ok(updated_rec)
     }
 
@@ -1514,6 +1508,8 @@ impl KeyManager {
             return Ok(0);
         }
 
+        // The pre-scan is only a hint. Recheck eligibility in the write transaction.
+        let _lifecycle = self.lifecycle_write()?;
         let mut wtxn = self
             .store
             .db()
@@ -1522,7 +1518,7 @@ impl KeyManager {
         wtxn.set_durability(Durability::Immediate)
             .map_err(|e| KeyError::Redb(e.to_string()))?;
 
-        type PurgeUpdate = ([u8; 16], [u8; 48], Vec<u8>, KeyRecord, Vec<u32>);
+        type PurgeUpdate = ([u8; 16], [u8; 48], Vec<u8>, Vec<u32>);
         let mut purged: usize = 0;
         let mut updates: Vec<PurgeUpdate> = Vec::new();
         {
@@ -1549,7 +1545,7 @@ impl KeyManager {
                     purged = purged.saturating_add(wiped_vers.len());
                     let key_pt = serde_json::to_vec(&rec)?;
                     let key_blob = self.store.seal_value("keys", &uuid_bytes, &key_pt)?;
-                    updates.push((uuid_bytes, old_mac, key_blob, rec, wiped_vers));
+                    updates.push((uuid_bytes, old_mac, key_blob, wiped_vers));
                 }
             }
         }
@@ -1566,7 +1562,7 @@ impl KeyManager {
             let mut t_vers = wtxn
                 .open_table(T_KEY_VERSIONS)
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
-            for (uuid_bytes, old_mac, key_blob, _, wiped_vers) in &updates {
+            for (uuid_bytes, old_mac, key_blob, wiped_vers) in &updates {
                 t_keys
                     .insert(uuid_bytes, key_blob.as_slice())
                     .map_err(|e| KeyError::Redb(e.to_string()))?;
@@ -1590,9 +1586,6 @@ impl KeyManager {
             }
         }
         self.store.commit_write_txn(wtxn, Some(delta))?;
-        for (_, _, _, rec, _) in &updates {
-            self.cache_key_record(rec);
-        }
         Ok(purged)
     }
 
@@ -1601,12 +1594,10 @@ impl KeyManager {
         key_ref: &str,
         version: Option<u32>,
     ) -> Result<PublicKeyInfo, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let ver = version.unwrap_or(rec.active_version);
-        let vr = self.load_version(rec.key_uuid, ver)?;
-        let pk = vr
-            .public_key
-            .ok_or_else(|| KeyError::UsageMismatch("symmetric key has no public key".into()))?;
+        let pk = self.load_public_key(rec.key_uuid, ver)?;
         let spki = spki_sha384_hex(&pk);
         Ok(PublicKeyInfo {
             key_uuid: rec.key_uuid,
@@ -1618,7 +1609,25 @@ impl KeyManager {
         })
     }
 
+    fn load_public_key(&self, uuid: Uuid, version: u32) -> Result<Vec<u8>, KeyError> {
+        self.load_version(uuid, version)?
+            .public_key
+            .ok_or_else(|| KeyError::UsageMismatch("symmetric key has no public key".into()))
+    }
+
     pub fn encrypt(
+        &self,
+        key_ref: &str,
+        plaintext: &[u8],
+        ctx: &EncryptionContext,
+        principal: &str,
+    ) -> Result<(KmsEnvelopeV1, Option<&'static str>), KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
+        self.encrypt_inner(key_ref, plaintext, ctx, principal)
+    }
+
+    // The caller holds the lifecycle read lock through material use and usage recording.
+    fn encrypt_inner(
         &self,
         key_ref: &str,
         plaintext: &[u8],
@@ -1655,6 +1664,7 @@ impl KeyManager {
         Ok((env, warn))
     }
 
+    // The caller holds the lifecycle read lock through material use and usage recording.
     fn decrypt_inner(
         &self,
         env: &KmsEnvelopeV1,
@@ -1709,6 +1719,7 @@ impl KeyManager {
         ctx: &EncryptionContext,
         principal: &str,
     ) -> Result<DecryptOutput, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         self.decrypt_inner(env, ctx, principal, true, true)
     }
 
@@ -1719,6 +1730,7 @@ impl KeyManager {
         ctx: &EncryptionContext,
         principal: &str,
     ) -> Result<DecryptOutput, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         self.decrypt_inner(env, ctx, principal, false, true)
     }
 
@@ -1730,6 +1742,7 @@ impl KeyManager {
         psk: Option<(&[u8], &[u8])>,
         principal: &str,
     ) -> Result<DecryptOutput, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_uuid(env.key_uuid)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
         let st = Self::version_state(&rec, env.key_version)?;
@@ -1775,12 +1788,13 @@ impl KeyManager {
         dest_ctx: &EncryptionContext,
         principal: &str,
     ) -> Result<ReEncryptCheckedOutput, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         // SEC-03: restrict /v1/re-encrypt to symmetric envelopes (HPKE requires kms:HpkeOpen).
         // SEC-20: defer source usage recording until destination encrypt succeeds.
         let (plain, src_rec, src_warn) =
             self.decrypt_inner(source, source_ctx, principal, false, false)?;
         let (new_env, dst_warn) =
-            self.encrypt(dest_key_ref, plain.as_slice(), dest_ctx, principal)?;
+            self.encrypt_inner(dest_key_ref, plain.as_slice(), dest_ctx, principal)?;
         self.record_usage(src_rec.key_uuid, source.key_version, principal);
         Ok((src_rec, new_env, src_warn, dst_warn))
     }
@@ -1799,6 +1813,7 @@ impl KeyManager {
     }
 
     pub fn encapsulate(&self, key_ref: &str, principal: &str) -> Result<EncapOutput, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
         let st = Self::version_state(&rec, rec.active_version)?;
@@ -1809,8 +1824,8 @@ impl KeyManager {
                 op: "encapsulate",
             });
         }
-        let pk_info = self.get_public_key(key_ref, Some(rec.active_version))?;
-        let (ct, ss) = kem_encapsulate_public(rec.alg_id, &pk_info.public_key)?;
+        let public_key = self.load_public_key(rec.key_uuid, rec.active_version)?;
+        let (ct, ss) = kem_encapsulate_public(rec.alg_id, &public_key)?;
         self.record_usage(rec.key_uuid, rec.active_version, principal);
         Ok((ct, ss, rec.active_version, warn))
     }
@@ -1822,6 +1837,7 @@ impl KeyManager {
         kem_ct: &[u8],
         principal: &str,
     ) -> Result<(kms_os::LockedBuf<32>, Option<&'static str>), KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
         let st = Self::version_state(&rec, version)?;
@@ -1868,6 +1884,7 @@ impl KeyManager {
         principal: &str,
         slot_reserved: bool,
     ) -> Result<SignOutput, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
         let st = Self::version_state(&rec, rec.active_version)?;
@@ -1931,6 +1948,7 @@ impl KeyManager {
         signature: &[u8],
         principal: &str,
     ) -> Result<(bool, Option<&'static str>), KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
         let st = Self::version_state(&rec, version)?;
@@ -1941,8 +1959,8 @@ impl KeyManager {
                 op: "verify",
             });
         }
-        let pk_info = self.get_public_key(key_ref, Some(version))?;
-        let valid = verify_signature(rec.alg_id, &pk_info.public_key, message, signature)?;
+        let public_key = self.load_public_key(rec.key_uuid, version)?;
+        let valid = verify_signature(rec.alg_id, &public_key, message, signature)?;
         self.record_usage(rec.key_uuid, version, principal);
         Ok((valid, warn))
     }
@@ -1953,6 +1971,7 @@ impl KeyManager {
         message: &[u8],
         principal: &str,
     ) -> Result<MacOutput, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
         let st = Self::version_state(&rec, rec.active_version)?;
@@ -1985,6 +2004,7 @@ impl KeyManager {
         tag: &[u8],
         principal: &str,
     ) -> Result<(bool, Option<&'static str>), KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
         let st = Self::version_state(&rec, version)?;
@@ -2044,6 +2064,7 @@ impl KeyManager {
                 "out_len must be in 1..=1024".into(),
             ));
         }
+        let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
         let st = Self::version_state(&rec, rec.active_version)?;
@@ -2272,9 +2293,19 @@ mod tests {
         {
             let wtxn = store.db().begin_write()?;
             let mut t = wtxn.open_table(T_KEYS)?;
+            let mut delta = store.row_mac("keys", rec.key_uuid.as_bytes(), &key_blob);
+            {
+                let previous = t
+                    .get(rec.key_uuid.as_bytes())?
+                    .ok_or("test key record missing")?;
+                xor_digest_into(
+                    &mut delta,
+                    &store.row_mac("keys", rec.key_uuid.as_bytes(), previous.value()),
+                );
+            }
             t.insert(rec.key_uuid.as_bytes(), key_blob.as_slice())?;
             drop(t);
-            wtxn.commit()?;
+            store.commit_write_txn(wtxn, Some(delta))?;
         }
 
         assert_eq!(mgr.purge_expired_deletions()?, 1);
@@ -2287,8 +2318,18 @@ mod tests {
             assert!(t_vers.get((rec.key_uuid.as_bytes(), 1u32))?.is_none());
             assert!(t_vers.get((rec.key_uuid.as_bytes(), 2u32))?.is_some());
         }
+        drop(mgr);
+        let keys = Arc::try_unwrap(store).map_err(|_| "store still shared")?.into_subkeys();
+        let mut reopened = KmsStore::open(&path.join("state.redb"), keys)?;
+        assert!(reopened.check_integrity()?);
+        let mgr = KeyManager::new(Arc::new(reopened), PqcPreset::PqHybrid);
+        assert_eq!(
+            KeyManager::version_state(&mgr.get_key_by_ref(&rec.alias)?, 1)?,
+            KeyVersionState::Destroyed,
+        );
 
-        let _ = std::fs::remove_file(&path);
+        drop(mgr);
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 
@@ -2371,6 +2412,130 @@ mod tests {
         assert_eq!(env_post.key_version, 2);
 
         let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn disable_waits_for_admitted_use_and_preserves_cooldown() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (path, store) = temp_store()?;
+        let mgr = KeyManager::new(store, PqcPreset::PqHybrid);
+        let alias = "prod/payments/admitted-use";
+        let rec = mgr.create_key(alias, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+        let ctx = EncryptionContext::new();
+        let (historical, _) = mgr.encrypt(alias, b"historical", &ctx, "svc:fixture")?;
+        mgr.rotate_key_verified(alias)?;
+        mgr.usage_deltas.clear();
+
+        std::thread::scope(|scope| -> Result<(), Box<dyn std::error::Error>> {
+            // Hold the shard needed to record usage so the real decrypt remains admitted
+            // until we have scheduled a concurrent disable. Release it before joining.
+            let usage = mgr
+                .usage_deltas
+                .entry((rec.key_uuid, 1, "svc:reader".into()))
+                .or_default();
+            let decrypt = scope.spawn(|| mgr.decrypt(&historical, &ctx, "svc:reader"));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match mgr.lifecycle.try_write() {
+                    Err(std::sync::TryLockError::WouldBlock) => break,
+                    result if Instant::now() >= deadline => {
+                        drop(result);
+                        drop(usage);
+                        return Err("decrypt did not acquire the lifecycle guard".into());
+                    }
+                    _ => std::thread::yield_now(),
+                }
+            }
+            let (started, running) = std::sync::mpsc::channel();
+            let manager = &mgr;
+            let disable = scope.spawn(move || {
+                let _ = started.send(());
+                manager.transition_version(alias, 1, KeyVersionState::Disabled, None, false)
+            });
+            let running = running.recv_timeout(Duration::from_secs(5));
+            drop(usage);
+            running?;
+            let (plaintext, _, _) = decrypt.join().map_err(|_| "decrypt panicked")??;
+            assert_eq!(plaintext.as_slice(), b"historical");
+            let disabled = disable.join().map_err(|_| "disable panicked")??;
+            assert_eq!(KeyManager::version_state(&disabled, 1)?, KeyVersionState::Disabled);
+            Ok(())
+        })?;
+
+        let uuid = rec.key_uuid.to_string();
+        for key_ref in [alias, uuid.as_str()] {
+            assert_eq!(
+                KeyManager::version_state(&mgr.get_key_by_ref(key_ref)?, 1)?,
+                KeyVersionState::Disabled
+            );
+        }
+        assert!(matches!(
+            mgr.decrypt(&historical, &ctx, "svc:reader"),
+            Err(KeyError::StateDenied { version: 1, state: KeyVersionState::Disabled, .. })
+        ));
+        assert!(matches!(
+            mgr.transition_version(alias, 1, KeyVersionState::PendingDeletion, None, false),
+            Err(KeyError::KeyInActiveUse(_))
+        ));
+        let usage = mgr.get_usage(alias)?;
+        assert_eq!(usage.len(), 1);
+        assert_eq!((usage[0].principal.as_str(), usage[0].op_count), ("svc:reader", 1));
+        drop(mgr);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn competing_rotation_samples_do_not_commit_a_second_rotation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
+        let alias = "prod/payments/competing-rotation";
+        let key = mgr.create_key(alias, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+        let ctx = EncryptionContext::new();
+        let (historical, _) = mgr.encrypt(alias, b"rotation sample", &ctx, "svc:fixture")?;
+        let sample = historical.encode()?;
+        let earlier_snapshot = store.db().begin_read()?;
+        let start = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let rotate = || {
+                start.wait();
+                mgr.rotate_key_verified_with_options(alias, Some(sample.as_slice()))
+            };
+            let first = scope.spawn(rotate);
+            let second = scope.spawn(rotate);
+            (first.join(), second.join())
+        });
+        let first = first.map_err(|_| "rotation panicked")?;
+        let second = second.map_err(|_| "rotation panicked")?;
+        match (first, second) {
+            (Ok((_, old, new, _)), Err(KeyError::RotationVerifyFailed(_)))
+            | (Err(KeyError::RotationVerifyFailed(_)), Ok((_, old, new, _))) => {
+                assert_eq!((old, new), (1, 2));
+            }
+            _ => return Err("expected one committed rotation and one rejected sample".into()),
+        }
+        assert_eq!(mgr.read_key(&earlier_snapshot, key.key_uuid)?.active_version, 1);
+        assert_eq!(mgr.get_key_by_uuid(key.key_uuid)?.active_version, 2);
+        assert_eq!(mgr.get_key_by_ref(alias)?.active_version, 2);
+        drop(earlier_snapshot);
+
+        drop(mgr);
+        let keys = Arc::try_unwrap(store).map_err(|_| "store still shared")?.into_subkeys();
+        let mut reopened = KmsStore::open(&path.join("state.redb"), keys)?;
+        assert!(reopened.check_integrity()?);
+        let mgr = KeyManager::new(Arc::new(reopened), PqcPreset::PqHybrid);
+        for key_ref in [alias, key.key_uuid.to_string().as_str()] {
+            let rec = mgr.get_key_by_ref(key_ref)?;
+            assert_eq!(rec.active_version, 2);
+            assert_eq!(rec.versions.len(), 2);
+            assert_eq!(KeyManager::version_state(&rec, 1)?, KeyVersionState::RetiredDecryptOnly);
+        }
+        let (plaintext, _, _) = mgr.decrypt(&historical, &ctx, "svc:reader")?;
+        assert_eq!(plaintext.as_slice(), b"rotation sample");
+        drop(mgr);
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 

@@ -384,6 +384,7 @@ impl From<KeyError> for ApiError {
     fn from(e: KeyError) -> Self {
         match e {
             KeyError::Store(StoreError::OutcomeUnknown) => Self::internal("commit outcome unknown"),
+            KeyError::LifecycleLockPoisoned => Self::internal("key lifecycle unavailable"),
             KeyError::NotFound(_) => Self::not_found(e.to_string()),
             KeyError::AlreadyExists(_)
             | KeyError::KeyInActiveUse(_)
