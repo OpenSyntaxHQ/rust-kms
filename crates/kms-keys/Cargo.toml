@@ -22,3 +22,6 @@ uuid.workspace = true
 zeroize.workspace = true
 dashmap.workspace = true
 hex.workspace = true
+
+[dev-dependencies]
+kms-store = { workspace = true, features = ["test-fault-injection"] }

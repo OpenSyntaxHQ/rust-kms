@@ -9,6 +9,9 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+test-fault-injection = []
+
 [dependencies]
 kms-core.workspace = true
 kms-os.workspace = true

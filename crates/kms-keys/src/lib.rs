@@ -337,7 +337,7 @@ pub struct KeyManager {
     store: Arc<KmsStore>,
     preset: AtomicU8,
     usage_deltas: DashMap<(Uuid, u32, String), UsageDelta>,
-    /// Serializes `flush_usage_deltas` callers to prevent double-counting while `record_usage` stays lock-free.
+    /// Serializes flushes and keeps usage snapshots outside the commit-to-subtraction interval.
     flush_guard: Mutex<()>,
     /// Monotonic sliding-window timestamps for `ca-signing` and `release-signing` keys.
     signing_rate_windows: DashMap<Uuid, VecDeque<Instant>>,
@@ -976,13 +976,17 @@ impl KeyManager {
             .db()
             .begin_read()
             .map_err(|e| KeyError::Redb(e.to_string()))?;
-        let uuid = if let Ok(u) = Uuid::parse_str(key_ref) {
-            u
-        } else {
-            self.resolve_alias_opt(&rtxn, key_ref)?
-                .ok_or_else(|| KeyError::NotFound(key_ref.to_string()))?
-        };
+        let uuid = self.resolve_key_ref(&rtxn, key_ref)?;
         self.read_key(&rtxn, uuid)
+    }
+
+    fn resolve_key_ref(&self, rtxn: &ReadTransaction, key_ref: &str) -> Result<Uuid, KeyError> {
+        if let Ok(uuid) = Uuid::parse_str(key_ref) {
+            Ok(uuid)
+        } else {
+            self.resolve_alias_opt(rtxn, key_ref)?
+                .ok_or_else(|| KeyError::NotFound(key_ref.to_string()))
+        }
     }
 
     /// Returns alias, step-up requirement, and usage metadata without loading secret key bytes.
@@ -1068,22 +1072,42 @@ impl KeyManager {
         Ok(out)
     }
 
-    /// Returns persisted + un-flushed reverse usage stats for `key_ref` without forcing an
-    /// `fdatasync` flush on a read-only GET (`PERF-07`).
+    /// Returns a consistent snapshot of durable and pending usage without flushing pending counts.
     pub fn get_usage(&self, key_ref: &str) -> Result<Vec<UsageEntry>, KeyError> {
-        let rec = self.get_key_by_ref(key_ref)?;
-        let mut merged: BTreeMap<(u32, String), UsageEntry> = BTreeMap::new();
-        {
+        let (rtxn, key_uuid, pending) = {
+            // Exclude key use while copying pending counts, and exclude flush until both
+            // snapshots are captured. Transitions that flush take these locks in this order.
+            let _lifecycle = self.lifecycle_write()?;
+            let _flush = self
+                .flush_guard
+                .lock()
+                .map_err(|_| KeyError::Redb("usage flush mutex poisoned".to_string()))?;
+            if self.store.needs_reopen() {
+                return Err(StoreError::OutcomeUnknown.into());
+            }
             let rtxn = self
                 .store
                 .db()
                 .begin_read()
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let key_uuid = self.resolve_key_ref(&rtxn, key_ref)?;
+            let pending: Vec<_> = self
+                .usage_deltas
+                .iter()
+                .filter(|r| r.key().0 == key_uuid && r.value().ops > 0)
+                .map(|r| ((r.key().1, r.key().2.clone()), r.value().clone()))
+                .collect();
+            (rtxn, key_uuid, pending)
+        };
+
+        self.read_key(&rtxn, key_uuid)?;
+        let mut merged: BTreeMap<(u32, String), UsageEntry> = BTreeMap::new();
+        {
             let t = rtxn
                 .open_table(T_USAGE_INDEX)
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
-            let start = (rec.key_uuid.as_bytes(), 0u32, "");
-            let end = (rec.key_uuid.as_bytes(), u32::MAX, "\u{10ffff}");
+            let start = (key_uuid.as_bytes(), 0u32, "");
+            let end = (key_uuid.as_bytes(), u32::MAX, "\u{10ffff}");
             for item in t
                 .range(start..=end)
                 .map_err(|e| KeyError::Redb(e.to_string()))?
@@ -1096,22 +1120,18 @@ impl KeyManager {
                 merged.insert((entry.version, entry.principal.clone()), entry);
             }
         }
-        for r in self.usage_deltas.iter() {
-            let (u, ver, prin) = r.key();
-            if *u == rec.key_uuid && r.value().ops > 0 {
-                let d = r.value();
-                let entry = merged
-                    .entry((*ver, prin.clone()))
-                    .or_insert_with(|| UsageEntry {
-                        key_uuid: rec.key_uuid,
-                        version: *ver,
-                        principal: prin.clone(),
-                        op_count: 0,
-                        last_used_unix: 0,
-                    });
-                entry.op_count = entry.op_count.saturating_add(d.ops);
-                entry.last_used_unix = entry.last_used_unix.max(d.last_used_unix);
-            }
+        for ((version, principal), delta) in pending {
+            let entry = merged
+                .entry((version, principal.clone()))
+                .or_insert_with(|| UsageEntry {
+                    key_uuid,
+                    version,
+                    principal,
+                    op_count: 0,
+                    last_used_unix: 0,
+                });
+            entry.op_count = entry.op_count.saturating_add(delta.ops);
+            entry.last_used_unix = entry.last_used_unix.max(delta.last_used_unix);
         }
         Ok(merged.into_values().collect())
     }
@@ -2133,6 +2153,7 @@ impl KeyManager {
 mod tests {
     use super::*;
     use kms_core::{derive_mek_subkeys, random_locked};
+    use redb::ReadableTableMetadata;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     fn temp_store() -> Result<(std::path::PathBuf, Arc<KmsStore>), Box<dyn std::error::Error>> {
@@ -2743,6 +2764,156 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].op_count, 1000);
 
+        drop(mgr);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn usage_read_waits_for_flush_subtraction() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = KeyManager::new(store, PqcPreset::PqHybrid);
+        let alias = "prod/payments/snapshot";
+        let key = mgr.create_key(alias, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+        let other = mgr.create_key(
+            "prod/payments/other",
+            AlgId::Aes256Gcm,
+            KeyUsage::EncryptDecrypt,
+        )?;
+        let ctx = EncryptionContext::new();
+        let (old, _) = mgr.encrypt(alias, b"old", &ctx, "svc:writer")?;
+        mgr.rotate_key_verified(alias)?;
+        let _ = mgr.decrypt(&old, &ctx, "svc:reader")?;
+        let _ = mgr.encrypt(alias, b"new", &ctx, "svc:writer")?;
+        let _ = mgr.encrypt(&other.alias, b"other", &ctx, "svc:writer")?;
+
+        let row = (key.key_uuid, 2, "svc:writer".into());
+        let epoch = mgr.store.current_epoch();
+        let pending = mgr.get_usage(alias)?;
+        assert_eq!(mgr.store.current_epoch(), epoch);
+        assert_eq!(
+            mgr.usage_deltas.get(&row).ok_or("pending usage lost")?.ops,
+            1
+        );
+        assert!(
+            mgr.store
+                .db()
+                .begin_read()?
+                .open_table(T_USAGE_INDEX)?
+                .is_empty()?
+        );
+
+        let entries = std::thread::scope(|scope| -> Result<_, Box<dyn std::error::Error>> {
+            // A shared shard guard allows the flush snapshot, then blocks subtraction.
+            let held = mgr.usage_deltas.get(&row).ok_or("missing pending usage")?;
+            let flush = scope.spawn(|| mgr.flush_usage_deltas());
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let committed = {
+                    let txn = mgr.store.db().begin_read()?;
+                    let table = txn.open_table(T_USAGE_INDEX)?;
+                    table
+                        .get((key.key_uuid.as_bytes(), 2, "svc:writer"))?
+                        .is_some()
+                };
+                if committed {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err("flush did not commit".into());
+                }
+                std::thread::yield_now();
+            }
+
+            let read = scope.spawn(|| mgr.get_usage(alias));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match mgr.lifecycle.try_read() {
+                    Err(std::sync::TryLockError::WouldBlock) => break,
+                    _ if Instant::now() >= deadline => {
+                        return Err("usage read did not acquire the lifecycle guard".into());
+                    }
+                    _ => std::thread::yield_now(),
+                }
+            }
+            assert!(!read.is_finished());
+            drop(held);
+            assert_eq!(flush.join().map_err(|_| "flush panicked")??, 4);
+            Ok(read.join().map_err(|_| "usage read panicked")??)
+        })?;
+
+        let counts = |entries: &[UsageEntry]| {
+            entries
+                .iter()
+                .map(|e| {
+                    (
+                        e.key_uuid,
+                        e.version,
+                        e.principal.clone(),
+                        e.op_count,
+                        e.last_used_unix,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counts(&entries), counts(&pending));
+        assert_eq!(entries.len(), 3);
+        for (entry, (version, principal)) in
+            entries
+                .iter()
+                .zip([(1, "svc:reader"), (1, "svc:writer"), (2, "svc:writer")])
+        {
+            assert_eq!(
+                (
+                    entry.key_uuid,
+                    entry.version,
+                    entry.principal.as_str(),
+                    entry.op_count
+                ),
+                (key.key_uuid, version, principal, 1)
+            );
+        }
+        drop(mgr);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn usage_read_requires_verified_reopen_after_unconfirmed_flush()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = KeyManager::new(store, PqcPreset::PqHybrid);
+        let alias = "prod/payments/unconfirmed-usage";
+        mgr.create_key(alias, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+        let _ = mgr.encrypt(alias, b"data", &EncryptionContext::new(), "svc:writer")?;
+        mgr.store.lose_next_commit_ack_for_test();
+        assert!(matches!(
+            mgr.flush_usage_deltas(),
+            Err(KeyError::Store(StoreError::OutcomeUnknown))
+        ));
+        assert!(mgr.store.needs_reopen());
+        assert_eq!(mgr.usage_deltas.len(), 1);
+        assert!(matches!(
+            mgr.get_usage(alias),
+            Err(KeyError::Store(StoreError::OutcomeUnknown))
+        ));
+        assert!(matches!(
+            mgr.flush_usage_deltas(),
+            Err(KeyError::Store(StoreError::OutcomeUnknown))
+        ));
+        let keys = Arc::try_unwrap(mgr.store)
+            .map_err(|_| "store still shared")?
+            .into_subkeys();
+        let store = KmsStore::open(&path.join("state.redb"), keys)?;
+        assert!(!store.needs_reopen());
+        let mgr = KeyManager::new(Arc::new(store), PqcPreset::PqHybrid);
+        let entries = mgr.get_usage(alias)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(
+            (entries[0].principal.as_str(), entries[0].op_count),
+            ("svc:writer", 1)
+        );
+        assert_eq!(mgr.flush_usage_deltas()?, 0);
         drop(mgr);
         std::fs::remove_dir_all(path)?;
         Ok(())

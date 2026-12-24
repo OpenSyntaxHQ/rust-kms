@@ -1216,7 +1216,7 @@ actions = ["kms:Unseal"]
             "pq-hybrid",
         )?);
         let keys = Arc::new(KeyManager::new(store.clone(), PqcPreset::PqHybrid));
-        keys.create_key(
+        let key = keys.create_key(
             "prod/app/db-kek",
             AlgId::Aes256Gcm,
             KeyUsage::EncryptDecrypt,
@@ -1241,12 +1241,16 @@ actions = ["kms:GenerateDataKey", "kms:Decrypt"]
 [rules.conditions]
 transport = "ipc-only"
 require_encryption_context_keys = ["tenant_id"]
+[[rules]]
+effect = "allow"
+resources = ["prod/app/db-kek"]
+actions = ["kms:GetUsage"]
 "#,
         )?;
 
         let app = build_router(AppState::new_unsealed(UnsealedServices {
             store,
-            keys,
+            keys: keys.clone(),
             leases,
             audit,
             policies: Arc::new(RwLock::new(vec![policy])),
@@ -1266,36 +1270,43 @@ require_encryption_context_keys = ["tenant_id"]
             ListenerControl::new(stop_rx, failures),
         ));
 
-        let send_json = |path: String, lease: Option<String>, payload: serde_json::Value| {
-            let sock = sock.clone();
-            async move {
-                let stream = tokio::net::UnixStream::connect(&sock).await?;
-                let io = TokioIo::new(stream);
-                let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-                tokio::spawn(async move {
-                    let _ = conn.await;
-                });
-                let mut builder = hyper::Request::builder()
-                    .method("POST")
-                    .uri(path)
-                    .header("host", "localhost")
-                    .header("content-type", "application/json")
-                    .header("x-kms-trace-id", Uuid::new_v4().to_string());
-                if let Some(tok) = lease {
-                    builder = builder.header("x-kms-lease-token", tok);
+        let send_json =
+            |method: &str, path: String, lease: Option<String>, payload: serde_json::Value| {
+                let sock = sock.clone();
+                let method = method.to_owned();
+                async move {
+                    let stream = tokio::net::UnixStream::connect(&sock).await?;
+                    let io = TokioIo::new(stream);
+                    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+                    tokio::spawn(async move {
+                        let _ = conn.await;
+                    });
+                    let mut builder = hyper::Request::builder()
+                        .method(method.as_str())
+                        .uri(path)
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .header("x-kms-trace-id", Uuid::new_v4().to_string());
+                    if let Some(tok) = lease {
+                        builder = builder.header("x-kms-lease-token", tok);
+                    }
+                    let req = builder
+                        .body(Full::new(bytes::Bytes::from(serde_json::to_vec(&payload)?)))?;
+                    let resp = sender.send_request(req).await?;
+                    let status = resp.status();
+                    let body = resp.into_body().collect().await?.to_bytes();
+                    let val: serde_json::Value = serde_json::from_slice(&body)?;
+                    Ok::<_, Box<dyn std::error::Error>>((status, val))
                 }
-                let req =
-                    builder.body(Full::new(bytes::Bytes::from(serde_json::to_vec(&payload)?)))?;
-                let resp = sender.send_request(req).await?;
-                let status = resp.status();
-                let body = resp.into_body().collect().await?.to_bytes();
-                let val: serde_json::Value = serde_json::from_slice(&body)?;
-                Ok::<_, Box<dyn std::error::Error>>((status, val))
-            }
-        };
+            };
 
-        let (st, login) =
-            send_json("/v1/auth/ipc-login".into(), None, serde_json::json!({})).await?;
+        let (st, login) = send_json(
+            "POST",
+            "/v1/auth/ipc-login".into(),
+            None,
+            serde_json::json!({}),
+        )
+        .await?;
         assert_eq!(st, hyper::StatusCode::OK);
         let tok = login["lease_token"]
             .as_str()
@@ -1303,6 +1314,7 @@ require_encryption_context_keys = ["tenant_id"]
             .to_string();
 
         let (st2, gdk) = send_json(
+            "POST",
             "/v1/generate-data-key".into(),
             Some(tok.clone()),
             serde_json::json!({
@@ -1314,10 +1326,12 @@ require_encryption_context_keys = ["tenant_id"]
         assert_eq!(st2, hyper::StatusCode::OK);
         let dek = gdk["plaintext_dek_b64"].as_str().ok_or("missing dek")?;
         let wrapped = gdk["wrapped_dek_b64"].as_str().ok_or("missing wrapped")?;
+        assert_eq!(keys.flush_usage_deltas()?, 1);
 
         let (st3, dec) = send_json(
+            "POST",
             "/v1/decrypt".into(),
-            Some(tok),
+            Some(tok.clone()),
             serde_json::json!({
                 "envelope_b64": wrapped,
                 "encryption_context": { "tenant_id": "acme" }
@@ -1327,6 +1341,23 @@ require_encryption_context_keys = ["tenant_id"]
         assert_eq!(st3, hyper::StatusCode::OK);
         assert_eq!(dec["plaintext_b64"].as_str(), Some(dek));
         assert_eq!(B64.decode(dek)?.len(), 32);
+
+        for key_ref in [key.alias, key.key_uuid.to_string()] {
+            let (status, response) = send_json(
+                "GET",
+                format!("/v1/keys/{key_ref}/usage"),
+                Some(tok.clone()),
+                serde_json::Value::Null,
+            )
+            .await?;
+            assert_eq!(status, hyper::StatusCode::OK);
+            let rows = response["usage"].as_array().ok_or("missing usage rows")?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["principal"], "svc:test-app");
+            assert_eq!(rows[0]["version"], 1);
+            assert_eq!(rows[0]["op_count"], 2);
+        }
+        assert_eq!(keys.flush_usage_deltas()?, 1);
 
         stop.send_replace(true);
         server_task.await??;

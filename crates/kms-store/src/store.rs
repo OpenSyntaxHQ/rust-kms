@@ -170,7 +170,7 @@ pub struct KmsStore {
     epoch: AtomicU64,
     history: SecurityHistory,
     needs_reopen: AtomicBool,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-fault-injection"))]
     lose_commit_ack: AtomicBool,
     #[cfg(test)]
     lose_backup_publication_ack: AtomicBool,
@@ -560,7 +560,7 @@ impl KmsStore {
             epoch: AtomicU64::new(1),
             history,
             needs_reopen: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-fault-injection"))]
             lose_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
             lose_backup_publication_ack: AtomicBool::new(false),
@@ -615,7 +615,7 @@ impl KmsStore {
             epoch: AtomicU64::new(inputs.epoch),
             history: inputs.history,
             needs_reopen: AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-fault-injection"))]
             lose_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
             lose_backup_publication_ack: AtomicBool::new(false),
@@ -721,11 +721,18 @@ impl KmsStore {
         self.needs_reopen.load(Ordering::Acquire)
     }
 
+    /// Simulates loss of the next successful commit acknowledgement in a test fixture.
+    #[doc(hidden)]
+    #[cfg(feature = "test-fault-injection")]
+    pub fn lose_next_commit_ack_for_test(&self) {
+        self.lose_commit_ack.store(true, Ordering::Release);
+    }
+
     fn commit(&self, txn: redb::WriteTransaction) -> Result<(), StoreError> {
         if self.needs_reopen() {
             return Err(StoreError::OutcomeUnknown);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-fault-injection"))]
         if self.lose_commit_ack.swap(false, Ordering::AcqRel) {
             txn.commit()?;
             self.needs_reopen.store(true, Ordering::Release);
