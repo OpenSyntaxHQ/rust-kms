@@ -111,13 +111,79 @@ mod tests {
     }
 
     #[test]
+    fn integrity_root_metadata_and_concurrent_writers() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let path = dir.path().join("state.redb");
+        let mek = random_locked::<32>(true)?;
+        let uuid = Uuid::new_v4();
+        let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
+        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let _discarded = store.seal_value("policies", b"aborted", b"value")?;
+        store.put_meta(META_LAST_CREATED_BACKUP, &1u64.to_be_bytes())?;
+        drop(store);
+        let store = KmsStore::open(&path, derive()?)?;
+        assert_eq!(store.current_epoch(), 1);
+        std::thread::scope(|scope| -> Result<(), StoreError> {
+            let mut writers = Vec::new();
+            for id in 0..4 {
+                let store = &store;
+                writers.push(scope.spawn(move || -> Result<(), StoreError> {
+                    for n in 0u64..16 {
+                        store.put_str_encrypted(
+                            T_POLICIES,
+                            "policies",
+                            &format!("p{id}"),
+                            &n.to_be_bytes(),
+                        )?;
+                        store.put_meta(META_LAST_VERIFIED_BACKUP, &n.to_be_bytes())?;
+                    }
+                    Ok(())
+                }));
+            }
+            for writer in writers {
+                writer.join().map_err(|_| StoreError::StateRootMismatch)??;
+            }
+            Ok(())
+        })?;
+        drop(store);
+        let store = KmsStore::open(&path, derive()?)?;
+        assert_eq!(store.current_epoch(), 65);
+        for id in 0..4 {
+            assert_eq!(
+                store
+                    .get_str_encrypted(T_POLICIES, "policies", &format!("p{id}"))?
+                    .ok_or("missing policy")?
+                    .as_slice(),
+                &15u64.to_be_bytes()
+            );
+        }
+        assert!(!store.policies_managed()?);
+        let txn = store.db().begin_write()?;
+        let blob = store.seal_value("policies", b"new", b"managed")?;
+        txn.open_table(T_POLICIES)?.insert("new", blob.as_slice())?;
+        store.commit_managed_policies(txn, store.row_mac("policies", b"new", &blob))?;
+        drop(store);
+        let store = KmsStore::open(&path, derive()?)?;
+        assert!(store.policies_managed()?);
+        assert_eq!(
+            store
+                .get_str_encrypted(T_POLICIES, "policies", "new")?
+                .ok_or("missing managed policy")?
+                .as_slice(),
+            b"managed"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn persistent_savepoint_rollback_and_delete() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempdir()?;
         kms_os::set_private_path_permissions(dir.path(), 0o700)?;
         let path = dir.path().join("state.redb");
         let mek = random_locked::<32>(true)?;
         let uuid = Uuid::new_v4();
-        let store = KmsStore::create(
+        let mut store = KmsStore::create(
             &path,
             uuid,
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
@@ -148,6 +214,18 @@ mod tests {
         );
         assert_eq!(store.current_epoch(), epoch_at_sp);
         assert!(store.delete_persistent_savepoint(sp_id)?);
+        store.put_str_encrypted(T_POLICIES, "policies", "p2", b"next")?;
+        drop(store);
+        let reopened = KmsStore::open(&path, derive_mek_subkeys(&mek, uuid.as_bytes())?)?;
+        for (key, value) in [("p1", "v1"), ("p2", "next")] {
+            assert_eq!(
+                reopened
+                    .get_str_encrypted(T_POLICIES, "policies", key)?
+                    .ok_or("missing policy")?
+                    .as_slice(),
+                value.as_bytes()
+            );
+        }
         Ok(())
     }
 

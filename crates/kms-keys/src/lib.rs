@@ -546,9 +546,8 @@ impl KeyManager {
                 )
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
             }
-            self.store.persist_epoch_in_txn(&wtxn)?;
         }
-        wtxn.commit().map_err(|e| KeyError::Redb(e.to_string()))?;
+        self.store.commit_write_txn(wtxn, None)?;
 
         // Subtract only the exact committed delta; retain any concurrent increments.
         for (k, flushed) in &snapshot {

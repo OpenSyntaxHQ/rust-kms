@@ -1,6 +1,6 @@
 use std::path::Path;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kms_core::{Aes256GcmKey, CoreError, DerivedSubkeys, HmacSha384Key, fill_random, sha384};
 use redb::{
@@ -40,6 +40,9 @@ pub enum StoreError {
 
     #[error("redb commit error: {0}")]
     Commit(#[from] redb::CommitError),
+
+    #[error("commit outcome unknown, close and verify database before retrying")]
+    OutcomeUnknown,
 
     #[error("redb savepoint error: {0}")]
     Savepoint(#[from] redb::SavepointError),
@@ -83,6 +86,7 @@ pub struct KmsStore {
     aead_key: Aes256GcmKey,
     meta_mac: HmacSha384Key,
     epoch: AtomicU64,
+    needs_reopen: AtomicBool,
     /// In-memory XOR accumulator of keyed per-row digests across integrity-protected tables.
     /// Updated strictly after `wtxn.commit()` succeeds so failed commits never desync.
     tables_xor: Mutex<[u8; 48]>,
@@ -175,58 +179,60 @@ fn compute_final_state_root(
     mac.sign(&buf)
 }
 
-fn scan_tables_xor_rtxn(
-    mac: &HmacSha384Key,
-    rtxn: &redb::ReadTransaction,
-) -> Result<[u8; 48], StoreError> {
-    let mut acc = [0u8; 48];
-    for item in rtxn.open_table(T_KEYS)?.iter()? {
-        let (k, v) = item?;
-        xor_digest_into(
-            &mut acc,
-            &compute_row_mac(mac, "keys", k.value(), v.value()),
-        );
-    }
-    for item in rtxn.open_table(T_KEY_VERSIONS)?.iter()? {
-        let (k, v) = item?;
-        let (u, ver) = k.value();
-        let ek = crate::aead::encode_uuid_version_key(u, ver);
-        xor_digest_into(
-            &mut acc,
-            &compute_row_mac(mac, "key_versions", &ek, v.value()),
-        );
-    }
-    for item in rtxn.open_table(T_ALIASES)?.iter()? {
-        let (k, v) = item?;
-        xor_digest_into(
-            &mut acc,
-            &compute_row_mac(mac, "aliases", k.value().as_bytes(), v.value()),
-        );
-    }
-    for item in rtxn.open_table(T_POLICIES)?.iter()? {
-        let (k, v) = item?;
-        xor_digest_into(
-            &mut acc,
-            &compute_row_mac(mac, "policies", k.value().as_bytes(), v.value()),
-        );
-    }
-    for item in rtxn.open_table(T_LEASES)?.iter()? {
-        let (k, v) = item?;
-        xor_digest_into(
-            &mut acc,
-            &compute_row_mac(mac, "leases", k.value(), v.value()),
-        );
-    }
-    for item in rtxn.open_table(T_KV_SECRETS)?.iter()? {
-        let (k, v) = item?;
-        let (p, ver) = k.value();
-        let ek = crate::aead::encode_kv_key(p, ver);
-        xor_digest_into(
-            &mut acc,
-            &compute_row_mac(mac, "kv_secrets", &ek, v.value()),
-        );
-    }
-    Ok(acc)
+// Read and restored write transactions expose different concrete table types.
+macro_rules! scan_tables_xor {
+    ($mac:expr, $txn:expr) => {{
+        let mac = $mac;
+        let rtxn = $txn;
+        let mut acc = [0u8; 48];
+        for item in rtxn.open_table(T_KEYS)?.iter()? {
+            let (k, v) = item?;
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "keys", k.value(), v.value()),
+            );
+        }
+        for item in rtxn.open_table(T_KEY_VERSIONS)?.iter()? {
+            let (k, v) = item?;
+            let (u, ver) = k.value();
+            let ek = crate::aead::encode_uuid_version_key(u, ver);
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "key_versions", &ek, v.value()),
+            );
+        }
+        for item in rtxn.open_table(T_ALIASES)?.iter()? {
+            let (k, v) = item?;
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "aliases", k.value().as_bytes(), v.value()),
+            );
+        }
+        for item in rtxn.open_table(T_POLICIES)?.iter()? {
+            let (k, v) = item?;
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "policies", k.value().as_bytes(), v.value()),
+            );
+        }
+        for item in rtxn.open_table(T_LEASES)?.iter()? {
+            let (k, v) = item?;
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "leases", k.value(), v.value()),
+            );
+        }
+        for item in rtxn.open_table(T_KV_SECRETS)?.iter()? {
+            let (k, v) = item?;
+            let (p, ver) = k.value();
+            let ek = crate::aead::encode_kv_key(p, ver);
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "kv_secrets", &ek, v.value()),
+            );
+        }
+        acc
+    }};
 }
 
 impl KmsStore {
@@ -339,6 +345,7 @@ impl KmsStore {
             aead_key,
             meta_mac,
             epoch: AtomicU64::new(1),
+            needs_reopen: AtomicBool::new(false),
             tables_xor: Mutex::new([0u8; 48]),
         })
     }
@@ -406,7 +413,7 @@ impl KmsStore {
                 return Err(StoreError::CanaryMismatch);
             }
 
-            let tables_xor = scan_tables_xor_rtxn(&meta_mac, &rtxn)?;
+            let tables_xor = scan_tables_xor!(&meta_mac, &rtxn);
             let stored_root = read_m(META_STATE_ROOT)?;
             let preset_raw = read_m(META_PQC_PRESET)?;
             let managed = read_m(META_POLICIES_MANAGED)? == b"1";
@@ -425,6 +432,7 @@ impl KmsStore {
             aead_key,
             meta_mac,
             epoch: AtomicU64::new(epoch),
+            needs_reopen: AtomicBool::new(false),
             tables_xor: Mutex::new(tables_xor),
         })
     }
@@ -471,68 +479,99 @@ impl KmsStore {
         self.epoch.load(Ordering::Acquire)
     }
 
-    /// Persists `META_RECORD_EPOCH` and updates `META_STATE_ROOT` with no table-row delta.
-    pub fn persist_epoch_in_txn(&self, wtxn: &redb::WriteTransaction) -> Result<(), StoreError> {
-        let _ = self.persist_epoch_and_delta_in_txn(wtxn, None)?;
-        Ok(())
+    pub fn needs_reopen(&self) -> bool {
+        self.needs_reopen.load(Ordering::Acquire)
     }
 
-    /// Updates `META_RECORD_EPOCH` and `META_STATE_ROOT` inside `wtxn` in O(1) using the XOR
-    /// delta of modified integrity-protected rows. Commit via [`Self::commit_with_exact_xor`]
-    /// so in-memory state updates strictly after `wtxn.commit()?` succeeds.
-    pub fn persist_epoch_and_delta_in_txn(
+    fn commit(&self, txn: redb::WriteTransaction) -> Result<(), StoreError> {
+        if self.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        match txn.commit() {
+            Ok(()) => Ok(()),
+            Err(e @ redb::CommitError::TransactionPoisoned) => Err(e.into()),
+            Err(_) => {
+                // redb latches storage failures. Either generation may be durable.
+                self.needs_reopen.store(true, Ordering::Release);
+                Err(StoreError::OutcomeUnknown)
+            }
+        }
+    }
+
+    pub fn commit_write_txn(
         &self,
-        wtxn: &redb::WriteTransaction,
-        delta: Option<&[u8; 48]>,
-    ) -> Result<[u8; 48], StoreError> {
-        let mut next_xor = *self
+        txn: redb::WriteTransaction,
+        delta: Option<[u8; 48]>,
+    ) -> Result<(), StoreError> {
+        self.finalize(txn, delta, true, || {})
+    }
+
+    pub fn commit_managed_policies(
+        &self,
+        txn: redb::WriteTransaction,
+        delta: [u8; 48],
+    ) -> Result<(), StoreError> {
+        let encoded = meta_mac_encode(&self.meta_mac, META_POLICIES_MANAGED, b"1");
+        txn.open_table(T_META)?
+            .insert(META_POLICIES_MANAGED, encoded.as_slice())?;
+        self.commit_write_txn(txn, Some(delta))
+    }
+
+    fn root_inputs(
+        &self,
+        txn: &redb::WriteTransaction,
+    ) -> Result<(u64, Vec<u8>, bool), StoreError> {
+        let meta = txn.open_table(T_META)?;
+        let read = |key: &str| {
+            let value = meta
+                .get(key)?
+                .ok_or_else(|| StoreError::MetaMacMismatch(key.into()))?;
+            meta_mac_verify(&self.meta_mac, key, value.value())
+        };
+        let epoch = u64::from_be_bytes(
+            read(META_RECORD_EPOCH)?
+                .try_into()
+                .map_err(|_| StoreError::StateRootMismatch)?,
+        );
+        Ok((
+            epoch,
+            read(META_PQC_PRESET)?,
+            read(META_POLICIES_MANAGED)? == b"1",
+        ))
+    }
+
+    // Always acquire the redb writer first. A successor can obtain the writer
+    // during commit but must wait here until this generation is published.
+    fn finalize(
+        &self,
+        txn: redb::WriteTransaction,
+        delta: Option<[u8; 48]>,
+        advance_epoch: bool,
+        after_commit: impl FnOnce(),
+    ) -> Result<(), StoreError> {
+        let mut guard = self
             .tables_xor
             .lock()
             .map_err(|_| StoreError::StateRootMismatch)?;
+        let mut next = *guard;
         if let Some(d) = delta {
-            xor_digest_into(&mut next_xor, d);
+            xor_digest_into(&mut next, &d);
         }
-        let mut meta = wtxn.open_table(T_META)?;
-        let ep = self.epoch.load(Ordering::Acquire);
-        let enc_ep = meta_mac_encode(&self.meta_mac, META_RECORD_EPOCH, &ep.to_be_bytes());
-        meta.insert(META_RECORD_EPOCH, enc_ep.as_slice())?;
-        let preset_raw = meta
-            .get(META_PQC_PRESET)?
-            .map(|v| meta_mac_verify(&self.meta_mac, META_PQC_PRESET, v.value()))
-            .transpose()?
-            .unwrap_or_default();
-        let managed = meta
-            .get(META_POLICIES_MANAGED)?
-            .map(|v| meta_mac_verify(&self.meta_mac, META_POLICIES_MANAGED, v.value()))
-            .transpose()?
-            .as_deref()
-            == Some(b"1");
-        let root = compute_final_state_root(&self.meta_mac, &next_xor, ep, &preset_raw, managed);
-        let enc_root = meta_mac_encode(&self.meta_mac, META_STATE_ROOT, &root);
-        meta.insert(META_STATE_ROOT, enc_root.as_slice())?;
-        Ok(next_xor)
-    }
-
-    /// Commits a write transaction and advances the in-memory `tables_xor` root only after commit succeeds.
-    pub fn commit_write_txn(
-        &self,
-        wtxn: redb::WriteTransaction,
-        delta: Option<[u8; 48]>,
-    ) -> Result<(), StoreError> {
-        let next_xor = self.persist_epoch_and_delta_in_txn(&wtxn, delta.as_ref())?;
-        self.commit_with_exact_xor(wtxn, next_xor)
-    }
-
-    /// Commits a write transaction whose `META_STATE_ROOT` reflects `next_xor`.
-    pub fn commit_with_exact_xor(
-        &self,
-        wtxn: redb::WriteTransaction,
-        next_xor: [u8; 48],
-    ) -> Result<(), StoreError> {
-        wtxn.commit()?;
-        if let Ok(mut guard) = self.tables_xor.lock() {
-            *guard = next_xor;
+        let (mut epoch, preset, managed) = self.root_inputs(&txn)?;
+        {
+            let mut meta = txn.open_table(T_META)?;
+            if advance_epoch {
+                epoch = self.current_epoch().max(epoch);
+                let enc = meta_mac_encode(&self.meta_mac, META_RECORD_EPOCH, &epoch.to_be_bytes());
+                meta.insert(META_RECORD_EPOCH, enc.as_slice())?;
+            }
+            let root = compute_final_state_root(&self.meta_mac, &next, epoch, &preset, managed);
+            let enc = meta_mac_encode(&self.meta_mac, META_STATE_ROOT, &root);
+            meta.insert(META_STATE_ROOT, enc.as_slice())?;
         }
+        self.commit(txn)?;
+        after_commit();
+        *guard = next;
         Ok(())
     }
 
@@ -550,34 +589,17 @@ impl KmsStore {
     pub fn put_meta(&self, key: &str, value: &[u8]) -> Result<(), StoreError> {
         let mut wtxn = self.db.begin_write()?;
         wtxn.set_durability(Durability::Immediate)?;
-        let next_xor = {
-            let mut meta = wtxn.open_table(T_META)?;
-            let enc = meta_mac_encode(&self.meta_mac, key, value);
-            meta.insert(key, enc.as_slice())?;
-            let tables_xor = *self
-                .tables_xor
-                .lock()
-                .map_err(|_| StoreError::StateRootMismatch)?;
-            let ep = self.epoch.load(Ordering::Acquire);
-            let preset_raw = meta
-                .get(META_PQC_PRESET)?
-                .map(|v| meta_mac_verify(&self.meta_mac, META_PQC_PRESET, v.value()))
-                .transpose()?
-                .unwrap_or_default();
-            let managed = meta
-                .get(META_POLICIES_MANAGED)?
-                .map(|v| meta_mac_verify(&self.meta_mac, META_POLICIES_MANAGED, v.value()))
-                .transpose()?
-                .as_deref()
-                == Some(b"1");
-            let root =
-                compute_final_state_root(&self.meta_mac, &tables_xor, ep, &preset_raw, managed);
-            let enc_root = meta_mac_encode(&self.meta_mac, META_STATE_ROOT, &root);
-            meta.insert(META_STATE_ROOT, enc_root.as_slice())?;
-            tables_xor
-        };
-        self.commit_with_exact_xor(wtxn, next_xor)?;
-        Ok(())
+        if !matches!(
+            key,
+            META_LAST_CREATED_BACKUP | META_LAST_VERIFIED_BACKUP | META_PQC_PRESET
+        ) {
+            return Err(StoreError::MetaMacMismatch(
+                "reserved metadata field".into(),
+            ));
+        }
+        let enc = meta_mac_encode(&self.meta_mac, key, value);
+        wtxn.open_table(T_META)?.insert(key, enc.as_slice())?;
+        self.finalize(wtxn, None, false, || {})
     }
 
     /// Encrypts a record value bound to `(table_name, encoded_key)` and returns the wire blob.
@@ -619,29 +641,37 @@ impl KmsStore {
     pub fn create_migration_savepoint(&self) -> Result<u64, StoreError> {
         let wtxn = self.db.begin_write()?;
         let sp_id = wtxn.persistent_savepoint()?;
-        wtxn.commit()?;
+        self.commit(wtxn)?;
         Ok(sp_id)
     }
 
     /// Atomically rolls back database state to a previously created persistent savepoint and
     /// refreshes the in-memory `record_epoch` floor and `tables_xor` root from restored state.
-    pub fn restore_persistent_savepoint(&self, id: u64) -> Result<(), StoreError> {
+    pub fn restore_persistent_savepoint(&mut self, id: u64) -> Result<(), StoreError> {
         let mut wtxn = self.db.begin_write()?;
         wtxn.set_durability(Durability::Immediate)?;
         let sp = wtxn.get_persistent_savepoint(id)?;
         wtxn.restore_savepoint(&sp)?;
-        wtxn.commit()?;
-        if let Some(ep_raw) = self.get_meta(META_RECORD_EPOCH)?
-            && let Ok(bytes) = <[u8; 8]>::try_from(ep_raw)
+        let (epoch, preset, managed) = self.root_inputs(&wtxn)?;
+        let restored = scan_tables_xor!(&self.meta_mac, &wtxn);
+        let root = compute_final_state_root(&self.meta_mac, &restored, epoch, &preset, managed);
         {
-            self.epoch
-                .store(u64::from_be_bytes(bytes), Ordering::Release);
+            let meta = wtxn.open_table(T_META)?;
+            let raw = meta
+                .get(META_STATE_ROOT)?
+                .ok_or(StoreError::StateRootMismatch)?;
+            let expected = meta_mac_verify(&self.meta_mac, META_STATE_ROOT, raw.value())?;
+            if !kms_core::ct_eq(&root, &expected) {
+                return Err(StoreError::StateRootMismatch);
+            }
         }
-        let rtxn = self.db.begin_read()?;
-        let restored_xor = scan_tables_xor_rtxn(&self.meta_mac, &rtxn)?;
-        if let Ok(mut guard) = self.tables_xor.lock() {
-            *guard = restored_xor;
-        }
+        let mut guard = self
+            .tables_xor
+            .lock()
+            .map_err(|_| StoreError::StateRootMismatch)?;
+        self.commit(wtxn)?;
+        *guard = restored;
+        self.epoch.store(epoch, Ordering::Release);
         Ok(())
     }
 
@@ -649,7 +679,7 @@ impl KmsStore {
     pub fn delete_persistent_savepoint(&self, id: u64) -> Result<bool, StoreError> {
         let wtxn = self.db.begin_write()?;
         let removed = wtxn.delete_persistent_savepoint(id)?;
-        wtxn.commit()?;
+        self.commit(wtxn)?;
         Ok(removed)
     }
 
@@ -725,3 +755,51 @@ impl KmsStore {
 
 /// Decrypted `(key, zeroizing_plaintext)` entry returned by [`KmsStore::list_str_encrypted`].
 pub type DecryptedRow = (String, Zeroizing<Vec<u8>>);
+#[cfg(test)]
+mod integrity_tests {
+    use super::*;
+
+    #[test]
+    fn integrity_root_writer_handoff() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let uuid = Uuid::new_v4();
+        let path = dir.path().join("state.redb");
+        let mek = kms_core::random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
+        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let txn = store.db.begin_write()?;
+        let blob = store.seal_value("policies", b"a", b"one")?;
+        txn.open_table(T_POLICIES)?.insert("a", blob.as_slice())?;
+        let delta = store.row_mac("policies", b"a", &blob);
+        store.finalize(txn, Some(delta), true, || {
+            let next = store.db.begin_write();
+            assert!(next.is_ok());
+            assert!(matches!(
+                store.tables_xor.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            ));
+        })?;
+        store.put_str_encrypted(T_POLICIES, "policies", "b", b"two")?;
+        let txn = store.db.begin_write()?;
+        txn.open_table(T_POLICIES)?.remove("a")?;
+        txn.abort()?;
+        drop(store);
+        let reopened = KmsStore::open(&path, derive()?)?;
+        assert_eq!(
+            reopened
+                .get_str_encrypted(T_POLICIES, "policies", "a")?
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"one".as_slice())
+        );
+        assert_eq!(
+            reopened
+                .get_str_encrypted(T_POLICIES, "policies", "b")?
+                .as_deref()
+                .map(Vec::as_slice),
+            Some(b"two".as_slice())
+        );
+        Ok(())
+    }
+}

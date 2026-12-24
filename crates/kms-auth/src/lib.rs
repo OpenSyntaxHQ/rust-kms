@@ -396,7 +396,7 @@ impl LeaseManager {
                 true
             }
         };
-        wtxn.commit().map_err(|e| AuthError::Redb(e.to_string()))?;
+        self.store.commit_write_txn(wtxn, None)?;
         Ok(accepted)
     }
 
@@ -755,6 +755,9 @@ impl LeaseManager {
             }
         }
         if let Err(e) = self.store.commit_write_txn(wtxn, Some(delta)) {
+            if self.store.needs_reopen() {
+                return Err(e.into());
+            }
             for (hash, rec) in evicted {
                 if !rec.is_step_up {
                     self.dedup.insert(rec.dedup_key, hash);

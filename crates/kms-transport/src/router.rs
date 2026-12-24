@@ -19,8 +19,8 @@ use kms_keys::{DeriveKdf, KeyError, KeyManager, KeyUsage, KeyVersionState};
 use kms_policy::{EvalRequest, PolicyDoc, PqcPreset, evaluate_policies, validate_policy_set};
 use kms_store::store::xor_digest_into;
 use kms_store::{
-    BackupHeaderSigner, BackupOptions, KmsStore, META_LAST_VERIFIED_BACKUP, META_POLICIES_MANAGED,
-    META_PQC_PRESET, StoreError, T_KV_SECRETS, T_POLICIES, create_encrypted_backup_with_options,
+    BackupHeaderSigner, BackupOptions, KmsStore, META_LAST_VERIFIED_BACKUP, META_PQC_PRESET,
+    StoreError, T_KV_SECRETS, T_POLICIES, create_encrypted_backup_with_options,
 };
 use redb::{Durability, ReadableDatabase, ReadableTable};
 use serde::{Deserialize, Serialize};
@@ -292,11 +292,18 @@ impl AppState {
     }
 
     fn require_unsealed(&self) -> Result<UnsealedServices, ApiError> {
-        self.unsealed
+        let svc = self
+            .unsealed
             .read()
             .map_err(|_| ApiError::internal("state lock poisoned"))?
             .clone()
-            .ok_or_else(|| ApiError::service_unavailable("KMS is sealed"))
+            .ok_or_else(|| ApiError::service_unavailable("KMS is sealed"))?;
+        if svc.store.needs_reopen() {
+            return Err(ApiError::service_unavailable(
+                "store requires verified reopen",
+            ));
+        }
+        Ok(svc)
     }
 }
 
@@ -376,6 +383,7 @@ impl ApiError {
 impl From<KeyError> for ApiError {
     fn from(e: KeyError) -> Self {
         match e {
+            KeyError::Store(StoreError::OutcomeUnknown) => Self::internal("commit outcome unknown"),
             KeyError::NotFound(_) => Self::not_found(e.to_string()),
             KeyError::AlreadyExists(_)
             | KeyError::KeyInActiveUse(_)
@@ -1253,6 +1261,9 @@ async fn perform_login(
 
     let issued = match issued_res {
         Ok(i) => i,
+        Err(AuthError::Store(StoreError::OutcomeUnknown)) => {
+            return Err(ApiError::internal("login outcome unknown"));
+        }
         Err(AuthError::LeaseCapExceeded(msg)) => {
             audit_or_fail(
                 &svc.audit,
@@ -3843,10 +3854,7 @@ async fn handle_apply_policy(
             }
         }
         store
-            .commit_write_txn(wtxn, Some(delta))
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        store
-            .put_meta(META_POLICIES_MANAGED, b"1")
+            .commit_managed_policies(wtxn, delta)
             .map_err(|e| ApiError::internal(e.to_string()))?;
         Ok::<_, ApiError>(())
     })
