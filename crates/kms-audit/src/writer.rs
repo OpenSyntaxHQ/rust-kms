@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use kms_core::HmacSha384Key;
 use kms_os::format_rfc3339_utc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -55,18 +55,16 @@ struct WriteReq {
 
 struct AuditWriterInner {
     tx: Option<mpsc::Sender<WriteReq>>,
-    thread: Mutex<Option<std::thread::JoinHandle<()>>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for AuditWriterInner {
     fn drop(&mut self) {
         // Close the channel sender before joining so the writer thread drains any queued
         // writes, exits cleanly, and releases `_lock_file` before the caller proceeds.
-        let _ = self.tx.take();
-        if let Ok(mut guard) = self.thread.lock()
-            && let Some(h) = guard.take()
-        {
-            let _ = h.join();
+        drop(self.tx.take());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -205,19 +203,9 @@ impl AuditWriter {
         Ok(Self {
             inner: Arc::new(AuditWriterInner {
                 tx: Some(tx),
-                thread: Mutex::new(Some(handle)),
+                thread: Some(handle),
             }),
         })
-    }
-
-    /// Joins the background writer thread after all senders have closed.
-    /// Dropping the last `AuditWriter` clone also closes the channel and joins automatically.
-    pub fn join_writer(&self) {
-        if let Ok(mut guard) = self.inner.thread.lock()
-            && let Some(h) = guard.take()
-        {
-            let _ = h.join();
-        }
     }
 
     /// Appends an audit event and awaits durable `fdatasync` confirmation.
@@ -733,5 +721,82 @@ impl WriterState {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::verify_audit_dir_with_hmac_key;
+
+    #[tokio::test]
+    async fn final_owner_drains_queue_and_releases_audit_lock()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("audit");
+        let instance = Uuid::new_v4();
+        let hmac_key = [0x42; 48];
+        let open =
+            || AuditWriter::open_with_hmac_key(dir.clone(), instance, 1024 * 1024, &hmac_key);
+        let writer = open()?;
+        let surviving = writer.clone();
+        drop(writer);
+        assert!(matches!(open(), Err(AuditError::AlreadyLocked(_))));
+
+        let (mut seq, mut tip) = surviving
+            .append_server("kms:Test", "fixture/first", "ALLOW", None)
+            .await?;
+        let first = verify_audit_dir_with_hmac_key(&dir, instance, Some(&tip), &hmac_key)?;
+        assert_eq!(first.tip_seq, seq);
+
+        let tx = surviving
+            .inner
+            .tx
+            .as_ref()
+            .ok_or(AuditError::ChannelClosed)?;
+        let mut replies = Vec::new();
+        for index in 0..8 {
+            let (reply, receive) = oneshot::channel();
+            tx.try_send(WriteReq {
+                event: AuditEventInput {
+                    trace_id: Uuid::new_v4().to_string(),
+                    user: SERVER_AUDIT_PRINCIPAL.into(),
+                    peer: "internal:daemon".into(),
+                    action: "kms:Test".into(),
+                    resource: format!("fixture/queued-{index}"),
+                    key_uuid: None,
+                    key_version: None,
+                    alg_id: None,
+                    outcome: "ALLOW".into(),
+                    error_code: None,
+                    policy_warning: None,
+                },
+                reply,
+            })
+            .map_err(|_| "failed to queue audit fixture")?;
+            replies.push(receive);
+        }
+        tokio::task::spawn_blocking(move || drop(surviving)).await?;
+        for reply in replies {
+            let (committed_seq, committed_tip) = reply.await??;
+            assert_eq!(committed_seq, seq + 1);
+            seq = committed_seq;
+            tip = committed_tip;
+        }
+        let drained = verify_audit_dir_with_hmac_key(&dir, instance, Some(&tip), &hmac_key)?;
+        assert_eq!(drained.tip_seq, seq);
+        assert_eq!(drained.total_records, first.total_records + 8);
+
+        let reopened = open()?;
+        let (resumed_seq, resumed_tip) = reopened
+            .append_server("kms:Test", "fixture/reopened", "ALLOW", None)
+            .await?;
+        tokio::task::spawn_blocking(move || drop(reopened)).await?;
+        let verified =
+            verify_audit_dir_with_hmac_key(&dir, instance, Some(&resumed_tip), &hmac_key)?;
+        assert_eq!(resumed_seq, seq + 1);
+        assert_eq!(verified.tip_seq, resumed_seq);
+        assert_eq!(verified.total_records, drained.total_records + 1);
+        Ok(())
     }
 }
