@@ -9,6 +9,9 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "bins/**/*.rs"
+      - "crates/**/*.rs"
+      - "fuzz/**/*.rs"
       - "fuzz/Cargo.toml"
       - "fuzz/Cargo.lock"
       - "deny.toml"

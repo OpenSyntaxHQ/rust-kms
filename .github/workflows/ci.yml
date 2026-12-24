@@ -29,23 +29,35 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - id: filter
         shell: bash
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" != "pull_request" ]; then
             echo "code=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          git fetch --no-tags --depth=1 origin "$BASE_REF"
-          if git diff --name-only "origin/${BASE_REF}...HEAD" | grep -vqE '^(docs/.*\.md|.*\.md)$'; then
-            echo "code=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "code=false" >> "$GITHUB_OUTPUT"
+          # Compare the tested merge tree with the event's exact base commit.
+          if [[ -z "$BASE_SHA" ]] || ! git merge-base --is-ancestor "$BASE_SHA" HEAD; then
+            echo "FAIL: pull request base commit is unavailable or outside the tested history" >&2
+            exit 1
           fi
+          changed_paths=$(mktemp)
+          trap 'rm -f -- "$changed_paths"' EXIT
+          # Treat renames as deletions and additions so both paths are classified.
+          git diff --no-renames --name-only -z "$BASE_SHA" HEAD -- > "$changed_paths"
+          code=false
+          while IFS= read -r -d '' path; do
+            if [[ "$path" != *.md ]]; then
+              code=true
+              break
+            fi
+          done < "$changed_paths"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
 
   fmt-clippy-fuzzcheck:
     needs: changes
@@ -286,19 +298,32 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
-      - name: Assert all required jobs succeeded or were cleanly skipped
+      - name: Assert required job results match change classification
         shell: bash
         env:
           CHANGES_RESULT: ${{ needs.changes.result }}
+          CODE_CHANGED: ${{ needs.changes.outputs.code }}
           FMT_RESULT: ${{ needs.fmt-clippy-fuzzcheck.result }}
           LINUX_RESULT: ${{ needs.linux-build-and-test.result }}
           WINDOWS_RESULT: ${{ needs.windows-build-and-test.result }}
         run: |
           set -euo pipefail
-          [ "$CHANGES_RESULT" = "success" ]
-          for r in "$FMT_RESULT" "$LINUX_RESULT" "$WINDOWS_RESULT"; do
-            case "$r" in
-              success|skipped) ;;
-              *) echo "FAIL: upstream job result=$r" >&2; exit 1 ;;
-            esac
+          case "$CHANGES_RESULT/$CODE_CHANGED" in
+            success/true) expected=success ;;
+            success/false) expected=skipped ;;
+            *)
+              echo "FAIL: change classification result=$CHANGES_RESULT code=$CODE_CHANGED" >&2
+              exit 1
+              ;;
+          esac
+          results=(
+            "fmt-clippy-fuzzcheck=$FMT_RESULT"
+            "linux-build-and-test=$LINUX_RESULT"
+            "windows-build-and-test=$WINDOWS_RESULT"
+          )
+          for result in "${results[@]}"; do
+            if [[ "${result#*=}" != "$expected" ]]; then
+              echo "FAIL: $result (expected $expected)" >&2
+              exit 1
+            fi
           done
