@@ -970,10 +970,12 @@ impl BackupReader {
         );
         let staging = op.stage();
         self.stage(unlock, &staging)?;
-        let mut store = KmsStore::open(&staging.join("state.redb"), keys)?;
-        if store.instance_uuid() != self.manifest.instance_uuid || !store.check_integrity()? {
-            return Err(StoreError::StateRootMismatch);
-        }
+        let store = KmsStore::open_restored(
+            &staging.join("state.redb"),
+            keys,
+            self.manifest.instance_uuid,
+            op.journal().id,
+        )?;
         store.put_meta(
             META_LAST_VERIFIED_BACKUP,
             &kms_os::unix_now_secs().to_be_bytes(),
@@ -998,18 +1000,6 @@ impl BackupReader {
         )?)
     }
 
-    fn extract(self, dir: &Path, unlock: Unlock<'_>) -> Result<BackupManifest, StoreError> {
-        let mut op = self.begin(dir)?;
-        if let Err(error) = self.stage(unlock, &op.stage()) {
-            op.rollback()?;
-            return Err(error);
-        }
-        op.prepare()?;
-        op.publish(|_| Ok(()))?;
-        op.finish()?;
-        Ok(self.manifest)
-    }
-
     fn restore(
         self,
         dir: &Path,
@@ -1026,9 +1016,11 @@ impl BackupReader {
         };
         let keys = staged.into_subkeys();
         op.prepare()?;
+        let generation = op.journal().id;
         op.publish(|target| {
-            let uuid = KmsStore::verify_offline(&target.join("state.redb"), &keys)
-                .map_err(std::io::Error::other)?;
+            let uuid =
+                KmsStore::verify_restored_offline(&target.join("state.redb"), &keys, generation)
+                    .map_err(std::io::Error::other)?;
             if uuid != self.manifest.instance_uuid {
                 return Err(std::io::Error::other(
                     "installed database identity mismatch",
@@ -1042,14 +1034,6 @@ impl BackupReader {
     }
 }
 
-pub fn restore_encrypted_backup(
-    path: &Path,
-    seed: &[u8; 32],
-    dir: &Path,
-) -> Result<BackupManifest, StoreError> {
-    BackupReader::open(path, None)?.extract(dir, Unlock::Seed(seed))
-}
-
 pub fn restore_encrypted_backup_verified(
     path: &Path,
     keys: DerivedSubkeys,
@@ -1057,15 +1041,6 @@ pub fn restore_encrypted_backup_verified(
     pin: Option<(AlgId, &[u8])>,
 ) -> Result<(BackupManifest, KmsStore), StoreError> {
     BackupReader::open(path, pin)?.restore(dir, keys, None)
-}
-
-pub fn restore_encrypted_backup_pq_hpke(
-    path: &Path,
-    secret: &StoredKemSecret,
-    dir: &Path,
-    pin: Option<(AlgId, &[u8])>,
-) -> Result<BackupManifest, StoreError> {
-    BackupReader::open(path, pin)?.extract(dir, Unlock::Recipient(secret))
 }
 
 pub fn restore_encrypted_backup_pq_hpke_verified(

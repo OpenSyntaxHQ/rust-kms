@@ -215,7 +215,6 @@ mod tests {
         let dir = tempfile::tempdir()?;
         kms_os::set_private_path_permissions(dir.path(), 0o700)?;
         let db_path = dir.path().join("state.redb");
-        let audit_dir = dir.path().join("audit");
         let mek = random_locked::<32>(true)?;
         let uuid = Uuid::new_v4();
         let store = Arc::new(KmsStore::create(
@@ -224,9 +223,25 @@ mod tests {
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             "pq-hybrid",
         )?);
+        let state = fixture_state(dir.path(), store, policy_toml, preset)?;
+        let svc = state
+            .unsealed
+            .read()
+            .map_err(|_| "fixture state poisoned")?
+            .clone()
+            .ok_or("fixture is sealed")?;
+        Ok((dir, state, svc.keys.clone(), svc.leases.clone()))
+    }
+
+    fn fixture_state(
+        dir: &std::path::Path,
+        store: Arc<KmsStore>,
+        policy_toml: &str,
+        preset: PqcPreset,
+    ) -> Result<AppState, Box<dyn std::error::Error>> {
         let keys = Arc::new(KeyManager::new(store.clone(), preset));
         let leases = Arc::new(LeaseManager::load(store.clone())?);
-        let audit = AuditWriter::open(audit_dir, uuid, 1024 * 1024)?;
+        let audit = AuditWriter::open(dir.join("audit"), store.instance_uuid(), 1024 * 1024)?;
 
         let mut bindings = AuthBindings::default();
         #[cfg(unix)]
@@ -240,15 +255,14 @@ mod tests {
             .insert("ci-bot.internal".into(), "svc:mtls-bot".into());
 
         let policy = PolicyDoc::from_toml_str(policy_toml)?;
-        let state = AppState::new_unsealed(UnsealedServices {
+        Ok(AppState::new_unsealed(UnsealedServices {
             store,
-            keys: keys.clone(),
-            leases: leases.clone(),
+            keys,
+            leases,
             audit,
             policies: Arc::new(RwLock::new(vec![policy])),
             auth_bindings: Arc::new(bindings),
-        });
-        Ok((dir, state, keys, leases))
+        }))
     }
 
     #[cfg(unix)]
@@ -1490,9 +1504,30 @@ actions = ["kms:IssueStepUp", "kms:Sign"]
 
         // 2. Configured verifier: check validation, self-approval, bad MAC, expiry, success, replay.
         let verifier_key = Zeroizing::new([0x42u8; 48]);
-        let (_dir2, state2, keys2, _leases2) = make_fixture(policy, PqcPreset::PqHybrid)?;
-        keys2.create_key("prod/ca/root", AlgId::MlDsa65, KeyUsage::CaSigning)?;
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let uuid = Uuid::new_v4();
+        let mek = random_locked::<32>(true)?;
+        let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
+        let db_path = dir.path().join("state.redb");
+        let store = Arc::new(KmsStore::create(&db_path, uuid, derive()?, "pq-hybrid")?);
+        let generation = store.approval_generation();
+        let state2 = fixture_state(dir.path(), store.clone(), policy, PqcPreset::PqHybrid)?;
+        KeyManager::new(store.clone(), PqcPreset::PqHybrid).create_key(
+            "prod/ca/root",
+            AlgId::MlDsa65,
+            KeyUsage::CaSigning,
+        )?;
         let app = build_router(state2.with_step_up_hmac_key(Some(verifier_key.clone())));
+        let (st, health) =
+            call_router(&app, peer.clone(), "GET", "/v1/health", None, None, None).await?;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(health["instance_uuid"], uuid.to_string());
+        assert_eq!(health["step_up_approval_context"]["version"], 2);
+        assert_eq!(
+            health["step_up_approval_context"]["generation"],
+            generation.to_string()
+        );
         let (st, login) = call_router(
             &app,
             peer.clone(),
@@ -1506,28 +1541,34 @@ actions = ["kms:IssueStepUp", "kms:Sign"]
         assert_eq!(st, StatusCode::OK);
         let tok = login["lease_token"].as_str().ok_or("no token")?.to_string();
 
-        let sign_attestation = |key: &[u8; 48],
-                                principal: &str,
-                                action: &str,
-                                resource: &str,
-                                approver: &str,
-                                nonce: &str,
-                                expires: u64|
+        let sign_with_generation = |generation: Uuid,
+                                    key: &[u8; 48],
+                                    principal: &str,
+                                    action: &str,
+                                    resource: &str,
+                                    approver: &str,
+                                    nonce: &str,
+                                    expires: u64|
          -> String {
             let mut msg = Vec::new();
-            msg.extend_from_slice(b"rust-kms-step-up-v1\0");
-            msg.extend_from_slice(principal.as_bytes());
-            msg.push(0);
-            msg.extend_from_slice(action.as_bytes());
-            msg.push(0);
-            msg.extend_from_slice(resource.as_bytes());
-            msg.push(0);
-            msg.extend_from_slice(approver.as_bytes());
-            msg.push(0);
-            msg.extend_from_slice(nonce.as_bytes());
-            msg.push(0);
+            msg.extend_from_slice(b"rust-kms-step-up-v2\0");
+            msg.extend_from_slice(uuid.as_bytes());
+            msg.extend_from_slice(generation.as_bytes());
+            for field in [principal, action, resource, approver, nonce] {
+                msg.extend_from_slice(
+                    &u32::try_from(field.len())
+                        .unwrap_or(u32::MAX)
+                        .to_be_bytes(),
+                );
+                msg.extend_from_slice(field.as_bytes());
+            }
             msg.extend_from_slice(&expires.to_be_bytes());
             hex::encode(kms_core::hmac_sha384(key, &msg))
+        };
+        let sign_attestation = |key, principal, action, resource, approver, nonce, expires| {
+            sign_with_generation(
+                generation, key, principal, action, resource, approver, nonce, expires,
+            )
         };
 
         let now = kms_os::unix_now_secs();
@@ -1686,6 +1727,25 @@ actions = ["kms:IssueStepUp", "kms:Sign"]
                 exp,
             )
         });
+        let mut legacy_payload = valid_payload.clone();
+        let mut legacy_bytes =
+            b"rust-kms-step-up-v1\0svc:test-app\0kms:Sign\0prod/ca/root\0admin:alice\0nonce-valid-0123456789\0"
+                .to_vec();
+        legacy_bytes.extend_from_slice(&exp.to_be_bytes());
+        legacy_payload["approval_mac_hex"] =
+            hex::encode(kms_core::hmac_sha384(verifier_key.as_slice(), &legacy_bytes)).into();
+        let (st, _) = call_router(
+            &app,
+            peer.clone(),
+            "POST",
+            "/v1/auth/step-up",
+            Some(&tok),
+            None,
+            Some(legacy_payload),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
         let (st, resp) = call_router(
             &app,
             peer.clone(),
@@ -1707,15 +1767,94 @@ actions = ["kms:IssueStepUp", "kms:Sign"]
         // Replayed nonce -> 403.
         let (st_replay, _) = call_router(
             &app,
-            peer,
+            peer.clone(),
             "POST",
             "/v1/auth/step-up",
             Some(&tok),
             None,
-            Some(valid_payload),
+            Some(valid_payload.clone()),
         )
         .await?;
         assert_eq!(st_replay, StatusCode::FORBIDDEN);
+
+        let archive = dir.path().join("fixture.rkmsbak");
+        let seal = dir.path().join("sealed.mek");
+        kms_os::offline::create_private(&seal, b"synthetic seal")?;
+        kms_store::create_encrypted_backup(&store, &db_path, &seal, &archive, 1, "00".repeat(48))?;
+        let restored = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(restored.path(), 0o700)?;
+        let (_, recovered) = kms_store::restore_encrypted_backup_verified(
+            &archive,
+            derive()?,
+            restored.path(),
+            None,
+        )?;
+        let new_generation = recovered.approval_generation();
+        assert_ne!(generation, new_generation);
+        let state = fixture_state(
+            restored.path(),
+            Arc::new(recovered),
+            policy,
+            PqcPreset::PqHybrid,
+        )?;
+        let app = build_router(state.with_step_up_hmac_key(Some(verifier_key.clone())));
+        let (st, _) = call_router(
+            &app,
+            peer.clone(),
+            "POST",
+            "/v1/auth/step-up",
+            Some(&tok),
+            None,
+            Some(valid_payload.clone()),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+        let (st, login) = call_router(
+            &app,
+            peer.clone(),
+            "POST",
+            "/v1/auth/ipc-login",
+            None,
+            None,
+            Some(serde_json::json!({})),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK);
+        let lease = login["lease_token"].as_str().ok_or("no restored lease")?;
+        let (st, _) = call_router(
+            &app,
+            peer.clone(),
+            "POST",
+            "/v1/auth/step-up",
+            Some(lease),
+            None,
+            Some(valid_payload.clone()),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let mut refreshed = valid_payload;
+        refreshed["approval_mac_hex"] = sign_with_generation(
+            new_generation,
+            &verifier_key,
+            "svc:test-app",
+            "kms:Sign",
+            "prod/ca/root",
+            "admin:alice",
+            "nonce-valid-0123456789",
+            exp,
+        )
+        .into();
+        let (st, _) = call_router(
+            &app,
+            peer,
+            "POST",
+            "/v1/auth/step-up",
+            Some(lease),
+            None,
+            Some(refreshed),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK);
 
         Ok(())
     }

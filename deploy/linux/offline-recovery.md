@@ -26,7 +26,24 @@ kms-cli restore --input archive.rkmsbak --target-dir restored --audit-dir retain
 
 Choose one MEK recovery method. With a Shamir primary seal, omit `--shamir-escrow-file`. For passphrase or TPM recovery, use the primary provider flags or the independently retained matching Shamir escrow and shares. Escrow recovery installs the verified Shamir seal as the primary and retains the original seal as `sealed.mek.original`. The service should use Shamir until the instance is resealed to the intended provider. Omit recipient credentials only for seed-mode recovery. Supply the audit HMAC key when the backup declares keyed checkpoints. Use `--force` only for intentional replacement of existing KMS state.
 
-Restored leases and step-up state reflect the snapshot. Where required, reconcile revocations and approvals before reconnecting clients. The backup excludes the separately retained Shamir escrow file and audit directory.
+Restore invalidates all session leases, step-up tokens, and signed step-up approvals from before the restore. Clients must log in again and request new approvals. Restoring the same archive again invalidates credentials from the preceding restore. An ordinary daemon restart preserves unexpired credentials and the approval generation.
+
+Opening a legacy store upgrades its integrity root in place after verification and clears the legacy approval nonce history. Already issued, unexpired leases and step-up tokens stay valid during this upgrade. The upgraded image requires a daemon that understands the new root. Restoring an older RKMSBAK2 archive remains supported. Retained usage rows keep their history. After either migration or restore, ordinary deletion scheduling and automatic purge wait for the full usage cooldown, seven days by default, because usage history can be incomplete.
+
+Library restores must use `restore_encrypted_backup_verified` or `restore_encrypted_backup_pq_hpke_verified` with MEK-derived subkeys. The backup excludes the separately retained Shamir escrow file and audit directory.
+
+### Step-up approval issuer rollout
+
+Before deploying this version, prepare the external issuer to sign v2 attestations. The issuer must obtain `instance_uuid` and `step_up_approval_context.generation` from `GET /v1/health` over a trusted connection to the target instance. The context identifies `version: 2` and is available when the instance is unsealed and the verifier is configured. Fetch the current context when issuing an approval and request a new approval if the instance has been restored. The v1 attestation format is rejected.
+
+The v2 HMAC-SHA-384 input is the concatenation of these fields in order.
+
+1. The ASCII domain `rust-kms-step-up-v2` followed by a zero byte.
+2. The raw 16-byte instance UUID followed by the raw 16-byte approval generation UUID, in the byte order of their hexadecimal representations.
+3. The requester principal from its authenticated lease, action, canonical resource, distinct approver principal, and request nonce. Prefix each UTF-8 string with its byte length as an unsigned 32-bit big-endian integer.
+4. The approval expiry in Unix seconds as an unsigned 64-bit big-endian integer.
+
+The existing `POST /v1/auth/step-up` fields carry the nonce, expiry and hex-encoded HMAC. Resolve the same canonical resource the daemon authorizes before signing. Treat the generation as public context and keep the HMAC key with the trusted issuer and verifier.
 
 ## Interrupted offline operations
 
@@ -35,5 +52,7 @@ kms-cli recover-operation --data-dir restored status
 ```
 
 Use `rollback` before publication. An interrupted initialization before publication requires a fresh share handoff after rollback. For a published operation, use `resume` with the applicable MEK recovery credentials and audit HMAC key. The CLI checks for the original correlated audit event before appending another. The daemon rejects startup while the journal exists. Keep the journal and its associated staging and previous-image directories intact until recovery completes.
+
+Complete any in-progress restore before upgrading. If a restore published by an older release still has a journal, the upgraded CLI rejects resume because the published image lacks the new operation's credential-invalidation proof. Keep the journal and artifacts and rerun the verified restore from the original archive into a separate clean directory.
 
 Capture and verify the initialization shares with their designated custodians. Output flushing confirms delivery to the stream. Custody and the ability to reconstruct the MEK must be established in a recovery drill.

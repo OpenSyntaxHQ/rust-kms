@@ -401,7 +401,8 @@ impl KmsClient {
     }
 
     /// Mints a bound single-use step-up MFA token (`POST /v1/auth/step-up`) using a signed
-    /// distinct-approver MFA attestation (`approval_mac_hex`).
+    /// distinct-approver MFA attestation (`approval_mac_hex`). The issuer signs the instance UUID
+    /// and v2 approval generation advertised by [`Self::health`] along with the request fields.
     pub async fn issue_step_up_with_approval(
         &self,
         action: &str,

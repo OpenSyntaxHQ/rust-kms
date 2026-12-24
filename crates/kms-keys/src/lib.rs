@@ -365,6 +365,11 @@ impl KeyManager {
         self
     }
 
+    fn usage_history_cooling_down(&self, now: u64) -> bool {
+        let since = self.store.usage_history_since_unix();
+        since != 0 && now.saturating_sub(since) < self.usage_cooldown_secs
+    }
+
     pub fn pqc_preset(&self) -> PqcPreset {
         preset_from_u8(self.preset.load(Ordering::Acquire))
     }
@@ -519,6 +524,7 @@ impl KeyManager {
             .map_err(|e| KeyError::Redb(e.to_string()))?;
         wtxn.set_durability(Durability::Immediate)
             .map_err(|e| KeyError::Redb(e.to_string()))?;
+        let mut root_delta = [0u8; 48];
         {
             let mut tbl = wtxn
                 .open_table(T_USAGE_INDEX)
@@ -536,6 +542,12 @@ impl KeyManager {
                     .get((uuid.as_bytes(), *version, principal.as_str()))
                     .map_err(|e| KeyError::Redb(e.to_string()))?
                 {
+                    xor_digest_into(
+                        &mut root_delta,
+                        &self
+                            .store
+                            .row_mac("usage_index", &enc_key, existing.value()),
+                    );
                     let pt = self
                         .store
                         .open_value("usage_index", &enc_key, existing.value())?;
@@ -545,6 +557,10 @@ impl KeyManager {
                 current.last_used_unix = current.last_used_unix.max(delta.last_used_unix);
                 let pt = serde_json::to_vec(&current)?;
                 let blob = self.store.seal_value("usage_index", &enc_key, &pt)?;
+                xor_digest_into(
+                    &mut root_delta,
+                    &self.store.row_mac("usage_index", &enc_key, &blob),
+                );
                 tbl.insert(
                     (uuid.as_bytes(), *version, principal.as_str()),
                     blob.as_slice(),
@@ -552,7 +568,7 @@ impl KeyManager {
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
             }
         }
-        self.store.commit_write_txn(wtxn, None)?;
+        self.store.commit_write_txn(wtxn, Some(root_delta))?;
 
         // Subtract only the exact committed delta; retain any concurrent increments.
         for (k, flushed) in &snapshot {
@@ -1320,6 +1336,12 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_write()?;
         let initial_rec = self.get_key_by_ref(key_ref)?;
         if target == KeyVersionState::PendingDeletion && !force_with_approval {
+            if self.usage_history_cooling_down(kms_os::unix_now_secs()) {
+                return Err(KeyError::KeyInActiveUse(format!(
+                    "{}:v{version}",
+                    initial_rec.alias
+                )));
+            }
             // All admitted key use recorded its deltas before the lifecycle writer acquired
             // the lock. Flush those deltas before opening the transition's redb writer.
             let _ = self.flush_usage_deltas()?;
@@ -1479,6 +1501,9 @@ impl KeyManager {
             }
             !w.is_empty()
         });
+        if self.usage_history_cooling_down(now) {
+            return Ok(0);
+        }
 
         let has_expired = {
             let rtxn = self
@@ -2237,7 +2262,13 @@ mod tests {
     #[test]
     fn invalid_deletion_window_rejected_and_purge_expired_deletions_wipes_secret()
     -> Result<(), Box<dyn std::error::Error>> {
-        let (path, store) = temp_store()?;
+        let path = std::env::temp_dir().join(format!("kms-keys-restore-{}", Uuid::new_v4()));
+        kms_os::offline::private_dir(&path)?;
+        let mek = random_locked::<32>(true)?;
+        let uuid = Uuid::new_v4();
+        let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
+        let db_path = path.join("state.redb");
+        let store = Arc::new(KmsStore::create(&db_path, uuid, derive()?, "pq-hybrid")?);
         let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
         let rec = mgr.create_key(
             "prod/payments/window-key",
@@ -2308,6 +2339,35 @@ mod tests {
             store.commit_write_txn(wtxn, Some(delta))?;
         }
 
+        let seal = path.join("sealed.mek");
+        kms_os::offline::create_private(&seal, b"synthetic seal")?;
+        let archive = path.join("fixture.rkmsbak");
+        let target = path.join("restored");
+        kms_os::offline::private_dir(&target)?;
+        kms_store::create_encrypted_backup(&store, &db_path, &seal, &archive, 1, "00".repeat(48))?;
+        let (_, restored) =
+            kms_store::restore_encrypted_backup_verified(&archive, derive()?, &target, None)?;
+        let restored = KeyManager::new(Arc::new(restored), PqcPreset::PqHybrid);
+        assert_eq!(restored.purge_expired_deletions()?, 0);
+        restored.transition_version(
+            "prod/payments/window-key",
+            1,
+            KeyVersionState::Disabled,
+            None,
+            false,
+        )?;
+        assert!(matches!(
+            restored.transition_version(
+                "prod/payments/window-key",
+                1,
+                KeyVersionState::PendingDeletion,
+                None,
+                false
+            ),
+            Err(KeyError::KeyInActiveUse(_))
+        ));
+        drop(restored);
+
         assert_eq!(mgr.purge_expired_deletions()?, 1);
         let after = mgr.get_key_by_uuid(rec.key_uuid)?;
         assert_eq!(after.versions[0].state, KeyVersionState::Destroyed);
@@ -2319,7 +2379,9 @@ mod tests {
             assert!(t_vers.get((rec.key_uuid.as_bytes(), 2u32))?.is_some());
         }
         drop(mgr);
-        let keys = Arc::try_unwrap(store).map_err(|_| "store still shared")?.into_subkeys();
+        let keys = Arc::try_unwrap(store)
+            .map_err(|_| "store still shared")?
+            .into_subkeys();
         let mut reopened = KmsStore::open(&path.join("state.redb"), keys)?;
         assert!(reopened.check_integrity()?);
         let mgr = KeyManager::new(Arc::new(reopened), PqcPreset::PqHybrid);
@@ -2416,8 +2478,8 @@ mod tests {
     }
 
     #[test]
-    fn disable_waits_for_admitted_use_and_preserves_cooldown() -> Result<(), Box<dyn std::error::Error>>
-    {
+    fn disable_waits_for_admitted_use_and_preserves_cooldown()
+    -> Result<(), Box<dyn std::error::Error>> {
         let (path, store) = temp_store()?;
         let mgr = KeyManager::new(store, PqcPreset::PqHybrid);
         let alias = "prod/payments/admitted-use";
@@ -2459,7 +2521,10 @@ mod tests {
             let (plaintext, _, _) = decrypt.join().map_err(|_| "decrypt panicked")??;
             assert_eq!(plaintext.as_slice(), b"historical");
             let disabled = disable.join().map_err(|_| "disable panicked")??;
-            assert_eq!(KeyManager::version_state(&disabled, 1)?, KeyVersionState::Disabled);
+            assert_eq!(
+                KeyManager::version_state(&disabled, 1)?,
+                KeyVersionState::Disabled
+            );
             Ok(())
         })?;
 
@@ -2472,7 +2537,11 @@ mod tests {
         }
         assert!(matches!(
             mgr.decrypt(&historical, &ctx, "svc:reader"),
-            Err(KeyError::StateDenied { version: 1, state: KeyVersionState::Disabled, .. })
+            Err(KeyError::StateDenied {
+                version: 1,
+                state: KeyVersionState::Disabled,
+                ..
+            })
         ));
         assert!(matches!(
             mgr.transition_version(alias, 1, KeyVersionState::PendingDeletion, None, false),
@@ -2480,7 +2549,10 @@ mod tests {
         ));
         let usage = mgr.get_usage(alias)?;
         assert_eq!(usage.len(), 1);
-        assert_eq!((usage[0].principal.as_str(), usage[0].op_count), ("svc:reader", 1));
+        assert_eq!(
+            (usage[0].principal.as_str(), usage[0].op_count),
+            ("svc:reader", 1)
+        );
         drop(mgr);
         std::fs::remove_dir_all(path)?;
         Ok(())
@@ -2516,13 +2588,19 @@ mod tests {
             }
             _ => return Err("expected one committed rotation and one rejected sample".into()),
         }
-        assert_eq!(mgr.read_key(&earlier_snapshot, key.key_uuid)?.active_version, 1);
+        assert_eq!(
+            mgr.read_key(&earlier_snapshot, key.key_uuid)?
+                .active_version,
+            1
+        );
         assert_eq!(mgr.get_key_by_uuid(key.key_uuid)?.active_version, 2);
         assert_eq!(mgr.get_key_by_ref(alias)?.active_version, 2);
         drop(earlier_snapshot);
 
         drop(mgr);
-        let keys = Arc::try_unwrap(store).map_err(|_| "store still shared")?.into_subkeys();
+        let keys = Arc::try_unwrap(store)
+            .map_err(|_| "store still shared")?
+            .into_subkeys();
         let mut reopened = KmsStore::open(&path.join("state.redb"), keys)?;
         assert!(reopened.check_integrity()?);
         let mgr = KeyManager::new(Arc::new(reopened), PqcPreset::PqHybrid);
@@ -2530,7 +2608,10 @@ mod tests {
             let rec = mgr.get_key_by_ref(key_ref)?;
             assert_eq!(rec.active_version, 2);
             assert_eq!(rec.versions.len(), 2);
-            assert_eq!(KeyManager::version_state(&rec, 1)?, KeyVersionState::RetiredDecryptOnly);
+            assert_eq!(
+                KeyManager::version_state(&rec, 1)?,
+                KeyVersionState::RetiredDecryptOnly
+            );
         }
         let (plaintext, _, _) = mgr.decrypt(&historical, &ctx, "svc:reader")?;
         assert_eq!(plaintext.as_slice(), b"rotation sample");
@@ -2643,11 +2724,19 @@ mod tests {
             .join()
             .map_err(|_| "flusher thread panicked".to_string())??;
 
+        mgr.flush_usage_deltas()?;
+        let mgr = Arc::try_unwrap(mgr).map_err(|_| "shared fixture manager")?;
+        let keys = Arc::try_unwrap(mgr.store)
+            .map_err(|_| "shared fixture store")?
+            .into_subkeys();
+        let store = KmsStore::open(&path.join("state.redb"), keys)?;
+        let mgr = KeyManager::new(Arc::new(store), PqcPreset::PqHybrid);
         let entries = mgr.get_usage("prod/payments/usage-key")?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].op_count, 1000);
 
-        let _ = std::fs::remove_file(&path);
+        drop(mgr);
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 

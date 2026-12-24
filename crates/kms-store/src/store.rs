@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kms_core::{Aes256GcmKey, CoreError, DerivedSubkeys, HmacSha384Key, fill_random, sha384};
 use redb::{
-    CompactionMode, Database, Durability, ReadableDatabase, ReadableTable, TableDefinition,
+    CompactionMode, Database, Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata,
+    TableDefinition,
 };
 use thiserror::Error;
 use uuid::Uuid;
@@ -14,14 +15,75 @@ use crate::aead::{open_record_with_key, seal_record_with_key};
 use crate::schema::{
     META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID, META_LAST_CREATED_BACKUP,
     META_LAST_VERIFIED_BACKUP, META_POLICIES_MANAGED, META_PQC_PRESET, META_RECORD_EPOCH,
-    META_SCHEMA_VERSION, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS,
-    T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_USAGE_INDEX, T_USED_NONCES,
+    META_SCHEMA_VERSION, META_SECURITY_HISTORY, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES,
+    T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_USAGE_INDEX,
+    T_USED_NONCES,
 };
 
 const CANARY_KEY_NAME: &[u8] = b"__meta_canary__";
 const META_MAC_DOMAIN_V2: &[u8] = b"rust-kms-meta-v2\0";
 const ROW_MAC_DOMAIN_V1: &[u8] = b"rust-kms-row-v1\0";
 const STATE_ROOT_DOMAIN_V1: &[u8] = b"rust-kms-state-root-v1\0";
+const STATE_ROOT_DOMAIN_V2: &[u8] = b"rust-kms-state-root-v2\0";
+
+#[derive(Clone, Copy)]
+struct SecurityHistory {
+    approval_generation: Uuid,
+    usage_since_unix: u64,
+}
+
+impl SecurityHistory {
+    fn encode(self) -> [u8; 24] {
+        let mut bytes = [0; 24];
+        bytes[..16].copy_from_slice(self.approval_generation.as_bytes());
+        bytes[16..].copy_from_slice(&self.usage_since_unix.to_be_bytes());
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self, StoreError> {
+        let bytes: &[u8; 24] = bytes
+            .try_into()
+            .map_err(|_| StoreError::StateRootMismatch)?;
+        let (generation, usage_since) = bytes.split_at(16);
+        Ok(Self {
+            approval_generation: Uuid::from_slice(generation)
+                .map_err(|_| StoreError::StateRootMismatch)?,
+            usage_since_unix: u64::from_be_bytes(
+                usage_since
+                    .try_into()
+                    .map_err(|_| StoreError::StateRootMismatch)?,
+            ),
+        })
+    }
+}
+
+struct RootInputs {
+    epoch: u64,
+    preset: Vec<u8>,
+    managed: bool,
+    history: Option<SecurityHistory>,
+}
+
+fn read_root_inputs(
+    verified: impl Fn(&str) -> Result<Option<Vec<u8>>, StoreError>,
+) -> Result<RootInputs, StoreError> {
+    let required = |key: &str| {
+        verified(key)?.ok_or_else(|| StoreError::MetaMacMismatch(format!("missing {key}")))
+    };
+    Ok(RootInputs {
+        epoch: u64::from_be_bytes(
+            required(META_RECORD_EPOCH)?
+                .try_into()
+                .map_err(|_| StoreError::StateRootMismatch)?,
+        ),
+        preset: required(META_PQC_PRESET)?,
+        managed: required(META_POLICIES_MANAGED)? == b"1",
+        history: verified(META_SECURITY_HISTORY)?
+            .as_deref()
+            .map(SecurityHistory::decode)
+            .transpose()?,
+    })
+}
 
 /// Errors produced by encrypted `redb` storage operations.
 #[derive(Debug, Error)]
@@ -68,6 +130,9 @@ pub enum StoreError {
     #[error("database state integrity root mismatch (possible offline row rollback or deletion)")]
     StateRootMismatch,
 
+    #[error("restored image lacks credential invalidation for this installation")]
+    RestoreAuthenticationState,
+
     #[error("database already exists at `{0}`")]
     AlreadyExists(String),
 
@@ -86,6 +151,7 @@ pub struct KmsStore {
     aead_key: Aes256GcmKey,
     meta_mac: HmacSha384Key,
     epoch: AtomicU64,
+    history: SecurityHistory,
     needs_reopen: AtomicBool,
     /// In-memory XOR accumulator of keyed per-row digests across integrity-protected tables.
     /// Updated strictly after `wtxn.commit()` succeeds so failed commits never desync.
@@ -163,25 +229,32 @@ fn compute_row_mac(mac: &HmacSha384Key, table_name: &str, key: &[u8], blob: &[u8
 fn compute_final_state_root(
     mac: &HmacSha384Key,
     tables_xor: &[u8; 48],
-    epoch: u64,
-    pqc_preset: &[u8],
-    policies_managed: bool,
+    inputs: &RootInputs,
 ) -> [u8; 48] {
+    let pqc_preset = &inputs.preset;
     let plen = u32::try_from(pqc_preset.len()).unwrap_or(u32::MAX);
-    let mut buf =
-        Vec::with_capacity(STATE_ROOT_DOMAIN_V1.len() + 48 + 8 + 4 + pqc_preset.len() + 1);
-    buf.extend_from_slice(STATE_ROOT_DOMAIN_V1);
+    let mut buf = Vec::with_capacity(
+        STATE_ROOT_DOMAIN_V2.len() + 48 + 8 + 4 + pqc_preset.len() + 1 + 24,
+    );
+    buf.extend_from_slice(if inputs.history.is_some() {
+        STATE_ROOT_DOMAIN_V2
+    } else {
+        STATE_ROOT_DOMAIN_V1
+    });
     buf.extend_from_slice(tables_xor);
-    buf.extend_from_slice(&epoch.to_be_bytes());
+    buf.extend_from_slice(&inputs.epoch.to_be_bytes());
     buf.extend_from_slice(&plen.to_be_bytes());
     buf.extend_from_slice(pqc_preset);
-    buf.push(u8::from(policies_managed));
+    buf.push(u8::from(inputs.managed));
+    if let Some(history) = inputs.history {
+        buf.extend_from_slice(&history.encode());
+    }
     mac.sign(&buf)
 }
 
 // Read and restored write transactions expose different concrete table types.
 macro_rules! scan_tables_xor {
-    ($mac:expr, $txn:expr) => {{
+    ($mac:expr, $txn:expr, $include_history:expr) => {{
         let mac = $mac;
         let rtxn = $txn;
         let mut acc = [0u8; 48];
@@ -231,6 +304,24 @@ macro_rules! scan_tables_xor {
                 &compute_row_mac(mac, "kv_secrets", &ek, v.value()),
             );
         }
+        if $include_history {
+            for item in rtxn.open_table(T_USAGE_INDEX)?.iter()? {
+                let (k, v) = item?;
+                let (uuid, version, principal) = k.value();
+                let key = crate::aead::encode_usage_key(uuid, version, principal);
+                xor_digest_into(
+                    &mut acc,
+                    &compute_row_mac(mac, "usage_index", &key, v.value()),
+                );
+            }
+            for item in rtxn.open_table(T_USED_NONCES)?.iter()? {
+                let (k, v) = item?;
+                xor_digest_into(
+                    &mut acc,
+                    &compute_row_mac(mac, "used_nonces", k.value(), &v.value().to_be_bytes()),
+                );
+            }
+        }
         acc
     }};
 }
@@ -251,13 +342,15 @@ fn verify_read_transaction(
     rtxn: &redb::ReadTransaction,
     aead_key: &Aes256GcmKey,
     meta_mac: &HmacSha384Key,
-) -> Result<(Uuid, u64, [u8; 48]), StoreError> {
+) -> Result<(Uuid, RootInputs, [u8; 48]), StoreError> {
     let meta = rtxn.open_table(T_META)?;
-    let read_m = |k: &str| -> Result<Vec<u8>, StoreError> {
-        let raw = meta
-            .get(k)?
-            .ok_or_else(|| StoreError::MetaMacMismatch(format!("missing {k}")))?;
-        meta_mac_verify(meta_mac, k, raw.value())
+    let read_verified = |key: &str| {
+        meta.get(key)?
+            .map(|value| meta_mac_verify(meta_mac, key, value.value()))
+            .transpose()
+    };
+    let read_m = |key: &str| {
+        read_verified(key)?.ok_or_else(|| StoreError::MetaMacMismatch(format!("missing {key}")))
     };
 
     let uuid_raw = read_m(META_INSTANCE_UUID)?;
@@ -278,11 +371,7 @@ fn verify_read_transaction(
         });
     }
 
-    let epoch_raw = read_m(META_RECORD_EPOCH)?;
-    let epoch_bytes: [u8; 8] = epoch_raw
-        .try_into()
-        .map_err(|_| StoreError::MetaMacMismatch("invalid record_epoch".into()))?;
-    let epoch = u64::from_be_bytes(epoch_bytes);
+    let inputs = read_root_inputs(read_verified)?;
 
     let canary_blob = read_m(META_CANARY_BLOB)?;
     let canary_digest = read_m(META_CANARY_DIGEST)?;
@@ -292,23 +381,47 @@ fn verify_read_transaction(
         "meta",
         CANARY_KEY_NAME,
         &canary_blob,
-        Some(epoch),
+        Some(inputs.epoch),
     )
     .map_err(|_| StoreError::CanaryMismatch)?;
     if !kms_core::ct_eq(&sha384(plain.as_slice()), &canary_digest) {
         return Err(StoreError::CanaryMismatch);
     }
 
-    let tables_xor = scan_tables_xor!(meta_mac, rtxn);
+    let tables_xor = scan_tables_xor!(meta_mac, rtxn, inputs.history.is_some());
     let stored_root = read_m(META_STATE_ROOT)?;
-    let preset_raw = read_m(META_PQC_PRESET)?;
-    let managed = read_m(META_POLICIES_MANAGED)? == b"1";
-    let computed_root =
-        compute_final_state_root(meta_mac, &tables_xor, epoch, &preset_raw, managed);
+    let computed_root = compute_final_state_root(meta_mac, &tables_xor, &inputs);
     if !kms_core::ct_eq(&stored_root, &computed_root) {
         return Err(StoreError::StateRootMismatch);
     }
-    Ok((instance_uuid, epoch, tables_xor))
+    Ok((instance_uuid, inputs, tables_xor))
+}
+
+fn renew_security_history(
+    txn: &redb::WriteTransaction,
+    mac: &HmacSha384Key,
+    inputs: &mut RootInputs,
+    generation: Uuid,
+    clear_leases: bool,
+) -> Result<[u8; 48], StoreError> {
+    if clear_leases {
+        let mut table = txn.open_table(T_LEASES)?;
+        table.retain(|_, _| false)?;
+    }
+    txn.open_table(T_USED_NONCES)?.retain(|_, _| false)?;
+    let history = SecurityHistory {
+        approval_generation: generation,
+        usage_since_unix: kms_os::unix_now_secs().max(1),
+    };
+    inputs.history = Some(history);
+    let tables_xor = scan_tables_xor!(mac, txn, true);
+    let root = compute_final_state_root(mac, &tables_xor, inputs);
+    let mut meta = txn.open_table(T_META)?;
+    let entry = meta_mac_encode(mac, META_SECURITY_HISTORY, &history.encode());
+    meta.insert(META_SECURITY_HISTORY, entry.as_slice())?;
+    let entry = meta_mac_encode(mac, META_STATE_ROOT, &root);
+    meta.insert(META_STATE_ROOT, entry.as_slice())?;
+    Ok(tables_xor)
 }
 
 impl KmsStore {
@@ -349,6 +462,10 @@ impl KmsStore {
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
         let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
+        let history = SecurityHistory {
+            approval_generation: Uuid::new_v4(),
+            usage_since_unix: 0,
+        };
         let mut wtxn = db.begin_write().map_err(|e| {
             let _ = std::fs::remove_file(path);
             StoreError::from(e)
@@ -400,12 +517,16 @@ impl KmsStore {
             )?;
             put_m(&mut meta, META_CANARY_BLOB, &canary_blob)?;
             put_m(&mut meta, META_CANARY_DIGEST, &canary_digest)?;
+            put_m(&mut meta, META_SECURITY_HISTORY, &history.encode())?;
             let root = compute_final_state_root(
                 &meta_mac,
                 &[0u8; 48],
-                1,
-                initial_pqc_preset.as_bytes(),
-                false,
+                &RootInputs {
+                    epoch: 1,
+                    preset: initial_pqc_preset.as_bytes().to_vec(),
+                    managed: false,
+                    history: Some(history),
+                },
             );
             put_m(&mut meta, META_STATE_ROOT, &root)?;
         }
@@ -421,20 +542,73 @@ impl KmsStore {
             aead_key,
             meta_mac,
             epoch: AtomicU64::new(1),
+            history,
             needs_reopen: AtomicBool::new(false),
             tables_xor: Mutex::new([0u8; 48]),
         })
     }
 
     /// Opens an existing database, verifying file/dir permissions, schema version, `T_META` HMACs,
-    /// canary decryption, and table-state integrity root.
+    /// canary decryption, and table-state integrity root. Upgrades a verified legacy root.
     pub fn open(path: &Path, subkeys: DerivedSubkeys) -> Result<Self, StoreError> {
+        Self::open_image(path, subkeys, None)
+    }
+
+    pub(crate) fn open_restored(
+        path: &Path,
+        subkeys: DerivedSubkeys,
+        instance: Uuid,
+        generation: Uuid,
+    ) -> Result<Self, StoreError> {
+        Self::open_image(path, subkeys, Some((instance, generation)))
+    }
+
+    fn open_image(
+        path: &Path,
+        subkeys: DerivedSubkeys,
+        restore: Option<(Uuid, Uuid)>,
+    ) -> Result<Self, StoreError> {
         verify_store_path(path)?;
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
         let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
-        let db = Database::open(path)?;
-        let (instance_uuid, epoch, tables_xor) =
+        let mut db = Database::open(path)?;
+        let (instance_uuid, mut inputs, mut tables_xor) =
             verify_read_transaction(&db.begin_read()?, &aead_key, &meta_mac)?;
+
+        if let Some((instance, _)) = restore
+            && (instance_uuid != instance || !db.check_integrity()?)
+        {
+            return Err(StoreError::StateRootMismatch);
+        }
+        if inputs.history.is_none() || restore.is_some() {
+            let mut txn = db.begin_write()?;
+            txn.set_durability(Durability::Immediate)?;
+            if inputs.history.is_none() {
+                // Legacy usage rows had AAD integrity but no completeness guarantee.
+                for item in txn.open_table(T_USAGE_INDEX)?.iter()? {
+                    let (key, blob) = item?;
+                    let (uuid, version, principal) = key.value();
+                    let encoded = crate::aead::encode_usage_key(uuid, version, principal);
+                    open_record_with_key(
+                        &aead_key,
+                        instance_uuid.as_bytes(),
+                        "usage_index",
+                        &encoded,
+                        blob.value(),
+                        Some(inputs.epoch),
+                    )?;
+                }
+            }
+            let generation = restore.map_or_else(Uuid::new_v4, |(_, generation)| generation);
+            tables_xor = renew_security_history(
+                &txn,
+                &meta_mac,
+                &mut inputs,
+                generation,
+                restore.is_some(),
+            )?;
+            txn.commit()?;
+        }
 
         Ok(Self {
             db,
@@ -442,7 +616,8 @@ impl KmsStore {
             subkeys,
             aead_key,
             meta_mac,
-            epoch: AtomicU64::new(epoch),
+            epoch: AtomicU64::new(inputs.epoch),
+            history: inputs.history.ok_or(StoreError::StateRootMismatch)?,
             needs_reopen: AtomicBool::new(false),
             tables_xor: Mutex::new(tables_xor),
         })
@@ -450,20 +625,56 @@ impl KmsStore {
 
     /// Verify an offline image without modifying redb's on-disk bookkeeping.
     pub fn verify_offline(path: &Path, subkeys: &DerivedSubkeys) -> Result<Uuid, StoreError> {
+        Self::verify_offline_image(path, subkeys, None)
+    }
+
+    /// Verify the authenticated generation and absence of credentials for a published restore.
+    pub fn verify_restored_offline(
+        path: &Path,
+        subkeys: &DerivedSubkeys,
+        generation: Uuid,
+    ) -> Result<Uuid, StoreError> {
+        Self::verify_offline_image(path, subkeys, Some(generation))
+    }
+
+    fn verify_offline_image(
+        path: &Path,
+        subkeys: &DerivedSubkeys,
+        generation: Option<Uuid>,
+    ) -> Result<Uuid, StoreError> {
         verify_store_path(path)?;
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
         let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
         let db = Database::builder()
             .set_check_integrity_on_open(true)
             .open_read_only(path)?;
-        let (instance_uuid, _, _) =
-            verify_read_transaction(&db.begin_read()?, &aead_key, &meta_mac)?;
+        let instance_uuid = {
+            let txn = db.begin_read()?;
+            let (instance_uuid, inputs, _) = verify_read_transaction(&txn, &aead_key, &meta_mac)?;
+            if let Some(generation) = generation
+                && (inputs.history.map(|h| h.approval_generation) != Some(generation)
+                    || !txn.open_table(T_LEASES)?.is_empty()?
+                    || !txn.open_table(T_USED_NONCES)?.is_empty()?)
+            {
+                return Err(StoreError::RestoreAuthenticationState);
+            }
+            instance_uuid
+        };
         db.close()?;
         Ok(instance_uuid)
     }
 
     pub fn instance_uuid(&self) -> Uuid {
         self.instance_uuid
+    }
+
+    pub fn approval_generation(&self) -> Uuid {
+        self.history.approval_generation
+    }
+
+    /// Start of root-protected usage history after migration or restore, or zero for a new store.
+    pub fn usage_history_since_unix(&self) -> u64 {
+        self.history.usage_since_unix
     }
 
     pub fn db(&self) -> &Database {
@@ -542,27 +753,13 @@ impl KmsStore {
         self.commit_write_txn(txn, Some(delta))
     }
 
-    fn root_inputs(
-        &self,
-        txn: &redb::WriteTransaction,
-    ) -> Result<(u64, Vec<u8>, bool), StoreError> {
+    fn root_inputs(&self, txn: &redb::WriteTransaction) -> Result<RootInputs, StoreError> {
         let meta = txn.open_table(T_META)?;
-        let read = |key: &str| {
-            let value = meta
-                .get(key)?
-                .ok_or_else(|| StoreError::MetaMacMismatch(key.into()))?;
-            meta_mac_verify(&self.meta_mac, key, value.value())
-        };
-        let epoch = u64::from_be_bytes(
-            read(META_RECORD_EPOCH)?
-                .try_into()
-                .map_err(|_| StoreError::StateRootMismatch)?,
-        );
-        Ok((
-            epoch,
-            read(META_PQC_PRESET)?,
-            read(META_POLICIES_MANAGED)? == b"1",
-        ))
+        read_root_inputs(|key| {
+            meta.get(key)?
+                .map(|value| meta_mac_verify(&self.meta_mac, key, value.value()))
+                .transpose()
+        })
     }
 
     // Always acquire the redb writer first. A successor can obtain the writer
@@ -582,15 +779,22 @@ impl KmsStore {
         if let Some(d) = delta {
             xor_digest_into(&mut next, &d);
         }
-        let (mut epoch, preset, managed) = self.root_inputs(&txn)?;
+        let mut inputs = self.root_inputs(&txn)?;
+        if inputs.history.is_none() {
+            return Err(StoreError::StateRootMismatch);
+        }
         {
             let mut meta = txn.open_table(T_META)?;
             if advance_epoch {
-                epoch = self.current_epoch().max(epoch);
-                let enc = meta_mac_encode(&self.meta_mac, META_RECORD_EPOCH, &epoch.to_be_bytes());
+                inputs.epoch = self.current_epoch().max(inputs.epoch);
+                let enc = meta_mac_encode(
+                    &self.meta_mac,
+                    META_RECORD_EPOCH,
+                    &inputs.epoch.to_be_bytes(),
+                );
                 meta.insert(META_RECORD_EPOCH, enc.as_slice())?;
             }
-            let root = compute_final_state_root(&self.meta_mac, &next, epoch, &preset, managed);
+            let root = compute_final_state_root(&self.meta_mac, &next, &inputs);
             let enc = meta_mac_encode(&self.meta_mac, META_STATE_ROOT, &root);
             meta.insert(META_STATE_ROOT, enc.as_slice())?;
         }
@@ -677,9 +881,12 @@ impl KmsStore {
         wtxn.set_durability(Durability::Immediate)?;
         let sp = wtxn.get_persistent_savepoint(id)?;
         wtxn.restore_savepoint(&sp)?;
-        let (epoch, preset, managed) = self.root_inputs(&wtxn)?;
-        let restored = scan_tables_xor!(&self.meta_mac, &wtxn);
-        let root = compute_final_state_root(&self.meta_mac, &restored, epoch, &preset, managed);
+        let mut inputs = self.root_inputs(&wtxn)?;
+        if inputs.history.is_none() {
+            return Err(StoreError::StateRootMismatch);
+        }
+        let restored = scan_tables_xor!(&self.meta_mac, &wtxn, true);
+        let root = compute_final_state_root(&self.meta_mac, &restored, &inputs);
         {
             let meta = wtxn.open_table(T_META)?;
             let raw = meta
@@ -690,13 +897,16 @@ impl KmsStore {
                 return Err(StoreError::StateRootMismatch);
             }
         }
+        let restored =
+            renew_security_history(&wtxn, &self.meta_mac, &mut inputs, Uuid::new_v4(), true)?;
         let mut guard = self
             .tables_xor
             .lock()
             .map_err(|_| StoreError::StateRootMismatch)?;
         self.commit(wtxn)?;
         *guard = restored;
-        self.epoch.store(epoch, Ordering::Release);
+        self.epoch.store(inputs.epoch, Ordering::Release);
+        self.history = inputs.history.ok_or(StoreError::StateRootMismatch)?;
         Ok(())
     }
 
@@ -783,6 +993,132 @@ pub type DecryptedRow = (String, Zeroizing<Vec<u8>>);
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+
+    #[test]
+    fn history_rows_are_covered_by_the_state_root() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let mek = kms_core::random_locked::<32>(true)?;
+        let instance = Uuid::new_v4();
+        let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
+        let id = Uuid::new_v4();
+        let key = (id.as_bytes(), 1, "svc:test");
+        let encoded = crate::aead::encode_usage_key(key.0, key.1, key.2);
+        let nonce = [9; 48];
+        for modification in [
+            "usage removed",
+            "nonce removed",
+            "nonce expiry changed",
+            "old usage",
+        ] {
+            let path = dir.path().join(modification);
+            let store = KmsStore::create(&path, instance, derive()?, "pq-hybrid")?;
+            let saved = store.seal_value("usage_index", &encoded, b"first usage")?;
+            let latest = store.seal_value("usage_index", &encoded, b"more usage")?;
+            let txn = store.db.begin_write()?;
+            txn.open_table(T_USAGE_INDEX)?
+                .insert(key, latest.as_slice())?;
+            txn.open_table(T_USED_NONCES)?.insert(&nonce, 1000)?;
+            let mut delta = store.row_mac("usage_index", &encoded, &latest);
+            xor_digest_into(
+                &mut delta,
+                &store.row_mac("used_nonces", &nonce, &1000u64.to_be_bytes()),
+            );
+            store.commit_write_txn(txn, Some(delta))?;
+            drop(store);
+            drop(KmsStore::open(&path, derive()?)?);
+            let db = Database::open(&path)?;
+            let txn = db.begin_write()?;
+            match modification {
+                "usage removed" => {
+                    txn.open_table(T_USAGE_INDEX)?.remove(key)?;
+                }
+                "nonce removed" => {
+                    txn.open_table(T_USED_NONCES)?.remove(&nonce)?;
+                }
+                "nonce expiry changed" => {
+                    txn.open_table(T_USED_NONCES)?.insert(&nonce, 1200)?;
+                }
+                _ => {
+                    txn.open_table(T_USAGE_INDEX)?
+                        .insert(key, saved.as_slice())?;
+                }
+            }
+            txn.commit()?;
+            db.close()?;
+            assert!(matches!(
+                KmsStore::open(&path, derive()?),
+                Err(StoreError::StateRootMismatch)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_upgrade_retains_usage_and_clears_nonces() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let path = dir.path().join("legacy.redb");
+        let mek = kms_core::random_locked::<32>(true)?;
+        let uuid = Uuid::new_v4();
+        let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
+        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let key = (uuid.as_bytes(), 1, "svc:test");
+        let encoded = crate::aead::encode_usage_key(key.0, key.1, key.2);
+        let usage = store.seal_value("usage_index", &encoded, b"legacy usage")?;
+        store.put_str_encrypted(T_POLICIES, "policies", "fixture", b"policy")?;
+        let txn = store.db.begin_write()?;
+        txn.open_table(T_USAGE_INDEX)?
+            .insert(key, usage.as_slice())?;
+        txn.open_table(T_USED_NONCES)?.insert(&[8; 48], 1000)?;
+        {
+            let mut meta = txn.open_table(T_META)?;
+            meta.remove(META_SECURITY_HISTORY)?;
+        }
+        let inputs = store.root_inputs(&txn)?;
+        let tables = scan_tables_xor!(&store.meta_mac, &txn, false);
+        let root = compute_final_state_root(&store.meta_mac, &tables, &inputs);
+        let root = meta_mac_encode(&store.meta_mac, META_STATE_ROOT, &root);
+        txn.open_table(T_META)?
+            .insert(META_STATE_ROOT, root.as_slice())?;
+        txn.commit()?;
+        drop(store);
+        let before = std::fs::read(&path)?;
+        assert_eq!(KmsStore::verify_offline(&path, &derive()?)?, uuid);
+        assert_eq!(std::fs::read(&path)?, before);
+        let store = KmsStore::open(&path, derive()?)?;
+        let generation = store.approval_generation();
+        assert_ne!(store.usage_history_since_unix(), 0);
+        {
+            let txn = store.db.begin_read()?;
+            assert!(txn.open_table(T_USED_NONCES)?.is_empty()?);
+            let table = txn.open_table(T_USAGE_INDEX)?;
+            let row = table.get(key)?.ok_or("missing retained legacy usage")?;
+            assert_eq!(
+                store
+                    .open_value("usage_index", &encoded, row.value())?
+                    .as_slice(),
+                b"legacy usage"
+            );
+        }
+        drop(store);
+        assert_eq!(
+            KmsStore::open(&path, derive()?)?.approval_generation(),
+            generation
+        );
+
+        // The legacy authorization rules are never a fallback for an otherwise v2 image.
+        let db = Database::open(&path)?;
+        let txn = db.begin_write()?;
+        txn.open_table(T_META)?.remove(META_SECURITY_HISTORY)?;
+        txn.commit()?;
+        db.close()?;
+        assert!(matches!(
+            KmsStore::open(&path, derive()?),
+            Err(StoreError::StateRootMismatch)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn integrity_root_writer_handoff() -> Result<(), Box<dyn std::error::Error>> {

@@ -13,9 +13,8 @@ pub use aead::{
 pub use backup::{
     BACKUP_MAGIC, BACKUP_MAGIC_V2, BACKUP_MODE_MEK_SEED, BACKUP_MODE_PQ_HPKE, BackupHeaderSigner,
     BackupManifest, BackupOptions, create_encrypted_backup, create_encrypted_backup_with_options,
-    read_backup_sealed_mek, read_backup_sealed_mek_verified, restore_encrypted_backup,
-    restore_encrypted_backup_pq_hpke, restore_encrypted_backup_pq_hpke_verified,
-    restore_encrypted_backup_verified,
+    read_backup_sealed_mek, read_backup_sealed_mek_verified,
+    restore_encrypted_backup_pq_hpke_verified, restore_encrypted_backup_verified,
 };
 pub use schema::{
     META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID, META_LAST_CREATED_BACKUP,
@@ -294,12 +293,11 @@ mod tests {
         let bad_path = bak_dir.path().join("bad.rkmsbak");
         std::fs::write(&bad_path, &tampered)?;
         assert!(
-            restore_encrypted_backup(
+            restore_encrypted_backup_verified(
                 &bad_path,
-                derive_mek_subkeys(&mek, uuid.as_bytes())?
-                    .backup_kek_seed
-                    .as_bytes(),
-                empty_tamper_dst.path()
+                derive_mek_subkeys(&mek, uuid.as_bytes())?,
+                empty_tamper_dst.path(),
+                None,
             )
             .is_err()
         );
@@ -309,12 +307,11 @@ mod tests {
 
         // Non-empty target dir must be refused
         assert!(
-            restore_encrypted_backup(
+            restore_encrypted_backup_verified(
                 &bak_path,
-                derive_mek_subkeys(&mek, uuid.as_bytes())?
-                    .backup_kek_seed
-                    .as_bytes(),
-                dst_dir.path()
+                derive_mek_subkeys(&mek, uuid.as_bytes())?,
+                dst_dir.path(),
+                None,
             )
             .is_err()
         );
@@ -326,12 +323,11 @@ mod tests {
             let open_dir = tempdir()?;
             std::fs::set_permissions(open_dir.path(), std::fs::Permissions::from_mode(0o755))?;
             assert!(
-                restore_encrypted_backup(
+                restore_encrypted_backup_verified(
                     &bak_path,
-                    derive_mek_subkeys(&mek, uuid.as_bytes())?
-                        .backup_kek_seed
-                        .as_bytes(),
-                    open_dir.path()
+                    derive_mek_subkeys(&mek, uuid.as_bytes())?,
+                    open_dir.path(),
+                    None,
                 )
                 .is_err()
             );
@@ -383,18 +379,20 @@ mod tests {
         // Wrong signing key rejected
         let wrong_sign = generate_signing_keypair(AlgId::MlDsa65)?;
         assert!(
-            restore_encrypted_backup_pq_hpke(
+            restore_encrypted_backup_pq_hpke_verified(
                 &pq_bak,
                 &kem_sk,
+                derive_mek_subkeys(&mek, uuid.as_bytes())?,
                 pq_dst.path(),
                 Some((AlgId::MlDsa65, &wrong_sign.public_key))
             )
             .is_err()
         );
 
-        let restored_pq = restore_encrypted_backup_pq_hpke(
+        let (restored_pq, _) = restore_encrypted_backup_pq_hpke_verified(
             &pq_bak,
             &kem_sk,
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
             pq_dst.path(),
             Some((AlgId::MlDsa65, &sign_sk.public_key)),
         )?;
@@ -449,6 +447,16 @@ mod tests {
             )?;
             assert_eq!(manifest.recipient_kem_alg.as_deref(), Some(alg.as_str()));
             assert_eq!(recovered.instance_uuid(), uuid);
+            let generation = recovered.approval_generation();
+            assert_ne!(generation, store.approval_generation());
+            drop(recovered);
+            let path = target.path().join("state.redb");
+            let keys = derive()?;
+            assert!(matches!(
+                KmsStore::verify_restored_offline(&path, &keys, store.approval_generation()),
+                Err(StoreError::RestoreAuthenticationState)
+            ));
+            assert_eq!(KmsStore::verify_restored_offline(&path, &keys, generation)?, uuid);
         }
         Ok(())
     }

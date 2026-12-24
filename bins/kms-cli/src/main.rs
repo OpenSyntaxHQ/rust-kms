@@ -934,7 +934,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(err) => return Err(recovery::rollback_error(op, err)),
             };
             let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
-            op.publish(|target| recovery::verify_target(target, keys, uuid))
+            op.publish(|target| recovery::verify_target(target, keys, uuid, None))
                 .map_err(|e| format!("initialization publication requires recovery: {e}"))?;
             recovery::finish_audited(op, &audit, audit_hmac_key.as_deref())
                 .await
@@ -1520,8 +1520,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(err) => return Err(recovery::rollback_error(op, err)),
             };
             let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
-            op.publish(|target| recovery::verify_target(target, keys, uuid))
-                .map_err(|e| format!("restore publication requires recovery: {e}"))?;
+            let restore_generation = op.journal().id;
+            op.publish(|target| {
+                recovery::verify_target(target, keys, uuid, Some(restore_generation))
+            })
+            .map_err(|e| format!("restore publication requires recovery: {e}"))?;
             recovery::finish_audited(op, &audit, audit_key.as_deref())
                 .await
                 .map_err(|e| {
@@ -1623,7 +1626,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         tpm_tcti,
                     )?;
                     let keys = derive_mek_subkeys(&mek, j.instance.as_bytes())?;
-                    recovery::verify_target(op.target(), keys, j.instance)?;
+                    let restore_generation = (!matches!(j.kind, Kind::Init)).then_some(j.id);
+                    recovery::verify_target(op.target(), keys, j.instance, restore_generation)?;
                     if matches!(j.kind, Kind::Extract) {
                         op.finish()?;
                         return Ok(());

@@ -926,6 +926,15 @@ pub fn build_router(state: AppState) -> Router {
 
 async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
     let maybe_svc = state.unsealed.read().ok().and_then(|g| g.clone());
+    let approval_context = maybe_svc
+        .as_ref()
+        .filter(|_| state.step_up_hmac_key.is_some())
+        .map(|svc| {
+            serde_json::json!({
+                "version": 2,
+                "generation": svc.store.approval_generation(),
+            })
+        });
     let (sealed, instance_uuid, last_verified_backup_unix, backup_stale) = match maybe_svc {
         None => (true, state.instance_uuid, None, true),
         Some(svc) => {
@@ -974,6 +983,7 @@ async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
         status,
         Json(serde_json::json!({
             "instance_uuid": instance_uuid,
+            "step_up_approval_context": approval_context,
             "sealed": sealed,
             "fips_mode": kms_core::is_fips_mode(),
             "pq_tls_priority": crate::mtls::verify_pq_tls_provider_priority(),
@@ -1365,8 +1375,7 @@ struct StepUpReq {
     /// UNIX expiry timestamp of the approval attestation (must be within `now..=now+300`).
     #[serde(default)]
     approval_expires_at_unix: Option<u64>,
-    /// Hex-encoded HMAC-SHA-384 attestation over
-    /// `rust-kms-step-up-v1\0principal\0action\0resource\0approver\0nonce\0expires_be`.
+    /// Hex-encoded v2 HMAC-SHA-384 attestation bound to the instance and approval generation.
     #[serde(default)]
     approval_mac_hex: Option<String>,
 }
@@ -1541,25 +1550,15 @@ async fn handle_step_up(
             return Err(ApiError::forbidden("invalid step-up approval MAC encoding"));
         }
     };
-    let mut msg = Vec::with_capacity(
-        24 + principal.len()
-            + req.action.len()
-            + canon_res.len()
-            + approver.len()
-            + nonce.len()
-            + 8,
-    );
-    msg.extend_from_slice(b"rust-kms-step-up-v1\0");
-    msg.extend_from_slice(principal.as_bytes());
-    msg.push(0);
-    msg.extend_from_slice(req.action.as_bytes());
-    msg.push(0);
-    msg.extend_from_slice(canon_res.as_bytes());
-    msg.push(0);
-    msg.extend_from_slice(approver.as_bytes());
-    msg.push(0);
-    msg.extend_from_slice(nonce.as_bytes());
-    msg.push(0);
+    let mut msg = b"rust-kms-step-up-v2\0".to_vec();
+    msg.extend_from_slice(svc.store.instance_uuid().as_bytes());
+    msg.extend_from_slice(svc.store.approval_generation().as_bytes());
+    for field in [principal.as_str(), &req.action, &canon_res, approver, nonce] {
+        let len = u32::try_from(field.len())
+            .map_err(|_| ApiError::bad_request("step-up approval field exceeds encoding limit"))?;
+        msg.extend_from_slice(&len.to_be_bytes());
+        msg.extend_from_slice(field.as_bytes());
+    }
     msg.extend_from_slice(&expires.to_be_bytes());
     if hmac_sha384_verify(verifier_key.as_slice(), &msg, &mac_bytes).is_err() {
         audit_or_fail(

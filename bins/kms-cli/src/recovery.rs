@@ -43,11 +43,20 @@ pub(super) fn lock_target(path: &Path) -> Result<InstanceLock> {
     Ok(InstanceLock::acquire(path)?)
 }
 
-pub(super) fn verify_target(target: &Path, keys: DerivedSubkeys, uuid: Uuid) -> io::Result<()> {
+pub(super) fn verify_target(
+    target: &Path,
+    keys: DerivedSubkeys,
+    uuid: Uuid,
+    restore_generation: Option<Uuid>,
+) -> io::Result<()> {
     let seal =
         read_seal(&target.join("sealed.mek")).map_err(|e| io::Error::other(e.to_string()))?;
-    let store_uuid =
-        KmsStore::verify_offline(&target.join("state.redb"), &keys).map_err(io::Error::other)?;
+    let db = target.join("state.redb");
+    let store_uuid = match restore_generation {
+        Some(generation) => KmsStore::verify_restored_offline(&db, &keys, generation),
+        None => KmsStore::verify_offline(&db, &keys),
+    }
+    .map_err(io::Error::other)?;
     if seal.instance_uuid != uuid || store_uuid != uuid {
         return Err(io::Error::other("installed state verification failed"));
     }
@@ -144,7 +153,12 @@ pub(super) fn stage_init(
         keys,
         preset,
     )?);
-    verify_target(&stage, derive_mek_subkeys(mek, uuid.as_bytes())?, uuid)?;
+    verify_target(
+        &stage,
+        derive_mek_subkeys(mek, uuid.as_bytes())?,
+        uuid,
+        None,
+    )?;
     Ok(())
 }
 

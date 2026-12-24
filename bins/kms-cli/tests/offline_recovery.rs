@@ -169,6 +169,21 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         )
     };
     make_archive(&archive, audit_tip.tip_hash.clone())?;
+    let seed_archive = work.join("seed.rkmsbak");
+    create_encrypted_backup_with_options(
+        &store,
+        &db,
+        &source.join("sealed.mek"),
+        &seed_archive,
+        audit_tip.tip_seq,
+        audit_tip.tip_hash.clone(),
+        BackupOptions {
+            signing_key: Some(&signing),
+            audit_hmac_enabled: true,
+            ..BackupOptions::default()
+        },
+    )?;
+    let source_generation = store.approval_generation();
     let wrong_checkpoint = work.join("wrong-checkpoint.rkmsbak");
     make_archive(&wrong_checkpoint, "00".repeat(48))?;
     drop(store);
@@ -224,6 +239,10 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
     let recovered = ShamirSealProvider::new(shamir.threshold_m, shamir.total_n)?
         .unseal_mek(&restored_seal, UnsealInput::ShamirShares(&shares))?;
     assert_eq!(recovered.as_bytes(), mek.as_bytes());
+    let first = KmsStore::open(&target.join("state.redb"), derive()?)?;
+    let first_generation = first.approval_generation();
+    assert_ne!(first_generation, source_generation);
+    drop(first);
     let before = fs::read(target.join("state.redb"))?;
     for (input, pin, key_file) in [
         (&archive, &wrong_pin, &recipient),
@@ -239,6 +258,10 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         assert!(!target.join(kms_os::offline::JOURNAL).exists());
     }
     ok(restore(&target, &archive, &pin, &recipient, true)?)?;
+    assert_ne!(
+        KmsStore::open(&target.join("state.redb"), derive()?)?.approval_generation(),
+        first_generation,
+    );
     // Simulate losing the CLI after the correlated event was durable and before journal cleanup.
     let interrupted = work.join("interrupted");
     private_dir(&interrupted)?;
@@ -253,9 +276,15 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         true,
         false,
     )?;
-    for name in ["state.redb", "sealed.mek"] {
-        create_private(&op.stage().join(name), &fs::read(target.join(name))?)?;
-    }
+    let reader = kms_store::backup::BackupReader::open(
+        &seed_archive,
+        Some((signing.alg_id, &signing.public_key)),
+    )?;
+    let staged = reader.stage_verified(&op, derive()?, None)?;
+    assert_eq!(staged.approval_generation(), op.journal().id);
+    drop(staged);
+    // Install the independently verified escrow as the primary seal, as the CLI does.
+    fs::copy(target.join("sealed.mek"), op.stage().join("sealed.mek"))?;
     op.prepare()?;
     op.publish(|_| Ok(()))?;
     let event = kms_audit::AuditWriter::open_with_hmac_key(

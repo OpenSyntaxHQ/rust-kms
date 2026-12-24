@@ -45,3 +45,6 @@ pub const META_PQC_PRESET: &str = "pqc_preset";
 pub const META_POLICIES_MANAGED: &str = "policies_managed";
 /// Keyed HMAC-SHA-384 table-state integrity root protecting against offline row rollback/deletion.
 pub const META_STATE_ROOT: &str = "state_root";
+/// Approval generation (UUID bytes) and usage history start (big-endian Unix seconds).
+/// Presence selects the v2 state-root domain independently of record AAD and backup framing.
+pub(crate) const META_SECURITY_HISTORY: &str = "security_history_v2";
