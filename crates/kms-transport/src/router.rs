@@ -466,7 +466,7 @@ impl AppState {
 }
 
 async fn flush_generation(services: &UnsealedServices) -> Result<(), String> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if operation::fail_seal_flush() {
         return Err("injected usage flush failure".into());
     }

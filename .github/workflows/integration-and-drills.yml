@@ -1,4 +1,4 @@
-name: Integration, Drills & Linux Isolation
+name: Integration
 
 on:
   push:
@@ -20,6 +20,7 @@ env:
 
 jobs:
   drills-and-deploy-lint:
+    name: Drills
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     permissions:
@@ -28,34 +29,38 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+      - name: Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux-fips
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
-      - name: Install Linux dependencies
+      - name: Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev golang-go ninja-build libtss2-dev apparmor-utils systemd
-      - name: Build FIPS+TPM2 release binaries
+      - name: Build FIPS
         run: cargo build --release --locked -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips,kms-daemon/tpm2,kms-cli/tpm2"
-      - name: Verify packaged systemd units and preprocess AppArmor profile
+      - name: Verify service files
         run: |
           sudo install -m 0755 target/release/kms-daemon /usr/local/bin/kms-daemon
           systemd-analyze --recursive-errors=no verify deploy/linux/rust-kms.socket deploy/linux/rust-kms.service
           apparmor_parser -Q --preprocess deploy/linux/apparmor/usr.local.bin.kms-daemon >/dev/null
-      - name: Execute operational Drills A-D + Gate 3 crash loop
+      - name: Run drills
         run: |
           ./scripts/run-drills.sh
           KMS_DRILL_RECIPIENT=1 ./scripts/run-drills.sh
 
   linux-isolation-ephemeral-vm:
+    name: Isolation
     # Destructive root-level isolation check: ONLY run on ephemeral GitHub-hosted runners.
     if: github.event_name != 'pull_request'
     runs-on: ubuntu-26.04
@@ -66,23 +71,26 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+      - name: Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
-      - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
+      - name: Cargo cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: linux-fips
           save-if: false
           cache-on-failure: false
-      - name: Install dependencies
+      - name: Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev golang-go ninja-build libtss2-dev apparmor-utils
-      - name: Build FIPS+TPM2 release binaries
+      - name: Build FIPS
         run: |
           cargo build --release --locked -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips,kms-daemon/tpm2,kms-cli/tpm2"
-      - name: Run systemd 259 + AppArmor 5.0 + EACCES isolation verifier
+      - name: Verify isolation
         run: sudo ./scripts/verify-linux-isolation.sh --i-understand-this-wipes-data --cleanup

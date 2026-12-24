@@ -79,9 +79,9 @@ impl AuditState {
 
 #[derive(Default)]
 struct Progress {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     fault: Option<AuditFault>,
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pause: Option<std::sync::Arc<AuditPause>>,
     effect: Effect,
     credential: Credential,
@@ -90,7 +90,7 @@ struct Progress {
     generation: Option<Access>,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Clone, Copy)]
 pub(crate) enum AuditFault {
     Intent,
@@ -98,14 +98,14 @@ pub(crate) enum AuditFault {
     SealFlush,
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn fail_seal_flush() -> bool {
     PROGRESS
         .try_with(|progress| matches!(progress.borrow().fault, Some(AuditFault::SealFlush)))
         .unwrap_or(false)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[derive(Default)]
 pub(crate) struct AuditPause {
     pub reached: tokio::sync::Notify,
@@ -166,7 +166,7 @@ pub(super) async fn append(
             }
         }
     });
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if PROGRESS
         .try_with(|p| {
             let mut p = p.borrow_mut();
@@ -188,7 +188,7 @@ pub(super) async fn append(
         ));
     }
     let intent = (entry.outcome == "ATTEMPT").then(|| entry.clone());
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     let allowed = entry.outcome == "ALLOW";
     let result = writer.append(entry).await;
     let _ = PROGRESS.try_with(|p| {
@@ -202,7 +202,7 @@ pub(super) async fn append(
             p.pending = Some((writer.clone(), intent));
         }
     });
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     if result.is_ok()
         && let Some(pause) = PROGRESS
             .try_with(|p| {
@@ -242,7 +242,7 @@ async fn finish(mut response: Response) -> Response {
         }
     }
     PROGRESS.with(|p| annotate(&mut response, &p.borrow()));
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     PROGRESS.with(|p| {
         if let Some(pause) = &p.borrow().pause {
             pause.finished.notify_one();
@@ -314,9 +314,9 @@ pub(super) async fn run(State(gate): State<Arc<Gate>>, req: Request, next: Next)
     let req = Request::from_parts(parts, Body::from(body));
     let trace = trace_id_from(req.headers());
     let progress = Progress {
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         fault: req.extensions().get::<AuditFault>().copied(),
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         pause: req
             .extensions()
             .get::<std::sync::Arc<AuditPause>>()

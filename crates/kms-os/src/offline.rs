@@ -82,13 +82,13 @@ pub fn create_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 pub fn private_dir(path: &Path) -> io::Result<()> {
-    let mut opts = fs::DirBuilder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
-        opts.mode(0o700);
+        fs::DirBuilder::new().mode(0o700).create(path)?;
     }
-    opts.create(path)?;
+    #[cfg(not(unix))]
+    fs::create_dir(path)?;
     #[cfg(windows)]
     crate::set_private_path_permissions(path, 0o700).map_err(io::Error::other)?;
     crate::verify_private_directory(path).map_err(io::Error::other)?;

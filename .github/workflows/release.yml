@@ -1,4 +1,4 @@
-name: Clean-Room Release Staging (Offline Signing Handoff)
+name: Release
 
 # Security invariants (HCSEC-2026-64):
 # - ZERO signing keys or secrets in CI.
@@ -25,6 +25,7 @@ env:
 
 jobs:
   build-linux-x86_64-fips:
+    name: Linux FIPS
     runs-on: ubuntu-26.04
     timeout-minutes: 40
     permissions:
@@ -33,17 +34,19 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+      - name: Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
-      - name: Install Linux FIPS build dependencies
+      - name: Dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev golang-go ninja-build libtss2-dev
-      - name: Clean-room FIPS+TPM2 build & Gate 5 verification
+      - name: Build and verify
         run: |
           set -euo pipefail
           cargo build --release --locked -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips,kms-daemon/tpm2,kms-cli/tpm2"
@@ -54,13 +57,15 @@ jobs:
           cp target/release/kms-daemon target/release/kms-cli stage-linux/
           cp -r deploy/linux stage-linux/deploy-linux
           (cd stage-linux && sha384sum kms-daemon kms-cli > SHA384SUMS-linux.txt)
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unsigned-linux-x86_64-fips
           path: stage-linux/
           retention-days: 30
 
   build-windows-x86_64-fips:
+    name: Windows FIPS
     runs-on: windows-2022
     timeout-minutes: 55
     permissions:
@@ -69,38 +74,22 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+      - name: Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
           targets: x86_64-pc-windows-msvc
-      - name: Install Windows FIPS toolchain
-        run: |
-          # Pin exact Chocolatey package versions after first verified runner build.
-          choco install -y nasm ninja cmake llvm golang
-          echo "C:\Program Files\NASM" | Out-File -FilePath $env:GITHUB_PATH -Append
-          echo "C:\Program Files\CMake\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          echo "C:\Program Files\Go\bin" | Out-File -FilePath $env:GITHUB_PATH -Append
-          echo "LIBCLANG_PATH=C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_ENV -Append
-          cargo install --force --locked bindgen-cli@0.73.2
-      - name: Clean-room Windows FIPS build, DLL staging & Gate 5 verification
+      - name: FIPS tools
+        run: ./scripts/windows-fips-toolchain.ps1
+      - name: Build and verify
         run: |
           $ErrorActionPreference = "Stop"
-          $targetDir = "target\x86_64-pc-windows-msvc\release"
-          cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $runtime = & ./scripts/windows-fips-runtime.ps1 -TargetDir $targetDir
           $stage = "stage-windows"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "$targetDir\kms-daemon.exe" $stage\
-          Copy-Item "$targetDir\kms-cli.exe" $stage\
-          Copy-Item -LiteralPath $runtime.FullName -Destination $stage
-          & "$stage\kms-daemon.exe" --fips-self-test
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & "$stage\kms-cli.exe" info
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./scripts/windows-fips-runtime.ps1 -Stage $stage
           $pat = 'OpenSSL ([0-2]|3\.[0-4])\.'
           $lines = @()
           foreach ($f in Get-ChildItem -Path $stage -File | Where-Object { $_.Extension -in ".exe", ".dll" }) {
@@ -114,13 +103,15 @@ jobs:
             $lines += "$h  $($f.Name)"
           }
           $lines | Out-File -Encoding ascii "$stage\SHA384SUMS-windows.txt"
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unsigned-windows-x86_64-fips
           path: stage-windows/
           retention-days: 30
 
   sbom-and-handoff:
+    name: Signing handoff
     needs: [build-linux-x86_64-fips, build-windows-x86_64-fips]
     runs-on: ubuntu-26.04
     timeout-minutes: 20
@@ -130,16 +121,19 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+      - name: Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+      - name: Download artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
-      - name: Generate CycloneDX SBOM & offline signing handoff checklist
+      - name: Prepare SBOM and checklist
         run: |
           set -euo pipefail
           cargo install --locked cargo-cyclonedx@0.5.10
@@ -162,7 +156,8 @@ jobs:
             echo "4. Authenticode-sign \`kms-daemon.exe\`, \`kms-cli.exe\`, and ALL \`aws_lc_fips_*.dll\` files offline."
             echo "5. Keep signing keys isolated from CI runners and AI tools (\`HCSEC-2026-64\`)."
           } > handoff/HANDOFF.md
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+      - name: Upload artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: release-sbom-and-handoff
           path: handoff/

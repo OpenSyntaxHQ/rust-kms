@@ -23,6 +23,12 @@ This is a single-server KMS with embedded redb persistence, AWS-LC-backed crypto
 
 Use the local `engineering/assessment/phase-a-assessment.md`, when available, as historical discovery evidence. Revalidate any finding against the current manifest, implementation and callers before relying on it. Keep the report local and out of tracked changes and external outputs.
 
+## No backward compatibility
+
+This rule applies to every version without exception. Support only the current contract. Never add or retain legacy code paths, aliases, fallback readers, dual writes, compatibility flags, shims or migrations for earlier versions.
+
+When a breaking change is required, complete it in one change across the entire repository. Update every producer, consumer, stored format, API, SDK, CLI, configuration, script, workflow, fixture, test and document affected. Remove the superseded implementation and all obsolete references. Search the repository for leftovers, verify the current contract and test that obsolete inputs fail explicitly. Document any loss of access to existing data or backups before changing a persisted format. Never silently reset or overwrite incompatible data.
+
 ## Working discipline
 
 - Record Git status and inspect existing diffs before editing. Preserve user changes, including staged and untracked work. Avoid reset, broad cleanup, unrelated formatting and unsolicited commits. Review staged, unstaged and new files before returning.
@@ -32,7 +38,7 @@ Use the local `engineering/assessment/phase-a-assessment.md`, when available, as
 
 ## Security and correctness
 
-- **Cryptography.** Use established providers and existing wrappers. Preserve algorithm IDs, provider and preset restrictions, domain-separated derivation, nonce uniqueness requirements and authenticated context. Minimize secret copies and use the established locked or zeroizing representations where appropriate. Plan versioning and compatibility explicitly when changing ciphertext, backup or sealing formats.
+- **Cryptography.** Use established providers and existing wrappers. Preserve algorithm IDs, provider and preset restrictions, domain-separated derivation, nonce uniqueness requirements and authenticated context. Minimize secret copies and use the established locked or zeroizing representations where appropriate. Reject obsolete ciphertext, backup and sealing formats explicitly.
 - **Lifecycle.** Enforce operation eligibility against the relevant key version and state. Coordinate version transitions, material access, approval, usage and cache publication with durable state. Define what seal and destruction guarantee for in-flight operations, retained copies and backups.
 - **Access.** Derive identity from the verified transport peer, bind the lease to that identity and authorize canonical resources including collection entries. Preserve deny precedence and action/resource binding for single-use step-up. Treat bootstrap policy, managed policy and offline administration as distinct trust boundaries.
 - **Persistence.** Keep record authentication, schema, epochs and authenticated state-root updates consistent with the committed records. Account for direct table callers. Check failure and reopen behavior before publishing dependent cache state or claiming durability.

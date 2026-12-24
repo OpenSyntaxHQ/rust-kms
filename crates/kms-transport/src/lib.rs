@@ -337,6 +337,7 @@ mod tests {
     use std::sync::RwLock;
     use uuid::Uuid;
 
+    #[cfg(unix)]
     type TestFixture = (
         tempfile::TempDir,
         AppState,
@@ -344,6 +345,7 @@ mod tests {
         Arc<LeaseManager>,
     );
 
+    #[cfg(unix)]
     fn make_fixture(
         policy_toml: &str,
         preset: PqcPreset,
@@ -375,13 +377,15 @@ mod tests {
         let leases = Arc::new(LeaseManager::load(store.clone())?);
         let audit = AuditWriter::open(dir.join("audit"), store.instance_uuid(), 1024 * 1024)?;
 
-        let mut bindings = AuthBindings::default();
+        let bindings = AuthBindings::default();
         #[cfg(unix)]
-        {
+        let bindings = {
+            let mut bindings = bindings;
             // SAFETY: `geteuid()` cannot fail.
             let my_uid = unsafe { libc::geteuid() };
             bindings.unix_uids.insert(my_uid, "svc:test-app".into());
-        }
+            bindings
+        };
 
         let policy = PolicyDoc::from_toml_str(policy_toml)?;
         Ok(UnsealedServices {

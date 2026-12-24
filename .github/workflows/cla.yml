@@ -1,4 +1,4 @@
-name: "CLA Assistant"
+name: CLA
 
 # Both triggers run a pinned action without checking out or executing PR code.
 on:
@@ -25,7 +25,7 @@ jobs:
       pull-requests: write # Update the CLA comment
       statuses: write # Publish the CLA result
     steps:
-      - name: "CLA Assistant Lite"
+      - name: Check signature
         if: >-
           (github.event_name == 'issue_comment' &&
           github.event.issue.pull_request &&

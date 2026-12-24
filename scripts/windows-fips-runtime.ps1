@@ -1,12 +1,32 @@
-param([Parameter(Mandatory)][string]$TargetDir)
+param([Parameter(Mandatory)][string]$Stage)
 
 $ErrorActionPreference = 'Stop'
-# The locked FIPS build enables crypto only. Require its MSVC runtime DLL.
-$provider = cargo tree --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips" -i aws-lc-fips-sys --depth 0 --color never
-if ($LASTEXITCODE -ne 0 -or $provider -isnot [string] -or $provider -notmatch '^aws-lc-fips-sys v(\d+\.\d+\.\d+)$') {
-  throw "Cannot identify the locked AWS-LC FIPS provider"
+$target = 'x86_64-pc-windows-msvc'
+# Use the actual link instructions for this build, including cached builds.
+# Cargo's private build directory layout can change across toolchains.
+$providers = @(cargo build --release --locked --target $target -p kms-daemon -p kms-cli `
+    --features 'kms-daemon/fips,kms-cli/fips' --message-format=json-render-diagnostics |
+    ForEach-Object { ConvertFrom-Json -InputObject $_ } |
+    Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -match '#aws-lc-fips-sys@' })
+if ($LASTEXITCODE -ne 0) { throw "Windows FIPS build failed ($LASTEXITCODE)" }
+if ($providers.Count -ne 1 -or $providers[0].package_id -notmatch '#aws-lc-fips-sys@(\d+\.\d+\.\d+)$') {
+    throw "Expected one locked AWS-LC FIPS provider, found $($providers.Count)"
 }
-$dllName = "aws_lc_fips_$($Matches[1].Replace('.', '_'))_crypto.dll"
-$dlls = @(Get-ChildItem -Path "$TargetDir\build\aws-lc-fips-sys-*\out\build\artifacts\$dllName" -File)
-if ($dlls.Count -ne 1) { throw "Expected one $dllName, found $($dlls.Count)" }
-$dlls[0]
+$library = "aws_lc_fips_$($Matches[1].Replace('.', '_'))_crypto"
+$provider = $providers[0]
+if ($provider.linked_libs -notcontains "dylib=$library") {
+    throw "Expected dynamic link to $library, got $($provider.linked_libs)"
+}
+$runtime = @($provider.linked_paths | Where-Object { $_ -like 'native=*' } |
+    ForEach-Object { Join-Path $_.Substring(7) "$library.dll" } |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+if ($runtime.Count -ne 1) {
+    throw "Expected one $library.dll in $($provider.linked_paths), found $($runtime.Count)"
+}
+
+$Stage = (New-Item -ItemType Directory -Path $Stage).FullName
+Copy-Item -LiteralPath "target\$target\release\kms-daemon.exe", "target\$target\release\kms-cli.exe", $runtime[0] -Destination $Stage
+& (Join-Path $Stage "kms-daemon.exe") --fips-self-test
+if ($LASTEXITCODE -ne 0) { throw 'Staged FIPS self-test failed' }
+& (Join-Path $Stage "kms-cli.exe") info
+if ($LASTEXITCODE -ne 0) { throw 'Staged CLI check failed' }
