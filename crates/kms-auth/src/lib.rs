@@ -157,7 +157,7 @@ fn escape_prom_label(value: &str) -> String {
     out
 }
 
-/// Anti-sprawl bounded lease manager with deterministic deduplication and `< 10 ms` revocation.
+/// Bounded lease manager with deterministic deduplication and a revocation target of `< 10 ms`.
 #[derive(Debug)]
 pub struct LeaseManager {
     store: Arc<KmsStore>,
@@ -1385,19 +1385,17 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn concurrent_ipc_login_stress_validates_every_dedup_token_and_revokes_fast()
-    -> Result<(), Box<dyn std::error::Error>> {
-        let (path, store) = temp_store()?;
-        let mgr = Arc::new(LeaseManager::load(store)?);
-
-        // 5 distinct callers x 200 sequential logins each = 1,000 concurrent `/ipc-login` calls.
+    fn concurrent_logins(
+        mgr: &Arc<LeaseManager>,
+    ) -> Result<Vec<Zeroizing<String>>, Box<dyn std::error::Error>> {
+        // Five callers each log in 200 times.
         let mut handles = Vec::new();
         for worker in 0..5usize {
             let mgr_c = mgr.clone();
-            handles.push(std::thread::spawn(move || -> Result<(), String> {
+            handles.push(std::thread::spawn(move || -> Result<_, String> {
                 let principal = format!("svc:app-{worker}");
                 let base_peer = format!("unix:uid={}", 1000 + worker);
+                let mut last_token = None;
                 for iter in 0..200usize {
                     let peer = format!("{base_peer},pid={}", 10_000 + iter);
                     let issued = mgr_c
@@ -1415,27 +1413,69 @@ mod tests {
                     if iter > 0 && !issued.deduplicated {
                         return Err("expected deduplicated=true on repeat login".into());
                     }
+                    last_token = Some(issued.token);
                 }
-                Ok(())
+                last_token.ok_or_else(|| "no login attempts".to_string())
             }));
         }
+        let mut tokens = Vec::new();
         for h in handles {
-            let res = h.join().map_err(|_| "worker thread panicked".to_string())?;
-            res?;
+            tokens.push(h.join().map_err(|_| "worker thread panicked")??);
         }
-        assert!(mgr.list_active().len() <= 5);
         assert_eq!(mgr.list_active().len(), 5);
         assert_eq!(mgr.dedup_hits(), 995);
+        Ok(tokens)
+    }
 
-        let t0 = std::time::Instant::now();
+    #[test]
+    #[ignore = "requires dedicated storage for the 10 ms durable revocation target"]
+    fn durable_revocation_latency() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = Arc::new(LeaseManager::load(store)?);
+        let _tokens = concurrent_logins(&mgr)?;
+        let start = std::time::Instant::now();
         let revoked = mgr.revoke_principal("svc:app-0")?;
-        let elapsed = t0.elapsed();
+        let elapsed = start.elapsed();
+        drop(mgr);
+        std::fs::remove_dir_all(path)?;
         assert_eq!(revoked, 1);
         assert!(
-            elapsed.as_millis() < 10,
-            "expected revocation < 10 ms, got {} ms",
-            elapsed.as_millis()
+            elapsed < std::time::Duration::from_millis(10),
+            "expected revocation < 10 ms, got {elapsed:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_ipc_login_dedup_revocation_and_cap() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let mgr = Arc::new(LeaseManager::load(store.clone())?);
+
+        let tokens = concurrent_logins(&mgr)?;
+
+        // Hold redb's only writer so we can observe denial before durable commit.
+        // The timeout guards against a stuck worker, independent of disk latency.
+        let writer = store.db().begin_write()?;
+        let revoker = mgr.clone();
+        let handle = std::thread::spawn(move || revoker.revoke_principal("svc:app-0"));
+        let start = std::time::Instant::now();
+        while mgr.validate_token(&tokens[0]).is_ok()
+            && start.elapsed() < std::time::Duration::from_secs(5)
+        {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let pending = mgr.validate_token(&tokens[0]);
+        drop(writer);
+        let revoked = handle.join().map_err(|_| "revocation thread panicked")??;
+        assert!(matches!(pending, Err(AuthError::InvalidLease)));
+        assert_eq!(revoked, 1);
+        assert!(matches!(
+            mgr.validate_token(&tokens[0]),
+            Err(AuthError::InvalidLease)
+        ));
+        for token in &tokens[1..] {
+            mgr.validate_token(token)?;
+        }
         assert_eq!(mgr.list_active().len(), 4);
 
         // Concurrent cap enforcement: 24 distinct peers racing for one principal never exceed 16.
@@ -1460,7 +1500,9 @@ mod tests {
         assert_eq!(cap_err_count, 8);
         assert_eq!(mgr.cap_rejections(), 8);
 
-        let _ = std::fs::remove_file(&path);
+        drop(mgr);
+        drop(store);
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 
