@@ -469,6 +469,246 @@ require_encryption_context_keys = ["tenant_id"]
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn collection_authorization_keys() -> Result<(), Box<dyn std::error::Error>> {
+        check_collection("/v1/keys", "kms:ListKeys", "keys").await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn collection_authorization_kv() -> Result<(), Box<dyn std::error::Error>> {
+        check_collection("/v1/kv", "kms:KvList", "secrets").await
+    }
+
+    #[cfg(unix)]
+    async fn check_collection(
+        uri: &str,
+        action: &str,
+        field: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use serde_json::json;
+        let (dir, state, keys, leases) = make_fixture(
+            r#"
+policy_version = 1
+name = "list"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:ListKeys", "kms:KvList", "kms:KvPut"]
+"#,
+            PqcPreset::PqHybrid,
+        )?;
+        let restrictions = PolicyDoc::from_toml_str(
+            r#"
+policy_version = 1
+name = "restrictions"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "deny"
+resources = ["prod/exact/db", "prod/private/*"]
+actions = ["kms:ListKeys", "kms:KvList"]
+[[rules]]
+effect = "allow"
+resources = ["prod/mfa/db"]
+actions = ["kms:ListKeys", "kms:KvList"]
+[rules.conditions]
+step_up_mfa = true
+"#,
+        )?;
+        let policies = state.policies.clone();
+        let app = build_router(state);
+        let peer = PeerIdentity::Unix {
+            uid: 123,
+            gid: 0,
+            pid: None,
+        };
+        let binding = peer.canonical_binding_key();
+        let lease = leases.issue_lease("svc:test-app", "list", &binding, None, false, false)?;
+        let token = Some(lease.token.as_str());
+        let paths = [
+            "prod/exact/db",
+            "prod/mfa/db",
+            "prod/private/db",
+            "prod/private2/db",
+            "prod/public/db",
+        ];
+        for path in paths.into_iter().rev() {
+            if field == "keys" {
+                keys.create_key(path, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+            } else {
+                for _ in 0..2 {
+                    let (status, _) = call_router(
+                        &app,
+                        peer.clone(),
+                        "POST",
+                        &format!("/v1/kv/{path}"),
+                        token,
+                        None,
+                        Some(json!("fixture")),
+                    )
+                    .await?;
+                    assert_eq!(status, StatusCode::OK);
+                }
+            }
+        }
+        let list = |path| call_router(&app, peer.clone(), "GET", path, token, None, None);
+        let check = |body: &serde_json::Value, expected: &[&str]| {
+            if field == "keys" {
+                let aliases: Vec<_> = body[field]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|key| &key["alias"])
+                    .collect();
+                assert!(body[field].is_array());
+                assert_eq!(aliases, expected);
+            } else {
+                let rows: Vec<_> = expected
+                    .iter()
+                    .map(|path| json!({"path":path, "latest_version":2}))
+                    .collect();
+                assert_eq!(body[field], json!(rows));
+            }
+        };
+        let (status, body) = list(uri).await?;
+        assert_eq!(status, StatusCode::OK);
+        check(&body, &paths);
+
+        policies
+            .write()
+            .map_err(|_| "policy lock")?
+            .push(restrictions);
+        let approval = leases.issue_step_up("svc:test-app", action, "prod/mfa/db", &binding)?;
+        for step_up in [None, Some(approval.token.as_str())] {
+            let (status, body) =
+                call_router(&app, peer.clone(), "GET", uri, token, step_up, None).await?;
+            assert_eq!(status, StatusCode::OK);
+            check(&body, &paths[3..]);
+            policies.write().map_err(|_| "policy lock")?.reverse();
+        }
+        leases.consume_step_up(
+            &approval.token,
+            "svc:test-app",
+            action,
+            "prod/mfa/db",
+            &binding,
+        )?;
+        if field == "keys" {
+            let (status, body) = list("/v1/keys?search=exact").await?;
+            assert_eq!(status, StatusCode::OK);
+            check(&body, &[]);
+            let (_, body) = list("/v1/keys?search=private").await?;
+            check(&body, &["prod/private2/db"]);
+        }
+        {
+            let mut docs = policies.write().map_err(|_| "policy lock")?;
+            docs[1].rules[0].resources = vec!["prod/*".into()];
+        }
+        let (status, body) = list(uri).await?;
+        assert_eq!(status, StatusCode::OK);
+        check(&body, &[]);
+        let trace = body["trace_id"].as_str().ok_or("missing trace")?;
+        {
+            let mut docs = policies.write().map_err(|_| "policy lock")?;
+            docs.remove(1);
+            docs[0].rules[0].resources = vec!["prod/public/db".into()];
+        }
+        let (status, body) = list(uri).await?;
+        assert_eq!(status, StatusCode::OK);
+        check(&body, &["prod/public/db"]);
+        // A grant for the other list action cannot authorize this route.
+        policies.write().map_err(|_| "policy lock")?[0].rules[0]
+            .actions
+            .retain(|a| a != action);
+        let (status, body) = list(uri).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(body.get(field).is_none());
+
+        let log = std::fs::read_to_string(dir.path().join("audit/audit-00000001.ndjson"))?;
+        let events = log
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| e["trace_id"] == trace
+                    && e["action"] == action
+                    && e["resource"] == "*"
+                    && e["outcome"] == "ALLOW")
+                .count(),
+            1
+        );
+        assert!(
+            events
+                .iter()
+                .any(|e| e["action"] == action && e["resource"] == "*" && e["outcome"] == "DENY")
+        );
+        let wrong_peer = PeerIdentity::MtlsCert {
+            subject_cn: "test".into(),
+            spki_sha384: "aa".repeat(48),
+        };
+        let (status, _) = call_router(&app, wrong_peer, "GET", uri, token, None, None).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        leases.revoke_by_hash(&lease.record.token_hash)?;
+        assert_eq!(list(uri).await?.0, StatusCode::UNAUTHORIZED);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "waits for the minimum real lease lifetime"]
+    async fn collection_authorization_expired_lease() -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, state, _, leases) = make_fixture(
+            r#"
+policy_version = 1
+name = "list"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:ListKeys", "kms:KvList"]
+"#,
+            PqcPreset::PqHybrid,
+        )?;
+        let app = build_router(state);
+        let peer = PeerIdentity::Unix {
+            uid: 123,
+            gid: 0,
+            pid: None,
+        };
+        let ttl = kms_auth::MIN_MACHINE_LEASE_TTL_SECS;
+        let lease = leases.issue_lease(
+            "svc:test-app",
+            "list",
+            &peer.canonical_binding_key(),
+            Some(ttl),
+            false,
+            false,
+        )?;
+        let list = |uri| {
+            call_router(
+                &app,
+                peer.clone(),
+                "GET",
+                uri,
+                Some(&lease.token),
+                None,
+                None,
+            )
+        };
+        for uri in ["/v1/keys", "/v1/kv"] {
+            assert_eq!(list(uri).await?.0, StatusCode::OK);
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(ttl + 1)).await;
+        for uri in ["/v1/keys", "/v1/kv"] {
+            assert_eq!(list(uri).await?.0, StatusCode::UNAUTHORIZED);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn adversarial_security_regressions() -> Result<(), Box<dyn std::error::Error>> {
         let (_dir, state, keys, leases) = make_fixture(
             r#"
@@ -938,6 +1178,10 @@ principals = ["svc:test"]
 effect = "allow"
 resources = ["prod/app/*"]
 actions = ["kms:Decrypt", "kms:GenerateDataKey"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:ListKeys", "kms:KvList"]
 "#,
         )?;
         let app = build_router(AppState::new_unsealed(UnsealedServices {
@@ -984,6 +1228,16 @@ actions = ["kms:Decrypt", "kms:GenerateDataKey"]
                 assert!(body.get("plaintext_b64").is_none());
                 saw_503 = true;
                 break;
+            }
+        }
+        // Rotation failure poisons the writer. Neither list may release a response.
+        if saw_503 {
+            for (uri, field) in [("/v1/keys", "keys"), ("/v1/kv", "secrets")] {
+                let (status, body) =
+                    call_router(&app, peer.clone(), "GET", uri, Some(tok), None, None).await?;
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                assert_eq!(body["error"], "AuditUnavailable");
+                assert!(body.get(field).is_none());
             }
         }
         // Restore mode so TempDir cleans up cleanly.

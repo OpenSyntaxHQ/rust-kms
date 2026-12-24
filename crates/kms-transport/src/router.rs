@@ -1718,6 +1718,38 @@ struct ListKeysQuery {
     search: Option<String>,
 }
 
+// A decision on "*" only determines whether an empty list is permitted.
+// Every entry must independently satisfy narrower denies and step-up requirements.
+fn collection_filter(
+    svc: &UnsealedServices,
+    principal: &str,
+    peer: &PeerIdentity,
+    action: &'static str,
+) -> Result<impl Fn(&str) -> bool + use<>, ApiError> {
+    let policies = svc
+        .policies
+        .read()
+        .map_err(|_| ApiError::internal("policy lock poisoned"))?
+        .clone();
+    let principal = principal.to_owned();
+    let transport = peer.transport_kind();
+    let encryption_context = BTreeMap::new();
+    Ok(move |resource: &str| {
+        evaluate_policies(
+            &policies,
+            &EvalRequest {
+                principal: &principal,
+                transport,
+                action,
+                resource,
+                encryption_context: &encryption_context,
+                has_step_up: false,
+            },
+        )
+        .allowed
+    })
+}
+
 async fn handle_list_keys(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
@@ -1727,52 +1759,18 @@ async fn handle_list_keys(
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:ListKeys", "*").await?;
-    let policies = svc
-        .policies
-        .read()
-        .map_err(|_| ApiError::internal("policy lock poisoned"))?
-        .clone();
-    let wildcard_allowed = evaluate_policies(
-        &policies,
-        &EvalRequest {
-            principal: &principal,
-            transport: peer.transport_kind(),
-            action: "kms:ListKeys",
-            resource: "*",
-            encryption_context: &BTreeMap::new(),
-            has_step_up: false,
-        },
-    )
-    .allowed;
-
+    let allowed = collection_filter(&svc, &principal, &peer, "kms:ListKeys")?;
     let keys = svc.keys.clone();
-    let search = q.search.clone();
-    let all = tokio::task::spawn_blocking(move || keys.list_keys(search.as_deref()))
-        .await
-        .map_err(|_| ApiError::internal("worker panicked"))??;
+    let (filtered, denied) = tokio::task::spawn_blocking(move || {
+        let mut keys = keys.list_keys(q.search.as_deref())?;
+        keys.retain(|rec| allowed(&rec.alias));
+        let denied = keys.is_empty() && !allowed("*");
+        Ok::<_, ApiError>((keys, denied))
+    })
+    .await
+    .map_err(|_| ApiError::internal("worker panicked"))??;
 
-    let filtered: Vec<_> = if wildcard_allowed {
-        all
-    } else {
-        all.into_iter()
-            .filter(|rec| {
-                evaluate_policies(
-                    &policies,
-                    &EvalRequest {
-                        principal: &principal,
-                        transport: peer.transport_kind(),
-                        action: "kms:ListKeys",
-                        resource: &rec.alias,
-                        encryption_context: &BTreeMap::new(),
-                        has_step_up: false,
-                    },
-                )
-                .allowed
-            })
-            .collect()
-    };
-
-    if !wildcard_allowed && filtered.is_empty() {
+    if denied {
         audit_or_fail(
             &svc.audit,
             AuditParams {
@@ -4012,66 +4010,37 @@ async fn handle_kv_list(
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:KvList", "*").await?;
-    let policies = svc
-        .policies
-        .read()
-        .map_err(|_| ApiError::internal("policy lock poisoned"))?
-        .clone();
+    let allowed = collection_filter(&svc, &principal, &peer, "kms:KvList")?;
     let store = svc.store.clone();
-    let rows: BTreeMap<String, u32> = tokio::task::spawn_blocking(move || {
-        let rtxn = store
-            .db()
-            .begin_read()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        let t = rtxn
-            .open_table(T_KV_SECRETS)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+    let (secrets, denied) = tokio::task::spawn_blocking(move || {
         let mut out: BTreeMap<String, u32> = BTreeMap::new();
-        for item in t.iter().map_err(|e| ApiError::internal(e.to_string()))? {
-            let (k, _) = item.map_err(|e| ApiError::internal(e.to_string()))?;
-            let (path, ver) = k.value();
-            let entry = out.entry(path.to_string()).or_insert(0);
-            *entry = (*entry).max(ver);
+        {
+            let rtxn = store
+                .db()
+                .begin_read()
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let t = rtxn
+                .open_table(T_KV_SECRETS)
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+            for item in t.iter().map_err(|e| ApiError::internal(e.to_string()))? {
+                let (k, _) = item.map_err(|e| ApiError::internal(e.to_string()))?;
+                let (path, ver) = k.value();
+                let entry = out.entry(path.to_string()).or_insert(0);
+                *entry = (*entry).max(ver);
+            }
         }
-        Ok::<_, ApiError>(out)
+        let secrets: Vec<_> = out
+            .into_iter()
+            .filter(|(path, _)| allowed(path))
+            .map(|(p, v)| serde_json::json!({ "path": p, "latest_version": v }))
+            .collect();
+        let denied = secrets.is_empty() && !allowed("*");
+        Ok::<_, ApiError>((secrets, denied))
     })
     .await
     .map_err(|_| ApiError::internal("worker panicked"))??;
 
-    let wildcard_allowed = evaluate_policies(
-        &policies,
-        &EvalRequest {
-            principal: &principal,
-            transport: peer.transport_kind(),
-            action: "kms:KvList",
-            resource: "*",
-            encryption_context: &BTreeMap::new(),
-            has_step_up: false,
-        },
-    )
-    .allowed;
-
-    let secrets: Vec<serde_json::Value> = rows
-        .into_iter()
-        .filter(|(p, _)| {
-            wildcard_allowed
-                || evaluate_policies(
-                    &policies,
-                    &EvalRequest {
-                        principal: &principal,
-                        transport: peer.transport_kind(),
-                        action: "kms:KvList",
-                        resource: p,
-                        encryption_context: &BTreeMap::new(),
-                        has_step_up: false,
-                    },
-                )
-                .allowed
-        })
-        .map(|(p, v)| serde_json::json!({ "path": p, "latest_version": v }))
-        .collect();
-
-    if !wildcard_allowed && secrets.is_empty() {
+    if denied {
         audit_or_fail(
             &svc.audit,
             AuditParams {
