@@ -43,13 +43,15 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev golang-go ninja-build libtss2-dev apparmor-utils systemd
-      - name: Static lint systemd units and AppArmor 5.0 profile
+      - name: Build FIPS+TPM2 release binaries
+        run: cargo build --release --locked -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips,kms-daemon/tpm2,kms-cli/tpm2"
+      - name: Verify packaged systemd units and preprocess AppArmor profile
         run: |
-          systemd-analyze verify deploy/linux/rust-kms.socket deploy/linux/rust-kms.service || true
+          sudo install -m 0755 target/release/kms-daemon /usr/local/bin/kms-daemon
+          systemd-analyze --recursive-errors=no verify deploy/linux/rust-kms.socket deploy/linux/rust-kms.service
           apparmor_parser -Q --preprocess deploy/linux/apparmor/usr.local.bin.kms-daemon >/dev/null
-      - name: Build FIPS release binaries and execute operational Drills A-D + Gate 3 crash loop
+      - name: Execute operational Drills A-D + Gate 3 crash loop
         run: |
-          cargo build --release --locked -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips,kms-daemon/tpm2,kms-cli/tpm2"
           ./scripts/run-drills.sh
 
   linux-isolation-ephemeral-vm:
