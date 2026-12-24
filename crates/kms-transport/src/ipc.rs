@@ -4,7 +4,7 @@ use std::path::Path;
 use thiserror::Error;
 
 /// Maximum IPC/HTTP request payload size (256 KiB; accommodates hybrid KEM envelopes & large sigs).
-pub const MAX_BODY_BYTES: usize = 256 * 1024;
+pub use kms_core::serde_zeroizing::MAX_RPC_REQUEST_BYTES as MAX_BODY_BYTES;
 
 /// Kernel- or TLS-authenticated caller identity attached to every accepted connection.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

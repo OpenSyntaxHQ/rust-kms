@@ -91,7 +91,7 @@ pub(super) fn open_audit(dir: &Path, uuid: Uuid, key: Option<&[u8; 48]>) -> Resu
         uuid,
         kms_audit::DEFAULT_SEGMENT_MAX_BYTES,
         false,
-        key.copied(),
+        key,
     )?)
 }
 

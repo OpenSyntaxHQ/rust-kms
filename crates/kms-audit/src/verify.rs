@@ -135,6 +135,120 @@ pub fn verify_operation_event(
     Ok(count == 1)
 }
 
+/// Exact correlation fields for an online operation in a verified audit chain.
+#[derive(Debug)]
+pub struct TraceQuery<'a> {
+    pub trace_id: &'a str,
+    pub principal: &'a str,
+    pub peer: &'a str,
+    pub action: &'a str,
+    pub resource: &'a str,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct TraceEvidence {
+    pub tip_seq: u64,
+    pub tip_hash: String,
+    pub status: &'static str,
+    pub attempt_seq: Option<u64>,
+    pub terminal_seq: Option<u64>,
+    pub credential: &'static str,
+    pub key_uuid: Option<String>,
+    pub key_version: Option<u32>,
+}
+
+/// Verify before returning evidence. Missing or competing records cannot establish a result.
+pub fn reconcile_trace(
+    dir: &Path,
+    instance: Uuid,
+    key: Option<&[u8; 48]>,
+    expected_tip: Option<&str>,
+    checkpoint: Option<(u64, &str)>,
+    query: TraceQuery<'_>,
+) -> Result<TraceEvidence, AuditError> {
+    let mut attempt = None;
+    let mut terminal = None;
+    let mut denial = None;
+    let mut credential_attempt = None;
+    let mut credential_end = None;
+    let mut consumed_approval = None;
+    let mut ambiguous = false;
+    let (tip, _) = verify_audit_dir_internal_with_cp(
+        dir,
+        instance,
+        expected_tip,
+        checkpoint,
+        key,
+        |record| {
+            if record.trace_id != query.trace_id
+                || record.user != query.principal
+                || record.peer != query.peer
+                || record.action != query.action
+                || record.resource != query.resource
+            {
+                return;
+            }
+            ambiguous |= match record.outcome.as_str() {
+                "ATTEMPT" => attempt.replace(record.seq).is_some(),
+                "APPLIED" | "FAILED" | "PARTIAL" | "UNKNOWN" => {
+                    terminal.replace(record.clone()).is_some()
+                }
+                "DENY" => denial.replace(record.seq).is_some(),
+                "CREDENTIAL_ATTEMPT" => credential_attempt.replace(record.seq).is_some(),
+                "APPROVAL_CONSUMED" => consumed_approval.replace(record.seq).is_some(),
+                "CREDENTIAL_CONSUMED" | "CREDENTIAL_UNKNOWN" | "CREDENTIAL_FAILED" => {
+                    credential_end
+                        .replace((record.seq, record.outcome.clone()))
+                        .is_some()
+                }
+                _ => false,
+            };
+        },
+    )?;
+    let credential = match (credential_attempt, credential_end) {
+        (Some(start), Some((end, outcome))) if start < end && !ambiguous => {
+            match outcome.as_str() {
+                "CREDENTIAL_CONSUMED" => "consumed",
+                "CREDENTIAL_FAILED" => "unused",
+                _ => "inconclusive",
+            }
+        }
+        (None, None)
+            if !ambiguous
+                && attempt
+                    .zip(consumed_approval)
+                    .is_some_and(|(start, end)| start < end) =>
+        {
+            "consumed"
+        }
+        (None, None) => "unrecorded",
+        _ => "inconclusive",
+    };
+    let (status, terminal_seq, key_uuid, key_version) = match (attempt, terminal) {
+        (Some(start), Some(end)) if !ambiguous && start < end.seq => {
+            let status = match end.outcome.as_str() {
+                "APPLIED" => "applied",
+                "FAILED" => "not_applied",
+                "PARTIAL" => "partial",
+                _ => "inconclusive",
+            };
+            (status, Some(end.seq), end.key_uuid, end.key_version)
+        }
+        (None, None) if denial.is_some() && !ambiguous => ("denied", denial, None, None),
+        _ => ("inconclusive", None, None, None),
+    };
+    Ok(TraceEvidence {
+        tip_seq: tip.tip_seq,
+        tip_hash: tip.tip_hash,
+        status,
+        attempt_seq: attempt.filter(|_| !ambiguous),
+        terminal_seq,
+        credential,
+        key_uuid,
+        key_version,
+    })
+}
+
 fn verify_audit_dir_internal_with_cp(
     dir: &Path,
     instance_uuid: Uuid,

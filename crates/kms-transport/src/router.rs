@@ -1,10 +1,14 @@
+pub(crate) mod operation;
+
+use operation::{Credential, Effect};
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Component, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, FromRequest, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -14,20 +18,25 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use kms_audit::{AuditEventInput, AuditWriter, verify_audit_dir, verify_audit_dir_with_hmac_key};
 use kms_auth::{AuthError, LeaseManager, MAX_LEASE_SCOPE_LEN};
+use kms_core::serde_zeroizing::{Base64Ref, MAX_RPC_RESPONSE_BYTES, SecretBuffer, SecretText};
 use kms_core::{AlgId, EncryptionContext, KmsEnvelopeV1, hmac_sha384_verify};
 use kms_keys::{DeriveKdf, KeyError, KeyManager, KeyUsage, KeyVersionState};
 use kms_policy::{EvalRequest, PolicyDoc, PqcPreset, evaluate_policies, validate_policy_set};
 use kms_store::store::xor_digest_into;
 use kms_store::{
-    BackupHeaderSigner, BackupOptions, KmsStore, META_LAST_VERIFIED_BACKUP, META_PQC_PRESET,
-    StoreError, T_KV_SECRETS, T_POLICIES, create_encrypted_backup_with_options,
+    BackupHeaderSigner, BackupHealth, BackupOptions, KmsStore, MAX_RECOVERY_EVIDENCE_BYTES,
+    META_PQC_PRESET, RecoveryEvidence, RecoveryVerifier, StoreError, T_KV_SECRETS, T_POLICIES,
+    create_encrypted_backup_with_options,
 };
 use redb::{Durability, ReadableDatabase, ReadableTable};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::ipc::{MAX_BODY_BYTES, PeerIdentity};
+use generation::{Access, Gate, Generation, Phase, UnsealTransition};
+
+mod generation;
 
 /// Default backup staleness threshold used by `GET /v1/health`.
 pub const DEFAULT_BACKUP_MAX_AGE_HOURS: u64 = 24;
@@ -47,7 +56,6 @@ pub struct AuthBindings {
     /// Pinned mTLS leaf SubjectPublicKeyInfo SHA-384 (full 96 lowercase hex chars) -> principal.
     #[serde(default)]
     pub mtls_spkis: HashMap<String, String>,
-    pub mtls_cns: HashMap<String, String>,
 }
 
 impl AuthBindings {
@@ -72,9 +80,8 @@ pub struct BackupRuntimeConfig {
     pub data_dir: PathBuf,
     pub audit_dir: PathBuf,
     pub backup_dir: Option<PathBuf>,
-    pub backup_max_age_hours: u64,
     pub recipient_kem: Option<(AlgId, Vec<u8>)>,
-    pub audit_hmac_key: Option<Zeroizing<[u8; 48]>>,
+    pub audit_hmac_key: Option<Arc<Zeroizing<[u8; 48]>>>,
     /// Optional signing key alias (e.g. `prod/backup/manifest-signing`) authenticating `.rkmsbak`.
     pub signing_key_alias: Option<String>,
 }
@@ -85,7 +92,6 @@ impl std::fmt::Debug for BackupRuntimeConfig {
             .field("data_dir", &self.data_dir)
             .field("audit_dir", &self.audit_dir)
             .field("backup_dir", &self.backup_dir)
-            .field("backup_max_age_hours", &self.backup_max_age_hours)
             .field(
                 "recipient_kem",
                 &self.recipient_kem.as_ref().map(|(a, pk)| (*a, pk.len())),
@@ -98,14 +104,98 @@ impl std::fmt::Debug for BackupRuntimeConfig {
     }
 }
 
-fn deserialize_opt_zeroizing_string<'de, D>(
-    deserializer: D,
-) -> Result<Option<Zeroizing<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<String>::deserialize(deserializer)?;
-    Ok(opt.map(Zeroizing::new))
+struct ProtectedJson<T>(T);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for ProtectedJson<T> {
+    type Rejection = (StatusCode, &'static str);
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        Json::<T>::from_request(req, state)
+            .await
+            .map(|Json(value)| Self(value))
+            .map_err(|err| (err.status(), "invalid JSON request"))
+    }
+}
+
+fn secret_response(value: &impl Serialize) -> Result<Response, ApiError> {
+    let mut body = SecretBuffer::new(MAX_RPC_RESPONSE_BYTES);
+    serde_json::to_writer(&mut body, value)
+        .map_err(|_| ApiError::internal("could not serialize response"))?;
+    let headers = [
+        (axum::http::header::CONTENT_TYPE, "application/json"),
+        (axum::http::header::CACHE_CONTROL, "no-store"),
+    ];
+    Ok((headers, Bytes::from_owner(body)).into_response())
+}
+
+#[derive(Serialize)]
+struct LoginReply<'a> {
+    trace_id: &'a str,
+    principal: &'a str,
+    lease_token: &'a str,
+    expires_at_unix: u64,
+    deduplicated: bool,
+}
+
+#[derive(Serialize)]
+struct StepUpReply<'a> {
+    trace_id: &'a str,
+    step_up_token: &'a str,
+    bound_action: &'a str,
+    bound_resource: &'a str,
+    approver_principal: &'a str,
+    expires_at_unix: u64,
+}
+
+#[derive(Serialize)]
+struct PlaintextReply<'a> {
+    trace_id: &'a str,
+    plaintext_b64: Base64Ref<'a>,
+    key_uuid: Uuid,
+    key_version: u32,
+    policy_warning: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct DataKeyReply<'a> {
+    trace_id: &'a str,
+    plaintext_dek_b64: Base64Ref<'a>,
+    wrapped_dek_b64: Base64Ref<'a>,
+    key_uuid: Uuid,
+    key_version: u32,
+    policy_warning: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct EncapsulationReply<'a> {
+    trace_id: &'a str,
+    kem_ciphertext_b64: Base64Ref<'a>,
+    shared_secret_b64: Base64Ref<'a>,
+    key_version: u32,
+    policy_warning: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct DecapsulationReply<'a> {
+    trace_id: &'a str,
+    shared_secret_b64: Base64Ref<'a>,
+    policy_warning: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct DerivationReply<'a> {
+    trace_id: &'a str,
+    derived_key_b64: Base64Ref<'a>,
+    key_version: u32,
+    policy_warning: Option<&'static str>,
+}
+
+#[derive(Serialize)]
+struct KvReply<'a> {
+    trace_id: &'a str,
+    path: &'a str,
+    version: u32,
+    value_b64: Base64Ref<'a>,
 }
 
 /// Request body for `POST /v1/unseal`.
@@ -113,10 +203,10 @@ where
 pub struct UnsealReq {
     /// Shamir share envelopes (for `shamir-gf256-v1` sealed MEKs).
     #[serde(default)]
-    pub shamir_shares: Option<Vec<String>>,
+    pub shamir_shares: Option<Vec<SecretText>>,
     /// Passphrase (for `argon2id-v1` or `pbkdf2-hmac-sha384-v1` sealed MEKs).
-    #[serde(default, deserialize_with = "deserialize_opt_zeroizing_string")]
-    pub passphrase: Option<Zeroizing<String>>,
+    #[serde(default)]
+    pub passphrase: Option<SecretText>,
     /// Use platform hardware TPM 2.0 unseal (`linux-tpm2-esapi-v1`).
     #[serde(default)]
     pub hardware: bool,
@@ -144,20 +234,19 @@ impl std::fmt::Debug for UnsealReq {
 /// Optional daemon lifecycle hook enabling `POST /v1/unseal` and `POST /v1/seal` without creating
 /// a dependency cycle between `kms-transport` and `kms-seal`.
 pub trait LifecycleController: Send + Sync + std::fmt::Debug {
-    /// Attempts to unseal the daemon and install [`UnsealedServices`] into [`AppState`].
-    fn unseal(
+    /// Prepares unsealed services and policy state for publication by the router.
+    fn prepare_unseal(
         &self,
         req: &UnsealReq,
-        state: &AppState,
         auth_bindings: Arc<AuthBindings>,
         policies: Arc<RwLock<Vec<PolicyDoc>>>,
-    ) -> Result<Uuid, String>;
+    ) -> Result<(UnsealedServices, bool), String>;
     /// Optional backup runtime configuration used by `POST /v1/backup` and `GET /v1/health`.
     fn backup_config(&self) -> Option<BackupRuntimeConfig>;
 }
 
 /// Shared runtime state held by the axum router when unsealed.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct UnsealedServices {
     pub store: Arc<KmsStore>,
     pub keys: Arc<KeyManager>,
@@ -171,25 +260,24 @@ pub struct UnsealedServices {
 #[derive(Clone)]
 pub struct AppState {
     pub instance_uuid: Uuid,
-    pub unsealed: Arc<RwLock<Option<UnsealedServices>>>,
+    gate: Arc<Gate>,
     /// Retained while sealed so `POST /v1/unseal` and `POST /v1/seal` verify peer bindings.
     pub auth_bindings: Arc<AuthBindings>,
     pub policies: Arc<RwLock<Vec<PolicyDoc>>>,
     pub lifecycle: Option<Arc<dyn LifecycleController>>,
     pub backup_max_age_hours: u64,
+    recovery_verifier: Option<Arc<RecoveryVerifier>>,
     /// Optional HMAC-SHA-384 key verifying distinct-approver step-up MFA attestations.
     /// When `None`, `POST /v1/auth/step-up` fails closed with `503 ServiceUnavailable`.
-    pub step_up_hmac_key: Option<Zeroizing<[u8; 48]>>,
+    step_up_hmac_key: Option<Arc<Zeroizing<[u8; 48]>>>,
     /// Serializes `POST /v1/policy/apply` and `SIGHUP` reloads to prevent cache/DB races.
     pub policy_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes `PUT /v1/pqc-preset` DB + memory updates.
     pub preset_write_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Single-flight lock preventing concurrent Argon2id/PBKDF2 OOM DoS on `POST /v1/unseal`.
-    pub unseal_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes runtime transitions, including the full drain and unseal preparation.
+    transition: Arc<tokio::sync::Mutex<()>>,
     /// Single-flight lock preventing concurrent multi-hundred-MiB backups.
     pub backup_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Cached `META_LAST_VERIFIED_BACKUP` (`u64::MAX` = uninitialized sentinel).
-    pub cached_last_verified_backup: Arc<AtomicU64>,
     /// Tracks whether `T_POLICIES` in `redb` authoritatively manages active policies.
     pub policies_db_managed: Arc<AtomicBool>,
     unseal_failures: Arc<Mutex<(u32, u64)>>,
@@ -212,7 +300,7 @@ impl AppState {
     pub fn new_sealed(instance_uuid: Uuid) -> Self {
         Self {
             instance_uuid,
-            unsealed: Arc::new(RwLock::new(None)),
+            gate: Arc::new(Gate::new(Phase::Sealed)),
             auth_bindings: Arc::new(AuthBindings::default()),
             policies: Arc::new(RwLock::new(Vec::new())),
             lifecycle: None,
@@ -220,9 +308,9 @@ impl AppState {
             step_up_hmac_key: None,
             policy_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             preset_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            unseal_lock: Arc::new(tokio::sync::Mutex::new(())),
+            transition: Arc::new(tokio::sync::Mutex::new(())),
             backup_lock: Arc::new(tokio::sync::Mutex::new(())),
-            cached_last_verified_backup: Arc::new(AtomicU64::new(u64::MAX)),
+            recovery_verifier: None,
             policies_db_managed: Arc::new(AtomicBool::new(false)),
             unseal_failures: Arc::new(Mutex::new((0, 0))),
         }
@@ -237,7 +325,7 @@ impl AppState {
     ) -> Self {
         Self {
             instance_uuid,
-            unsealed: Arc::new(RwLock::new(None)),
+            gate: Arc::new(Gate::new(Phase::Sealed)),
             auth_bindings,
             policies,
             lifecycle: Some(lifecycle),
@@ -245,9 +333,9 @@ impl AppState {
             step_up_hmac_key: None,
             policy_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             preset_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            unseal_lock: Arc::new(tokio::sync::Mutex::new(())),
+            transition: Arc::new(tokio::sync::Mutex::new(())),
             backup_lock: Arc::new(tokio::sync::Mutex::new(())),
-            cached_last_verified_backup: Arc::new(AtomicU64::new(u64::MAX)),
+            recovery_verifier: None,
             policies_db_managed: Arc::new(AtomicBool::new(false)),
             unseal_failures: Arc::new(Mutex::new((0, 0))),
         }
@@ -259,7 +347,7 @@ impl AppState {
         let policies = svc.policies.clone();
         Self {
             instance_uuid: uuid,
-            unsealed: Arc::new(RwLock::new(Some(svc))),
+            gate: Arc::new(Gate::new(Phase::Unsealed(Generation::new(svc)))),
             auth_bindings: bindings,
             policies,
             lifecycle: None,
@@ -267,9 +355,9 @@ impl AppState {
             step_up_hmac_key: None,
             policy_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             preset_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            unseal_lock: Arc::new(tokio::sync::Mutex::new(())),
+            transition: Arc::new(tokio::sync::Mutex::new(())),
             backup_lock: Arc::new(tokio::sync::Mutex::new(())),
-            cached_last_verified_backup: Arc::new(AtomicU64::new(u64::MAX)),
+            recovery_verifier: None,
             policies_db_managed: Arc::new(AtomicBool::new(false)),
             unseal_failures: Arc::new(Mutex::new((0, 0))),
         }
@@ -286,17 +374,17 @@ impl AppState {
     }
 
     pub fn with_step_up_hmac_key(mut self, key: Option<Zeroizing<[u8; 48]>>) -> Self {
-        self.step_up_hmac_key = key;
+        self.step_up_hmac_key = key.map(Arc::new);
         self
     }
 
-    fn require_unsealed(&self) -> Result<UnsealedServices, ApiError> {
-        let svc = self
-            .unsealed
-            .read()
-            .map_err(|_| ApiError::internal("state lock poisoned"))?
-            .clone()
-            .ok_or_else(|| ApiError::service_unavailable("KMS is sealed"))?;
+    pub fn with_recovery_verifier(mut self, verifier: Option<Arc<RecoveryVerifier>>) -> Self {
+        self.recovery_verifier = verifier;
+        self
+    }
+
+    fn access_unsealed(&self) -> Result<Access, ApiError> {
+        let svc = self.gate.access()?;
         if svc.store.needs_reopen() {
             return Err(ApiError::service_unavailable(
                 "store requires verified reopen",
@@ -304,6 +392,96 @@ impl AppState {
         }
         Ok(svc)
     }
+
+    fn require_unsealed(&self) -> Result<Access, ApiError> {
+        let svc = self.access_unsealed()?;
+        operation::retain(svc.clone());
+        Ok(svc)
+    }
+
+    /// Synchronous maintenance owns a generation permit through the blocking job.
+    pub async fn maintain<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&UnsealedServices) -> T + Send + 'static,
+    ) -> Result<Option<T>, tokio::task::JoinError> {
+        let Ok(access) = self.access_unsealed() else {
+            return Ok(None);
+        };
+        tokio::task::spawn_blocking(move || work(&access))
+            .await
+            .map(Some)
+    }
+
+    /// Stop admitting requests and maintenance before stopping the listeners.
+    pub fn stop_admission(&self) -> Result<(), String> {
+        self.gate.lock().map_err(|error| error.message)?.stopping = true;
+        Ok(())
+    }
+
+    pub fn is_sealed(&self) -> bool {
+        self.gate
+            .lock()
+            .is_ok_and(|status| !status.stopping && matches!(status.phase, Phase::Sealed))
+    }
+
+    /// Run after signalling the listeners and maintenance. The request gate also tracks
+    /// owned work whose HTTP connection is already gone.
+    pub async fn shutdown(&self, failure: Option<&str>) -> Result<(), String> {
+        self.stop_admission()?;
+        self.gate.drain_requests().await;
+        let _transition = self.transition.lock().await;
+        let generation = {
+            let mut state = self.gate.lock().map_err(|error| error.message)?;
+            match std::mem::replace(&mut state.phase, Phase::Sealing) {
+                Phase::Unsealed(generation) => Some(generation),
+                _ => None,
+            }
+        };
+        let result = if let Some(generation) = generation {
+            let services = generation.drain().await;
+            let flushed = flush_generation(&services).await;
+            let error_code = failure.or_else(|| flushed.as_ref().err().map(|_| "UsageFlushFailed"));
+            let audited = services
+                .audit
+                .append_server(
+                    "kms:DaemonShutdown",
+                    "sealed",
+                    if error_code.is_some() {
+                        "ERROR"
+                    } else {
+                        "ALLOW"
+                    },
+                    error_code.map(str::to_owned),
+                )
+                .await
+                .map_err(|error| error.to_string());
+            let dropped = drop_generation(services).await;
+            flushed.and(audited.map(|_| ())).and(dropped)
+        } else {
+            Ok(())
+        };
+        self.gate.lock().map_err(|error| error.message)?.phase = Phase::Sealed;
+        result
+    }
+}
+
+async fn flush_generation(services: &UnsealedServices) -> Result<(), String> {
+    #[cfg(test)]
+    if operation::fail_seal_flush() {
+        return Err("injected usage flush failure".into());
+    }
+    let keys = services.keys.clone();
+    tokio::task::spawn_blocking(move || keys.flush_usage_deltas())
+        .await
+        .map_err(|_| "usage flush worker stopped".to_owned())?
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+async fn drop_generation(services: Arc<UnsealedServices>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || drop(services))
+        .await
+        .map_err(|_| "generation cleanup worker stopped".to_owned())
 }
 
 #[derive(Debug)]
@@ -447,11 +625,10 @@ fn trace_id_from(headers: &HeaderMap) -> String {
         .unwrap_or_else(|| Uuid::new_v4().to_string())
 }
 
-fn header_str(headers: &HeaderMap, name: &str) -> Option<String> {
+fn step_up_header(headers: &HeaderMap) -> Option<&HeaderValue> {
     headers
-        .get(name)
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string)
+        .get("x-kms-stepup-token")
+        .filter(|value| value.to_str().is_ok())
 }
 
 #[derive(Debug)]
@@ -470,8 +647,9 @@ struct AuditParams<'a> {
 }
 
 async fn audit_or_fail(audit: &AuditWriter, p: AuditParams<'_>) -> Result<(), ApiError> {
-    audit
-        .append(AuditEventInput {
+    operation::append(
+        audit,
+        AuditEventInput {
             trace_id: p.trace_id.to_string(),
             user: p.user.to_string(),
             peer: p.peer.audit_label(),
@@ -483,10 +661,9 @@ async fn audit_or_fail(audit: &AuditWriter, p: AuditParams<'_>) -> Result<(), Ap
             outcome: p.outcome.to_string(),
             error_code: p.error_code,
             policy_warning: p.policy_warning.map(ToString::to_string),
-        })
-        .await
-        .map(|_| ())
-        .map_err(|e| ApiError::audit_unavailable(format!("audit commit failed: {e}")))
+        },
+    )
+    .await
 }
 
 async fn audit_attempt(
@@ -515,6 +692,25 @@ async fn audit_attempt(
     .await
 }
 
+fn mutation_store_error(error: StoreError) -> ApiError {
+    operation::effect(if matches!(error, StoreError::OutcomeUnknown) {
+        Effect::Unknown
+    } else {
+        Effect::NotApplied
+    });
+    ApiError::internal("storage mutation failed")
+}
+
+fn mutation_auth_error(error: AuthError) -> ApiError {
+    match error {
+        AuthError::Store(error) => mutation_store_error(error),
+        _ => {
+            operation::effect(Effect::NotApplied);
+            ApiError::internal("lease mutation failed")
+        }
+    }
+}
+
 async fn audit_key_err(
     svc: &UnsealedServices,
     auth: &AuthContext,
@@ -523,6 +719,16 @@ async fn audit_key_err(
     resource: &str,
     err: KeyError,
 ) -> ApiError {
+    if operation::pending() {
+        operation::effect(
+            if matches!(err, KeyError::Store(StoreError::OutcomeUnknown)) {
+                Effect::Unknown
+            } else {
+                Effect::NotApplied
+            },
+        );
+        return ApiError::from(err);
+    }
     let code = match &err {
         KeyError::PqcDenied(_) => "PqcDenied",
         KeyError::StateDenied { .. } => "StateDenied",
@@ -569,10 +775,13 @@ async fn authenticate_lease(
     resource: &str,
 ) -> Result<(String, String, bool), ApiError> {
     let trace_id = trace_id_from(headers);
-    let lease_tok = match header_str(headers, "x-kms-lease-token") {
+    let lease_tok = match headers
+        .get("x-kms-lease-token")
+        .and_then(|value| value.to_str().ok())
+    {
         Some(t) => t,
         None => {
-            let _ = audit_or_fail(
+            audit_or_fail(
                 &svc.audit,
                 AuditParams {
                     trace_id: &trace_id,
@@ -588,14 +797,14 @@ async fn authenticate_lease(
                     policy_warning: None,
                 },
             )
-            .await;
+            .await?;
             return Err(ApiError::unauthorized("missing x-kms-lease-token header"));
         }
     };
-    let lease = match svc.leases.validate_token(&lease_tok) {
+    let lease = match svc.leases.validate_token(lease_tok) {
         Ok(l) => l,
         Err(_) => {
-            let _ = audit_or_fail(
+            audit_or_fail(
                 &svc.audit,
                 AuditParams {
                     trace_id: &trace_id,
@@ -611,7 +820,7 @@ async fn authenticate_lease(
                     policy_warning: None,
                 },
             )
-            .await;
+            .await?;
             return Err(ApiError::unauthorized("invalid, expired, or revoked lease"));
         }
     };
@@ -620,7 +829,7 @@ async fn authenticate_lease(
     let expected_peer = kms_auth::normalize_peer_for_dedup(&lease.peer_endpoint);
     let actual_peer = kms_auth::normalize_peer_for_dedup(&peer.canonical_binding_key());
     if expected_peer != actual_peer {
-        let _ = audit_or_fail(
+        audit_or_fail(
             &svc.audit,
             AuditParams {
                 trace_id: &trace_id,
@@ -636,7 +845,7 @@ async fn authenticate_lease(
                 policy_warning: None,
             },
         )
-        .await;
+        .await?;
         return Err(ApiError::unauthorized("lease peer binding mismatch"));
     }
     Ok((lease.principal, trace_id, lease.is_admin))
@@ -683,7 +892,7 @@ async fn resolve_canonical_for_caller(
                 if wildcard {
                     return Err(ApiError::from(err));
                 }
-                let _ = audit_or_fail(
+                audit_or_fail(
                     &svc.audit,
                     AuditParams {
                         trace_id,
@@ -699,7 +908,7 @@ async fn resolve_canonical_for_caller(
                         policy_warning: None,
                     },
                 )
-                .await;
+                .await?;
                 return Err(ApiError::forbidden("access denied"));
             }
         }
@@ -724,7 +933,7 @@ async fn authorize_with_principal(
         .map_err(|_| ApiError::internal("policy lock poisoned"))?
         .clone();
 
-    let step_up_tok = header_str(headers, "x-kms-stepup-token");
+    let step_up_tok = step_up_header(headers);
     // Evaluate once with `has_step_up = false` to see if policy mandates step-up.
     let initial = evaluate_policies(
         &policies,
@@ -747,12 +956,11 @@ async fn authorize_with_principal(
     }
 
     if initial.step_up_required {
-        let peer_key = peer.canonical_binding_key();
-        let consumed = match step_up_tok.as_deref() {
-            Some(tok) => svc
-                .leases
-                .consume_step_up(tok, principal, action, resource, &peer_key)
-                .is_ok(),
+        let consumed = match step_up_tok {
+            Some(tok) => {
+                consume_step_up_audited(svc, peer, principal, trace_id, action, resource, tok)
+                    .await?
+            }
             None => false,
         };
         if consumed {
@@ -819,6 +1027,70 @@ async fn authorize(
     .await
 }
 
+async fn consume_step_up_audited(
+    svc: &UnsealedServices,
+    peer: &PeerIdentity,
+    principal: &str,
+    trace_id: &str,
+    action: &str,
+    resource: &str,
+    token: &HeaderValue,
+) -> Result<bool, ApiError> {
+    let event = |outcome| AuditParams {
+        trace_id,
+        user: principal,
+        peer,
+        action,
+        resource,
+        key_uuid: None,
+        key_version: None,
+        alg_id: None,
+        outcome,
+        error_code: None,
+        policy_warning: None,
+    };
+    let token = token.clone();
+    audit_or_fail(&svc.audit, event("CREDENTIAL_ATTEMPT")).await?;
+    let leases = svc.leases.clone();
+    let principal_owned = principal.to_string();
+    let action_owned = action.to_string();
+    let resource_owned = resource.to_string();
+    let peer_key = peer.canonical_binding_key();
+    operation::credential(Credential::Unknown);
+    let result = tokio::task::spawn_blocking(move || {
+        leases.consume_step_up(
+            token.to_str().map_err(|_| AuthError::InvalidLease)?,
+            &principal_owned,
+            &action_owned,
+            &resource_owned,
+            &peer_key,
+        )
+    })
+    .await
+    .map_err(|_| ApiError::internal("step-up worker stopped"))?;
+    match result {
+        Ok(_) => {
+            operation::credential(Credential::Consumed);
+            audit_or_fail(&svc.audit, event("CREDENTIAL_CONSUMED")).await?;
+            Ok(true)
+        }
+        Err(AuthError::InvalidLease) => {
+            operation::credential(Credential::Unused);
+            audit_or_fail(&svc.audit, event("CREDENTIAL_FAILED")).await?;
+            Ok(false)
+        }
+        Err(AuthError::Store(StoreError::OutcomeUnknown)) => {
+            audit_or_fail(&svc.audit, event("CREDENTIAL_UNKNOWN")).await?;
+            Err(ApiError::internal("step-up consumption outcome unknown"))
+        }
+        Err(_) => {
+            operation::credential(Credential::Unused);
+            audit_or_fail(&svc.audit, event("CREDENTIAL_FAILED")).await?;
+            Err(ApiError::internal("step-up consumption failed"))
+        }
+    }
+}
+
 async fn require_step_up_if_needed(
     svc: &UnsealedServices,
     headers: &HeaderMap,
@@ -831,14 +1103,21 @@ async fn require_step_up_if_needed(
     if auth.step_up_consumed {
         return Ok(());
     }
-    let peer_key = peer.canonical_binding_key();
-    let ok = header_str(headers, "x-kms-stepup-token")
-        .map(|tok| {
-            svc.leases
-                .consume_step_up(&tok, &auth.principal, action, resource, &peer_key)
-                .is_ok()
-        })
-        .unwrap_or(false);
+    let ok = match step_up_header(headers) {
+        Some(tok) => {
+            consume_step_up_audited(
+                svc,
+                peer,
+                &auth.principal,
+                &auth.trace_id,
+                action,
+                resource,
+                tok,
+            )
+            .await?
+        }
+        None => false,
+    };
     if !ok {
         audit_or_fail(
             &svc.audit,
@@ -864,6 +1143,11 @@ async fn require_step_up_if_needed(
 }
 
 async fn echo_trace_id(mut req: Request, next: Next) -> Response {
+    for (header, value) in req.headers_mut().iter_mut() {
+        if matches!(header.as_str(), "x-kms-lease-token" | "x-kms-stepup-token") {
+            value.set_sensitive(true);
+        }
+    }
     let tid = trace_id_from(req.headers());
     if let Ok(hv) = HeaderValue::from_str(&tid) {
         req.headers_mut().insert("x-kms-trace-id", hv.clone());
@@ -905,6 +1189,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/v1/lease/revoke", post(handle_lease_revoke))
         .route("/v1/lease/revoke-hash", post(handle_lease_revoke_hash))
         .route("/v1/backup", post(handle_backup))
+        .route(
+            "/v1/backup/evidence",
+            post(handle_backup_evidence).layer(DefaultBodyLimit::max(MAX_RECOVERY_EVIDENCE_BYTES)),
+        )
         .route("/v1/policy", get(handle_list_policies))
         .route("/v1/policy/apply", post(handle_apply_policy))
         .route(
@@ -918,65 +1206,60 @@ pub fn build_router(state: AppState) -> Router {
                 .get(handle_kv_get)
                 .delete(handle_kv_delete),
         )
+        .route_layer(middleware::from_fn_with_state(
+            state.gate.clone(),
+            operation::run,
+        ))
         .layer(middleware::from_fn(echo_trace_id))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .with_state(state)
 }
 
 async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
-    let maybe_svc = state.unsealed.read().ok().and_then(|g| g.clone());
-    let approval_context = maybe_svc
-        .as_ref()
-        .filter(|_| state.step_up_hmac_key.is_some())
-        .map(|svc| {
-            serde_json::json!({
-                "version": 2,
-                "generation": svc.store.approval_generation(),
-            })
-        });
-    let (sealed, instance_uuid, last_verified_backup_unix, backup_stale) = match maybe_svc {
-        None => (true, state.instance_uuid, None, true),
-        Some(svc) => {
-            let uuid = svc.store.instance_uuid();
-            let max_age_secs = state.backup_max_age_hours.saturating_mul(3600);
-            let now = kms_os::unix_now_secs();
-            let cached = state.cached_last_verified_backup.load(Ordering::Acquire);
-            let last_bak = if cached != u64::MAX {
-                cached
-            } else {
-                let loaded = tokio::task::spawn_blocking(move || {
-                    svc.store
-                        .get_meta(META_LAST_VERIFIED_BACKUP)
-                        .ok()
-                        .flatten()
-                        .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
-                        .map(u64::from_be_bytes)
-                })
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(0);
-                state
-                    .cached_last_verified_backup
-                    .store(loaded, Ordering::Release);
-                loaded
-            };
-            let stale = last_bak == 0 || now.saturating_sub(last_bak) > max_age_secs;
-            if stale {
-                tracing::warn!(
-                    instance_uuid = %uuid,
-                    last_verified_backup_unix = last_bak,
-                    backup_max_age_hours = state.backup_max_age_hours,
-                    "verified backup is missing or older than backup_max_age_hours"
-                );
-            }
-            (false, uuid, Some(last_bak), stale)
-        }
+    let (mut lifecycle, sealed, access) = match state.gate.lock() {
+        Ok(guard) if guard.stopping => (
+            "stopping",
+            matches!(guard.phase, Phase::Sealed | Phase::Unsealing),
+            None,
+        ),
+        Ok(guard) => match &guard.phase {
+            Phase::Sealed => ("sealed", true, None),
+            Phase::Unsealing => ("unsealing", true, None),
+            Phase::Sealing => ("sealing", false, None),
+            Phase::Unsealed(generation) => ("unsealed", false, generation.access().ok()),
+        },
+        Err(_) => ("unavailable", false, None),
     };
-    let status = if sealed {
-        StatusCode::SERVICE_UNAVAILABLE
-    } else {
+    let mut backup = BackupHealth::unavailable();
+    let mut approval_context = None;
+    let mut instance_uuid = state.instance_uuid;
+    if let Some(svc) = access {
+        operation::retain(svc.clone());
+        instance_uuid = svc.store.instance_uuid();
+        let generation = svc.store.approval_generation();
+        let verifier = state.recovery_verifier.clone();
+        let max_age = state.backup_max_age_hours;
+        match tokio::task::spawn_blocking(move || {
+            svc.store.backup_health(verifier.as_deref(), max_age)
+        })
+        .await
+        {
+            Ok(Ok(health)) => {
+                backup = health;
+                if state.step_up_hmac_key.is_some() {
+                    approval_context =
+                        Some(serde_json::json!({ "version": 2, "generation": generation }));
+                }
+            }
+            _ => lifecycle = "unavailable",
+        }
+    } else if lifecycle == "unsealed" {
+        lifecycle = "unavailable";
+    }
+    let status = if lifecycle == "unsealed" {
         StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
     };
     (
         status,
@@ -984,10 +1267,10 @@ async fn handle_health(State(state): State<AppState>) -> impl IntoResponse {
             "instance_uuid": instance_uuid,
             "step_up_approval_context": approval_context,
             "sealed": sealed,
+            "lifecycle": lifecycle,
             "fips_mode": kms_core::is_fips_mode(),
             "pq_tls_priority": crate::mtls::verify_pq_tls_provider_priority(),
-            "last_verified_backup_unix": last_verified_backup_unix,
-            "backup_stale": backup_stale,
+            "backup": backup,
         })),
     )
 }
@@ -1020,22 +1303,63 @@ async fn handle_metrics(
     Ok(body)
 }
 
+async fn audit_unseal_denial(
+    state: &AppState,
+    peer: &PeerIdentity,
+    trace_id: &str,
+    principal: &str,
+    code: &'static str,
+) -> Result<(), ApiError> {
+    if let Ok(svc) = state.require_unsealed() {
+        audit_or_fail(
+            &svc.audit,
+            AuditParams {
+                trace_id,
+                user: principal,
+                peer,
+                action: "kms:Unseal",
+                resource: "*",
+                key_uuid: None,
+                key_version: None,
+                alg_id: None,
+                outcome: "DENY",
+                error_code: Some(code.into()),
+                policy_warning: None,
+            },
+        )
+        .await
+    } else {
+        tracing::warn!(%trace_id, code, "unseal denied without an available audit writer");
+        Ok(())
+    }
+}
+
 async fn handle_unseal(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<UnsealReq>,
+    ProtectedJson(req): ProtectedJson<UnsealReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let trace_id = trace_id_from(&headers);
     if peer.transport_kind() != "ipc" {
+        audit_unseal_denial(
+            &state,
+            &peer,
+            &trace_id,
+            "unauthenticated",
+            "WrongTransport",
+        )
+        .await?;
         return Err(ApiError::forbidden(
             "unseal is permitted only over local IPC",
         ));
     }
-    let trace_id = trace_id_from(&headers);
-    let principal = state
-        .auth_bindings
-        .resolve(&peer)
-        .ok_or_else(|| ApiError::unauthorized("peer identity not bound to any principal"))?;
+    let Some(principal) = state.auth_bindings.resolve(&peer) else {
+        audit_unseal_denial(&state, &peer, &trace_id, "unauthenticated", "UnboundPeer").await?;
+        return Err(ApiError::unauthorized(
+            "peer identity not bound to any principal",
+        ));
+    };
     let policies = state
         .policies
         .read()
@@ -1053,18 +1377,25 @@ async fn handle_unseal(
         },
     );
     if !decision.allowed {
+        audit_unseal_denial(&state, &peer, &trace_id, &principal, "PolicyDenied").await?;
         return Err(ApiError::forbidden(decision.reason));
     }
-    // SEC-05: reject already-unsealed BEFORE touching backoff or running KDF.
-    if state.unsealed.read().is_ok_and(|g| g.is_some()) {
-        return Err(ApiError::conflict("KMS is already unsealed"));
-    }
-    // SEC-05: serialize KDF/TPM unseal attempts (prevents concurrent Argon2id OOM DoS).
-    let Ok(_unseal_guard) = state.unseal_lock.try_lock() else {
-        return Err(ApiError::too_many_requests(
-            "another unseal operation is already in progress",
+    let Ok(_transition) = state.transition.try_lock() else {
+        return Err(ApiError::conflict(
+            "a service transition is already in progress",
         ));
     };
+    let already_open = {
+        let guard = state.gate.lock()?;
+        if guard.stopping {
+            return Err(ApiError::service_unavailable("KMS is stopping"));
+        }
+        !matches!(guard.phase, Phase::Sealed)
+    };
+    if already_open {
+        audit_unseal_denial(&state, &peer, &trace_id, &principal, "AlreadyUnsealed").await?;
+        return Err(ApiError::conflict("KMS is already unsealed"));
+    }
     let now = kms_os::unix_now_secs();
     if let Ok(g) = state.unseal_failures.lock()
         && now < g.1
@@ -1077,74 +1408,91 @@ async fn handle_unseal(
         .lifecycle
         .clone()
         .ok_or_else(|| ApiError::service_unavailable("runtime unseal controller not configured"))?;
-    let state_clone = state.clone();
+    let _policy_guard = state.policy_write_lock.lock().await;
+    {
+        let mut guard = state.gate.lock()?;
+        if guard.stopping {
+            return Err(ApiError::service_unavailable("KMS is stopping"));
+        }
+        guard.phase = Phase::Unsealing;
+    }
+    let _unsealing = UnsealTransition(&state.gate);
     let bindings = state.auth_bindings.clone();
     let pol_arc = state.policies.clone();
     let unseal_res =
-        tokio::task::spawn_blocking(move || lc.unseal(&req, &state_clone, bindings, pol_arc))
+        tokio::task::spawn_blocking(move || lc.prepare_unseal(&req, bindings, pol_arc))
             .await
             .map_err(|_| ApiError::internal("unseal worker panicked"))?;
-    let uuid = match unseal_res {
-        Ok(u) => {
+    let (mut svc, managed) = match unseal_res {
+        Ok(prepared) => {
             if let Ok(mut g) = state.unseal_failures.lock() {
                 *g = (0, 0);
             }
-            u
+            prepared
         }
-        Err(e) => {
+        Err(_) => {
             if let Ok(mut g) = state.unseal_failures.lock() {
                 g.0 = g.0.saturating_add(1);
                 let shift = g.0.saturating_sub(1).min(6);
                 let delay = (1u64 << shift).min(60);
                 g.1 = kms_os::unix_now_secs().saturating_add(delay);
             }
-            if let Some(svc) = state.unsealed.read().ok().and_then(|g| g.clone()) {
-                let _ = audit_or_fail(
-                    &svc.audit,
-                    AuditParams {
-                        trace_id: &trace_id,
-                        user: &principal,
-                        peer: &peer,
-                        action: "kms:Unseal",
-                        resource: "*",
-                        key_uuid: None,
-                        key_version: None,
-                        alg_id: None,
-                        outcome: "DENY",
-                        error_code: Some("UnsealFailed".into()),
-                        policy_warning: None,
-                    },
-                )
-                .await;
-            }
-            return Err(ApiError::bad_request(e));
+            audit_unseal_denial(
+                &state,
+                &peer,
+                &trace_id,
+                &principal,
+                "UnsealPreparationFailed",
+            )
+            .await?;
+            return Err(ApiError::bad_request("unseal preparation failed"));
         }
     };
 
-    if let Some(svc) = state.unsealed.read().ok().and_then(|g| g.clone())
-        && let Err(e) = audit_or_fail(
-            &svc.audit,
-            AuditParams {
-                trace_id: &trace_id,
-                user: &principal,
-                peer: &peer,
-                action: "kms:Unseal",
-                resource: "*",
-                key_uuid: None,
-                key_version: None,
-                alg_id: None,
-                outcome: "ALLOW",
-                error_code: None,
-                policy_warning: None,
-            },
-        )
-        .await
+    let auth = AuthContext {
+        principal,
+        trace_id: trace_id.clone(),
+        step_up_consumed: false,
+    };
+    audit_attempt(&svc, &auth, &peer, "kms:Unseal", "*").await?;
+    let uuid = svc.store.instance_uuid();
+    let prepared_policies = svc
+        .policies
+        .read()
+        .map_err(|_| ApiError::internal("staged policy lock poisoned"))?
+        .clone();
+    let audit = svc.audit.clone();
     {
-        if let Ok(mut g) = state.unsealed.write() {
-            *g = None;
+        let mut guard = state.gate.lock()?;
+        if guard.stopping {
+            return Err(ApiError::service_unavailable("KMS is stopping"));
         }
-        return Err(e);
+        let mut policies = state
+            .policies
+            .write()
+            .map_err(|_| ApiError::internal("policy lock poisoned"))?;
+        *policies = prepared_policies;
+        state.policies_db_managed.store(managed, Ordering::Release);
+        svc.policies = state.policies.clone();
+        guard.phase = Phase::Unsealed(Generation::new(svc));
     }
+    audit_or_fail(
+        &audit,
+        AuditParams {
+            trace_id: &trace_id,
+            user: &auth.principal,
+            peer: &peer,
+            action: "kms:Unseal",
+            resource: "*",
+            key_uuid: None,
+            key_version: None,
+            alg_id: None,
+            outcome: "ALLOW",
+            error_code: None,
+            policy_warning: None,
+        },
+    )
+    .await?;
     Ok(Json(serde_json::json!({
         "trace_id": trace_id,
         "instance_uuid": uuid,
@@ -1157,11 +1505,29 @@ async fn handle_seal(
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let svc = state.require_unsealed()?;
+    let Ok(_transition) = state.transition.try_lock() else {
+        return Err(ApiError::conflict(
+            "a service transition is already in progress",
+        ));
+    };
+    let svc = state.access_unsealed()?;
     let auth = authorize(&svc, &headers, &peer, "kms:Seal", "*", &BTreeMap::new()).await?;
-    let keys = svc.keys.clone();
-    let _ = tokio::task::spawn_blocking(move || keys.flush_usage_deltas()).await;
-    audit_or_fail(
+    audit_attempt(&svc, &auth, &peer, "kms:Seal", "*").await?;
+    let generation = {
+        let mut guard = state.gate.lock()?;
+        let Phase::Unsealed(generation) = std::mem::replace(&mut guard.phase, Phase::Sealing)
+        else {
+            return Err(ApiError::internal("unsealed generation missing"));
+        };
+        generation
+    };
+    drop(svc);
+    let svc = generation.drain().await;
+    let flushed = flush_generation(&svc).await;
+    if let Err(error) = &flushed {
+        tracing::error!(%error, trace_id = %auth.trace_id, "seal usage flush failed");
+    }
+    let audited = audit_or_fail(
         &svc.audit,
         AuditParams {
             trace_id: &auth.trace_id,
@@ -1172,17 +1538,17 @@ async fn handle_seal(
             key_uuid: None,
             key_version: None,
             alg_id: None,
-            outcome: "ALLOW",
-            error_code: None,
+            outcome: if flushed.is_ok() { "ALLOW" } else { "PARTIAL" },
+            error_code: flushed.is_err().then(|| "UsageFlushFailed".into()),
             policy_warning: None,
         },
     )
-    .await?;
-    let mut guard = state
-        .unsealed
-        .write()
-        .map_err(|_| ApiError::internal("state lock poisoned"))?;
-    *guard = None;
+    .await;
+    let dropped = drop_generation(svc).await;
+    state.gate.lock()?.phase = Phase::Sealed;
+    audited?;
+    dropped.map_err(ApiError::internal)?;
+    flushed.map_err(|_| ApiError::internal("KMS sealed with usage flush failure"))?;
     Ok(Json(serde_json::json!({
         "trace_id": auth.trace_id,
         "sealed": true,
@@ -1205,7 +1571,7 @@ async fn perform_login(
     req: LoginReq,
     required_transport: &'static str,
     audit_action: &'static str,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let trace_id = trace_id_from(headers);
     if peer.transport_kind() != required_transport {
@@ -1233,6 +1599,7 @@ async fn perform_login(
     let principal = match svc.auth_bindings.resolve(peer) {
         Some(p) => p,
         None => {
+            operation::effect(Effect::NotApplied);
             audit_or_fail(
                 &svc.audit,
                 AuditParams {
@@ -1259,6 +1626,13 @@ async fn perform_login(
     let scope =
         sanitize_scope(&raw_scope).ok_or_else(|| ApiError::bad_request("invalid lease scope"))?;
 
+    let auth = AuthContext {
+        principal: principal.clone(),
+        trace_id: trace_id.clone(),
+        step_up_consumed: false,
+    };
+    audit_attempt(&svc, &auth, peer, audit_action, &scope).await?;
+    operation::effect(Effect::Unknown);
     let leases = svc.leases.clone();
     let prin = principal.clone();
     let sc = scope.clone();
@@ -1275,6 +1649,7 @@ async fn perform_login(
             return Err(ApiError::internal("login outcome unknown"));
         }
         Err(AuthError::LeaseCapExceeded(msg)) => {
+            operation::effect(Effect::NotApplied);
             audit_or_fail(
                 &svc.audit,
                 AuditParams {
@@ -1295,6 +1670,7 @@ async fn perform_login(
             return Err(ApiError::too_many_requests(msg));
         }
         Err(e) => {
+            operation::effect(Effect::NotApplied);
             audit_or_fail(
                 &svc.audit,
                 AuditParams {
@@ -1334,21 +1710,21 @@ async fn perform_login(
     )
     .await?;
 
-    Ok(Json(serde_json::json!({
-        "trace_id": trace_id,
-        "principal": principal,
-        "lease_token": issued.token.as_str(),
-        "expires_at_unix": issued.record.expires_at_unix,
-        "deduplicated": issued.deduplicated,
-    })))
+    secret_response(&LoginReply {
+        trace_id: &trace_id,
+        principal: &principal,
+        lease_token: issued.token.as_str(),
+        expires_at_unix: issued.record.expires_at_unix,
+        deduplicated: issued.deduplicated,
+    })
 }
 
 async fn handle_ipc_login(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<LoginReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<LoginReq>,
+) -> Result<Response, ApiError> {
     perform_login(&state, &peer, &headers, req, "ipc", "kms:IpcLogin").await
 }
 
@@ -1356,8 +1732,8 @@ async fn handle_mtls_login(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<LoginReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<LoginReq>,
+) -> Result<Response, ApiError> {
     perform_login(&state, &peer, &headers, req, "mtls", "kms:MtlsLogin").await
 }
 
@@ -1367,24 +1743,53 @@ struct StepUpReq {
     resource: String,
     /// Distinct approving principal (must differ from requester; prevents self-minting).
     #[serde(default)]
-    approver_principal: Option<String>,
+    approver_principal: Option<SecretText>,
     /// Unique nonce bound into the approval MAC (single-use replay protection).
     #[serde(default)]
-    approval_nonce: Option<String>,
+    approval_nonce: Option<SecretText>,
     /// UNIX expiry timestamp of the approval attestation (must be within `now..=now+300`).
     #[serde(default)]
     approval_expires_at_unix: Option<u64>,
     /// Hex-encoded v2 HMAC-SHA-384 attestation bound to the instance and approval generation.
     #[serde(default)]
-    approval_mac_hex: Option<String>,
+    approval_mac_hex: Option<SecretText>,
+}
+
+fn valid_step_up_target(action: &str, resource: &str) -> bool {
+    let global_action = matches!(
+        action,
+        "kms:Metrics"
+            | "kms:Seal"
+            | "kms:ListLeases"
+            | "kms:RevokeLease"
+            | "kms:Backup"
+            | "kms:RecordBackupRecovery"
+            | "kms:GetPolicy"
+            | "kms:PutPolicy"
+            | "kms:GetPqcPreset"
+            | "kms:SetPqcPreset"
+    );
+    let valid_action = action
+        .strip_prefix("kms:")
+        .is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric()));
+    valid_action
+        && action.len() <= 64
+        && if resource == "*" {
+            global_action
+        } else {
+            !global_action
+                && !resource.is_empty()
+                && !resource.contains('*')
+                && !resource.bytes().any(|b| b < 0x20 || b == 0x7f)
+        }
 }
 
 async fn handle_step_up(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<StepUpReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<StepUpReq>,
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:IssueStepUp", &req.resource).await?;
@@ -1397,13 +1802,8 @@ async fn handle_step_up(
         &req.resource,
     )
     .await?;
-    if canon_res == "*"
-        || !req.action.starts_with("kms:")
-        || req.action.len() > 64
-        || req.action.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || canon_res.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
-        let _ = audit_or_fail(
+    if !valid_step_up_target(&req.action, &canon_res) {
+        audit_or_fail(
             &svc.audit,
             AuditParams {
                 trace_id: &trace_id,
@@ -1419,12 +1819,12 @@ async fn handle_step_up(
                 policy_warning: None,
             },
         )
-        .await;
+        .await?;
         return Err(ApiError::bad_request(
-            "step-up token requires a specific resource (not `*`) and a valid `kms:*` action",
+            "step-up token requires an exact action and resource",
         ));
     }
-    let _auth = authorize_with_principal(
+    let auth = authorize_with_principal(
         &svc,
         &headers,
         &peer,
@@ -1462,10 +1862,10 @@ async fn handle_step_up(
     };
 
     let (Some(approver), Some(nonce), Some(expires), Some(mac_hex)) = (
-        req.approver_principal.as_deref(),
-        req.approval_nonce.as_deref(),
+        req.approver_principal.as_ref().map(SecretText::as_str),
+        req.approval_nonce,
         req.approval_expires_at_unix,
-        req.approval_mac_hex.as_deref(),
+        req.approval_mac_hex.as_ref().map(SecretText::as_str),
     ) else {
         audit_or_fail(
             &svc.audit,
@@ -1498,9 +1898,8 @@ async fn handle_step_up(
             .any(|c| c.is_control() || matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'))
         && approver_trimmed != principal.trim();
     let proof_valid = approver_valid
-        && nonce.len() >= 16
-        && nonce.len() <= 128
-        && !nonce.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && (16..=128).contains(&nonce.as_str().len())
+        && !nonce.as_str().bytes().any(|b| b < 0x20 || b == 0x7f)
         && expires > now
         && expires <= now.saturating_add(kms_auth::STEP_UP_TTL_SECS);
     if !proof_valid {
@@ -1526,8 +1925,9 @@ async fn handle_step_up(
         ));
     }
 
-    let mac_bytes = match hex::decode(mac_hex.trim()) {
-        Ok(b) => b,
+    let mut mac_bytes = Zeroizing::new([0u8; 48]);
+    match hex::decode_to_slice(mac_hex.trim(), mac_bytes.as_mut()) {
+        Ok(()) => {}
         Err(_) => {
             audit_or_fail(
                 &svc.audit,
@@ -1549,17 +1949,39 @@ async fn handle_step_up(
             return Err(ApiError::forbidden("invalid step-up approval MAC encoding"));
         }
     };
-    let mut msg = b"rust-kms-step-up-v2\0".to_vec();
-    msg.extend_from_slice(svc.store.instance_uuid().as_bytes());
-    msg.extend_from_slice(svc.store.approval_generation().as_bytes());
-    for field in [principal.as_str(), &req.action, &canon_res, approver, nonce] {
+    let domain = b"rust-kms-step-up-v2\0";
+    let instance = svc.store.instance_uuid();
+    let generation = svc.store.approval_generation();
+    let fields = [
+        principal.as_str(),
+        &req.action,
+        &canon_res,
+        approver,
+        nonce.as_str(),
+    ];
+    let expiry = expires.to_be_bytes();
+    let mut msg = Zeroizing::new(Vec::with_capacity(
+        domain.len()
+            + instance.as_bytes().len()
+            + generation.as_bytes().len()
+            + fields.iter().map(|field| 4 + field.len()).sum::<usize>()
+            + expiry.len(),
+    ));
+    msg.extend_from_slice(domain);
+    msg.extend_from_slice(instance.as_bytes());
+    msg.extend_from_slice(generation.as_bytes());
+    for field in fields {
         let len = u32::try_from(field.len())
             .map_err(|_| ApiError::bad_request("step-up approval field exceeds encoding limit"))?;
         msg.extend_from_slice(&len.to_be_bytes());
         msg.extend_from_slice(field.as_bytes());
     }
-    msg.extend_from_slice(&expires.to_be_bytes());
-    if hmac_sha384_verify(verifier_key.as_slice(), &msg, &mac_bytes).is_err() {
+    msg.extend_from_slice(&expiry);
+    let verify = hmac_sha384_verify(verifier_key.as_slice(), &msg, mac_bytes.as_slice());
+    drop(msg);
+    drop(mac_bytes);
+    drop(req.approval_mac_hex);
+    if verify.is_err() {
         audit_or_fail(
             &svc.audit,
             AuditParams {
@@ -1582,17 +2004,26 @@ async fn handle_step_up(
         ));
     }
 
+    audit_attempt(&svc, &auth, &peer, "kms:IssueStepUp", &canon_res).await?;
+    operation::effect(Effect::Unknown);
+    operation::credential(Credential::Unknown);
     // SEC-02: persist consumed step-up approval nonce hash in redb `T_USED_NONCES` so replay
     // protection survives daemon restarts.
     let leases_for_nonce = svc.leases.clone();
-    let nonce_owned = nonce.to_string();
     let nonce_accepted = tokio::task::spawn_blocking(move || {
-        leases_for_nonce.consume_step_up_nonce(&nonce_owned, expires)
+        leases_for_nonce.consume_step_up_nonce(nonce.as_str(), expires)
     })
     .await
     .map_err(|_| ApiError::internal("worker panicked"))?
-    .map_err(|e| ApiError::internal(format!("step-up nonce persistence failed: {e}")))?;
+    .map_err(|e| {
+        if !matches!(e, AuthError::Store(StoreError::OutcomeUnknown)) {
+            operation::credential(Credential::Unused);
+        }
+        mutation_auth_error(e)
+    })?;
     if !nonce_accepted {
+        operation::credential(Credential::Unused);
+        operation::effect(Effect::NotApplied);
         audit_or_fail(
             &svc.audit,
             AuditParams {
@@ -1613,6 +2044,25 @@ async fn handle_step_up(
         return Err(ApiError::forbidden("step-up approval nonce already used"));
     }
 
+    operation::credential(Credential::Consumed);
+    operation::effect(Effect::Partial);
+    audit_or_fail(
+        &svc.audit,
+        AuditParams {
+            trace_id: &trace_id,
+            user: &principal,
+            peer: &peer,
+            action: "kms:IssueStepUp",
+            resource: &canon_res,
+            key_uuid: None,
+            key_version: None,
+            alg_id: None,
+            outcome: "APPROVAL_CONSUMED",
+            error_code: None,
+            policy_warning: None,
+        },
+    )
+    .await?;
     tracing::info!(
         principal = %principal,
         approver = %approver_trimmed,
@@ -1626,11 +2076,20 @@ async fn handle_step_up(
     let act = req.action.clone();
     let res = canon_res.clone();
     let peer_label = peer.canonical_binding_key();
+    operation::effect(Effect::Unknown);
     let issued =
         tokio::task::spawn_blocking(move || leases.issue_step_up(&prin, &act, &res, &peer_label))
             .await
             .map_err(|_| ApiError::internal("worker panicked"))?
-            .map_err(|e| ApiError::forbidden(e.to_string()))?;
+            .map_err(|e| {
+                if matches!(e, AuthError::Store(StoreError::OutcomeUnknown)) {
+                    operation::effect(Effect::Unknown);
+                    ApiError::internal("token issuance outcome unknown")
+                } else {
+                    operation::effect(Effect::Partial);
+                    ApiError::forbidden("step-up token issuance failed")
+                }
+            })?;
 
     audit_or_fail(
         &svc.audit,
@@ -1649,14 +2108,14 @@ async fn handle_step_up(
         },
     )
     .await?;
-    Ok(Json(serde_json::json!({
-        "trace_id": trace_id,
-        "step_up_token": issued.token.as_str(),
-        "bound_action": req.action,
-        "bound_resource": canon_res,
-        "approver_principal": approver,
-        "expires_at_unix": issued.record.expires_at_unix,
-    })))
+    secret_response(&StepUpReply {
+        trace_id: &trace_id,
+        step_up_token: issued.token.as_str(),
+        bound_action: &req.action,
+        bound_resource: &canon_res,
+        approver_principal: approver,
+        expires_at_unix: issued.record.expires_at_unix,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -1670,7 +2129,7 @@ async fn handle_create_key(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<CreateKeyReq>,
+    ProtectedJson(req): ProtectedJson<CreateKeyReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let auth = authorize(
@@ -1685,6 +2144,7 @@ async fn handle_create_key(
     let alg = AlgId::parse_name(&req.alg)
         .ok_or_else(|| ApiError::bad_request(format!("unknown algorithm `{}`", req.alg)))?;
     audit_attempt(&svc, &auth, &peer, "kms:CreateKey", &req.alias).await?;
+    operation::effect(Effect::Unknown);
     let keys = svc.keys.clone();
     let alias = req.alias.clone();
     let (rec, warn) = match tokio::task::spawn_blocking(move || {
@@ -1989,7 +2449,7 @@ async fn handle_get_key_wildcard(
 #[derive(Debug, Deserialize)]
 pub struct EncryptReq {
     pub key_ref: String,
-    pub plaintext_b64: String,
+    pub plaintext_b64: SecretText,
     #[serde(default)]
     pub encryption_context: BTreeMap<String, String>,
 }
@@ -1998,7 +2458,7 @@ async fn handle_encrypt(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<EncryptReq>,
+    ProtectedJson(req): ProtectedJson<EncryptReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
@@ -2023,10 +2483,10 @@ async fn handle_encrypt(
         &req.encryption_context,
     )
     .await?;
-    let pt = Zeroizing::new(
-        B64.decode(&req.plaintext_b64)
-            .map_err(|_| ApiError::bad_request("invalid base64 plaintext"))?,
-    );
+    let pt = req
+        .plaintext_b64
+        .decode_base64()
+        .map_err(|_| ApiError::bad_request("invalid base64 plaintext"))?;
     let ctx = EncryptionContext(req.encryption_context);
     let keys = svc.keys.clone();
     let alias_c = alias.clone();
@@ -2082,8 +2542,8 @@ async fn handle_decrypt(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<DecryptReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<DecryptReq>,
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     // CRITICAL #3 FIX: Authenticate lease BEFORE decoding envelope or querying UUIDs.
     let (principal, trace_id, _is_admin) =
@@ -2148,14 +2608,13 @@ async fn handle_decrypt(
         },
     )
     .await?;
-    let pt_b64 = Zeroizing::new(B64.encode(pt.as_slice()));
-    Ok(Json(serde_json::json!({
-        "trace_id": auth.trace_id,
-        "plaintext_b64": pt_b64.as_str(),
-        "key_uuid": rec.key_uuid,
-        "key_version": key_version,
-        "policy_warning": warn,
-    })))
+    secret_response(&PlaintextReply {
+        trace_id: &auth.trace_id,
+        plaintext_b64: Base64Ref(pt.as_slice()),
+        key_uuid: rec.key_uuid,
+        key_version,
+        policy_warning: warn,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2169,8 +2628,8 @@ async fn handle_generate_data_key(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<GdkReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<GdkReq>,
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:GenerateDataKey", &req.key_ref).await?;
@@ -2232,15 +2691,14 @@ async fn handle_generate_data_key(
         },
     )
     .await?;
-    let dek_b64 = Zeroizing::new(B64.encode(dek.as_slice()));
-    Ok(Json(serde_json::json!({
-        "trace_id": auth.trace_id,
-        "plaintext_dek_b64": dek_b64.as_str(),
-        "wrapped_dek_b64": B64.encode(&wrapped_bytes),
-        "key_uuid": wrapped.key_uuid,
-        "key_version": wrapped.key_version,
-        "policy_warning": warn,
-    })))
+    secret_response(&DataKeyReply {
+        trace_id: &auth.trace_id,
+        plaintext_dek_b64: Base64Ref(dek.as_slice()),
+        wrapped_dek_b64: Base64Ref(&wrapped_bytes),
+        key_uuid: wrapped.key_uuid,
+        key_version: wrapped.key_version,
+        policy_warning: warn,
+    })
 }
 
 /// Request body for `POST /v1/re-encrypt`.
@@ -2258,7 +2716,7 @@ async fn handle_re_encrypt(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<ReEncryptReq>,
+    ProtectedJson(req): ProtectedJson<ReEncryptReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     // Authenticate lease first (avoid UUID oracle).
@@ -2385,14 +2843,14 @@ async fn handle_re_encrypt(
 #[derive(Debug, Deserialize)]
 pub struct SignReq {
     pub key_ref: String,
-    pub message_b64: String,
+    pub message_b64: SecretText,
 }
 
 async fn handle_sign(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<SignReq>,
+    ProtectedJson(req): ProtectedJson<SignReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
@@ -2413,8 +2871,9 @@ async fn handle_sign(
     .await?;
 
     // Decode & validate message BEFORE reserving a rate-limit slot or consuming a step-up token.
-    let msg = B64
-        .decode(&req.message_b64)
+    let msg = req
+        .message_b64
+        .decode_base64()
         .map_err(|_| ApiError::bad_request("invalid message base64"))?;
 
     // Atomically reserve a signing rate-limit slot BEFORE consuming step-up MFA so concurrent
@@ -2537,7 +2996,7 @@ async fn handle_sign(
 struct VerifyReq {
     key_ref: String,
     key_version: u32,
-    message_b64: String,
+    message_b64: SecretText,
     signature_b64: String,
 }
 
@@ -2545,7 +3004,7 @@ async fn handle_verify(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<VerifyReq>,
+    ProtectedJson(req): ProtectedJson<VerifyReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
@@ -2570,8 +3029,9 @@ async fn handle_verify(
         &BTreeMap::new(),
     )
     .await?;
-    let msg = B64
-        .decode(&req.message_b64)
+    let msg = req
+        .message_b64
+        .decode_base64()
         .map_err(|_| ApiError::bad_request("invalid message base64"))?;
     let sig = B64
         .decode(&req.signature_b64)
@@ -2621,8 +3081,8 @@ async fn handle_encapsulate(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<EncapReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<EncapReq>,
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:Encapsulate", &req.key_ref).await?;
@@ -2676,14 +3136,13 @@ async fn handle_encapsulate(
         },
     )
     .await?;
-    let ss_b64 = Zeroizing::new(B64.encode(ss.as_bytes()));
-    Ok(Json(serde_json::json!({
-        "trace_id": auth.trace_id,
-        "kem_ciphertext_b64": B64.encode(&ct),
-        "shared_secret_b64": ss_b64.as_str(),
-        "key_version": ver,
-        "policy_warning": warn,
-    })))
+    secret_response(&EncapsulationReply {
+        trace_id: &auth.trace_id,
+        kem_ciphertext_b64: Base64Ref(&ct),
+        shared_secret_b64: Base64Ref(ss.as_bytes()),
+        key_version: ver,
+        policy_warning: warn,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -2697,8 +3156,8 @@ async fn handle_decapsulate(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<DecapReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<DecapReq>,
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:Decapsulate", &req.key_ref).await?;
@@ -2756,12 +3215,11 @@ async fn handle_decapsulate(
         },
     )
     .await?;
-    let ss_b64 = Zeroizing::new(B64.encode(ss.as_bytes()));
-    Ok(Json(serde_json::json!({
-        "trace_id": auth.trace_id,
-        "shared_secret_b64": ss_b64.as_str(),
-        "policy_warning": warn,
-    })))
+    secret_response(&DecapsulationReply {
+        trace_id: &auth.trace_id,
+        shared_secret_b64: Base64Ref(ss.as_bytes()),
+        policy_warning: warn,
+    })
 }
 
 #[derive(Deserialize)]
@@ -2769,10 +3227,10 @@ struct HpkeOpenReq {
     envelope_b64: String,
     #[serde(default)]
     encryption_context: BTreeMap<String, String>,
-    #[serde(default, deserialize_with = "deserialize_opt_zeroizing_string")]
-    psk_b64: Option<Zeroizing<String>>,
-    #[serde(default, deserialize_with = "deserialize_opt_zeroizing_string")]
-    psk_id_b64: Option<Zeroizing<String>>,
+    #[serde(default)]
+    psk_b64: Option<SecretText>,
+    #[serde(default)]
+    psk_id_b64: Option<SecretText>,
 }
 
 impl std::fmt::Debug for HpkeOpenReq {
@@ -2792,8 +3250,8 @@ async fn handle_hpke_open(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<HpkeOpenReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<HpkeOpenReq>,
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:HpkeOpen", "*").await?;
@@ -2825,12 +3283,11 @@ async fn handle_hpke_open(
 
     let psk_pair = match (req.psk_b64, req.psk_id_b64) {
         (Some(p), Some(id)) => {
-            let p_bytes = Zeroizing::new(
-                B64.decode(&p)
-                    .map_err(|_| ApiError::bad_request("invalid psk_b64"))?,
-            );
-            let id_bytes = B64
-                .decode(&id)
+            let p_bytes = p
+                .decode_base64()
+                .map_err(|_| ApiError::bad_request("invalid psk_b64"))?;
+            let id_bytes = id
+                .decode_base64()
                 .map_err(|_| ApiError::bad_request("invalid psk_id_b64"))?;
             Some((p_bytes, id_bytes))
         }
@@ -2878,27 +3335,26 @@ async fn handle_hpke_open(
         },
     )
     .await?;
-    let pt_b64 = Zeroizing::new(B64.encode(pt.as_slice()));
-    Ok(Json(serde_json::json!({
-        "trace_id": auth.trace_id,
-        "plaintext_b64": pt_b64.as_str(),
-        "key_uuid": rec.key_uuid,
-        "key_version": key_version,
-        "policy_warning": warn,
-    })))
+    secret_response(&PlaintextReply {
+        trace_id: &auth.trace_id,
+        plaintext_b64: Base64Ref(pt.as_slice()),
+        key_uuid: rec.key_uuid,
+        key_version,
+        policy_warning: warn,
+    })
 }
 
 #[derive(Debug, Deserialize)]
 struct MacReq {
     key_ref: String,
-    message_b64: String,
+    message_b64: SecretText,
 }
 
 async fn handle_mac_generate(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<MacReq>,
+    ProtectedJson(req): ProtectedJson<MacReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
@@ -2923,8 +3379,9 @@ async fn handle_mac_generate(
         &BTreeMap::new(),
     )
     .await?;
-    let msg = B64
-        .decode(&req.message_b64)
+    let msg = req
+        .message_b64
+        .decode_base64()
         .map_err(|_| ApiError::bad_request("invalid message base64"))?;
     let keys = svc.keys.clone();
     let alias_c = alias.clone();
@@ -2968,7 +3425,7 @@ async fn handle_mac_generate(
 struct MacVerifyReq {
     key_ref: String,
     key_version: u32,
-    message_b64: String,
+    message_b64: SecretText,
     mac_b64: String,
 }
 
@@ -2976,7 +3433,7 @@ async fn handle_mac_verify(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<MacVerifyReq>,
+    ProtectedJson(req): ProtectedJson<MacVerifyReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
@@ -3001,8 +3458,9 @@ async fn handle_mac_verify(
         &BTreeMap::new(),
     )
     .await?;
-    let msg = B64
-        .decode(&req.message_b64)
+    let msg = req
+        .message_b64
+        .decode_base64()
         .map_err(|_| ApiError::bad_request("invalid message base64"))?;
     let tag = B64
         .decode(&req.mac_b64)
@@ -3049,7 +3507,7 @@ async fn handle_mac_verify(
 #[derive(Debug, Deserialize)]
 struct DeriveKeyReq {
     key_ref: String,
-    info_b64: String,
+    info_b64: SecretText,
     out_len: usize,
     #[serde(default)]
     kdf: DeriveKdf,
@@ -3059,8 +3517,8 @@ async fn handle_derive_key(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<DeriveKeyReq>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    ProtectedJson(req): ProtectedJson<DeriveKeyReq>,
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:DeriveKey", &req.key_ref).await?;
@@ -3084,8 +3542,9 @@ async fn handle_derive_key(
         &BTreeMap::new(),
     )
     .await?;
-    let info = B64
-        .decode(&req.info_b64)
+    let info = req
+        .info_b64
+        .decode_base64()
         .map_err(|_| ApiError::bad_request("invalid info_b64"))?;
     let keys = svc.keys.clone();
     let alias_c = alias.clone();
@@ -3120,13 +3579,12 @@ async fn handle_derive_key(
         },
     )
     .await?;
-    let out_b64 = Zeroizing::new(B64.encode(derived.as_slice()));
-    Ok(Json(serde_json::json!({
-        "trace_id": auth.trace_id,
-        "derived_key_b64": out_b64.as_str(),
-        "key_version": ver,
-        "policy_warning": warn,
-    })))
+    secret_response(&DerivationReply {
+        trace_id: &auth.trace_id,
+        derived_key_b64: Base64Ref(derived.as_slice()),
+        key_version: ver,
+        policy_warning: warn,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -3140,7 +3598,7 @@ async fn handle_rotate(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<RotateReq>,
+    ProtectedJson(req): ProtectedJson<RotateReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
@@ -3173,6 +3631,7 @@ async fn handle_rotate(
         None => None,
     };
     audit_attempt(&svc, &auth, &peer, "kms:RotateKey", &alias).await?;
+    operation::effect(Effect::Unknown);
     let keys = svc.keys.clone();
     let alias_c = alias.clone();
     let (rec, old_v, new_v, warn) = match tokio::task::spawn_blocking(move || {
@@ -3185,6 +3644,7 @@ async fn handle_rotate(
         Err(e) => return Err(audit_key_err(&svc, &auth, &peer, "kms:RotateKey", &alias, e).await),
     };
 
+    operation::effect(Effect::Applied);
     svc.audit
         .append_server("kms:RotateVerified", &rec.alias, "ALLOW", None)
         .await
@@ -3234,7 +3694,7 @@ async fn handle_key_state(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<KeyStateReq>,
+    ProtectedJson(req): ProtectedJson<KeyStateReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let action = match req.state {
@@ -3279,6 +3739,7 @@ async fn handle_key_state(
     }
 
     audit_attempt(&svc, &auth, &peer, action, &alias).await?;
+    operation::effect(Effect::Unknown);
     let keys = svc.keys.clone();
     let alias_c = alias.clone();
     let ver = req.version;
@@ -3392,7 +3853,7 @@ async fn handle_lease_revoke(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<RevokeReq>,
+    ProtectedJson(req): ProtectedJson<RevokeReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let auth = authorize(
@@ -3405,12 +3866,13 @@ async fn handle_lease_revoke(
     )
     .await?;
     audit_attempt(&svc, &auth, &peer, "kms:RevokeLease", &req.principal).await?;
+    operation::effect(Effect::Unknown);
     let leases = svc.leases.clone();
     let target = req.principal.clone();
     let count = tokio::task::spawn_blocking(move || leases.revoke_principal(&target))
         .await
         .map_err(|_| ApiError::internal("worker panicked"))?
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(mutation_auth_error)?;
     audit_or_fail(
         &svc.audit,
         AuditParams {
@@ -3442,7 +3904,7 @@ async fn handle_lease_revoke_hash(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<RevokeHashReq>,
+    ProtectedJson(req): ProtectedJson<RevokeHashReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let auth = authorize(
@@ -3460,11 +3922,12 @@ async fn handle_lease_revoke_hash(
         .try_into()
         .map_err(|_| ApiError::bad_request("token hash must be 48 bytes (SHA-384)"))?;
     audit_attempt(&svc, &auth, &peer, "kms:RevokeLeaseHash", "*").await?;
+    operation::effect(Effect::Unknown);
     let leases = svc.leases.clone();
     let count = tokio::task::spawn_blocking(move || leases.revoke_by_hash(&hash))
         .await
         .map_err(|_| ApiError::internal("worker panicked"))?
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(mutation_auth_error)?;
     audit_or_fail(
         &svc.audit,
         AuditParams {
@@ -3496,7 +3959,7 @@ async fn handle_backup(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<BackupReq>,
+    ProtectedJson(req): ProtectedJson<BackupReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let auth = authorize(&svc, &headers, &peer, "kms:Backup", "*", &BTreeMap::new()).await?;
@@ -3507,9 +3970,8 @@ async fn handle_backup(
         .ok_or_else(|| ApiError::service_unavailable("backup runtime config unavailable"))?;
 
     let out_display = req.output_path.display().to_string();
-    audit_attempt(&svc, &auth, &peer, "kms:Backup", &out_display).await?;
     let Some(ref bdir) = cfg.backup_dir else {
-        let _ = audit_or_fail(
+        audit_or_fail(
             &svc.audit,
             AuditParams {
                 trace_id: &auth.trace_id,
@@ -3525,7 +3987,7 @@ async fn handle_backup(
                 policy_warning: None,
             },
         )
-        .await;
+        .await?;
         return Err(ApiError::service_unavailable(
             "backup_dir must be configured in daemon config to permit API-triggered backups",
         ));
@@ -3589,7 +4051,7 @@ async fn handle_backup(
     let out_path = match safe_out_path {
         Ok(p) => p,
         Err(e) => {
-            let _ = audit_or_fail(
+            audit_or_fail(
                 &svc.audit,
                 AuditParams {
                     trace_id: &auth.trace_id,
@@ -3605,7 +4067,7 @@ async fn handle_backup(
                     policy_warning: None,
                 },
             )
-            .await;
+            .await?;
             return Err(e);
         }
     };
@@ -3620,17 +4082,19 @@ async fn handle_backup(
     let audit_hmac_key = cfg.audit_hmac_key.clone();
     let uuid = store.instance_uuid();
 
+    audit_attempt(&svc, &auth, &peer, "kms:Backup", &out_display).await?;
+    operation::effect(Effect::Unknown);
     let manifest_res = tokio::task::spawn_blocking(move || {
         let tip = match audit_hmac_key.as_deref() {
             Some(key) => verify_audit_dir_with_hmac_key(&audit_dir, uuid, None, key),
             None => verify_audit_dir(&audit_dir, uuid, None),
         }
-        .map_err(|e| ApiError::internal(format!("audit verify before backup failed: {e}")))?;
+        .map_err(|_| StoreError::Io(std::io::Error::other("audit verify before backup failed")))?;
         let header_signer = match signing_key_alias {
             None => None,
             Some(alias) => {
-                let pk = keys.get_public_key(&alias, None).map_err(|e| {
-                    ApiError::internal(format!("backup signing key `{alias}` unavailable: {e}"))
+                let pk = keys.get_public_key(&alias, None).map_err(|_| {
+                    StoreError::Io(std::io::Error::other("backup signing key unavailable"))
                 })?;
                 let keys_for_sign = keys.clone();
                 let alias_for_sign = alias.clone();
@@ -3665,34 +4129,20 @@ async fn handle_backup(
             tip.tip_hash,
             opts,
         )
-        .map_err(|e| ApiError::internal(format!("backup failed: {e}")))
     })
     .await
     .map_err(|_| ApiError::internal("worker panicked"))?;
 
-    let manifest = match manifest_res {
-        Ok(m) => m,
-        Err(e) => {
-            let _ = audit_or_fail(
-                &svc.audit,
-                AuditParams {
-                    trace_id: &auth.trace_id,
-                    user: &auth.principal,
-                    peer: &peer,
-                    action: "kms:Backup",
-                    resource: &out_display,
-                    key_uuid: None,
-                    key_version: None,
-                    alg_id: None,
-                    outcome: "DENY",
-                    error_code: Some("BackupFailed".into()),
-                    policy_warning: None,
-                },
-            )
-            .await;
-            return Err(e);
+    let backup = manifest_res.map_err(|error| {
+        match error {
+            StoreError::BackupMetadataUnconfirmed(_) | StoreError::BackupPending(_) => {
+                operation::effect(Effect::Partial)
+            }
+            StoreError::BackupPublicationUnknown(_) => operation::effect(Effect::Unknown),
+            _ => return mutation_store_error(error),
         }
-    };
+        ApiError::internal(error.to_string())
+    })?;
 
     audit_or_fail(
         &svc.audit,
@@ -3713,7 +4163,77 @@ async fn handle_backup(
     .await?;
     Ok(Json(serde_json::json!({
         "trace_id": auth.trace_id,
-        "manifest": manifest,
+        "manifest": backup.manifest,
+        "identity": backup.identity,
+    })))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BackupEvidenceReq {
+    payload_b64: String,
+    signature_b64: String,
+}
+
+async fn handle_backup_evidence(
+    State(state): State<AppState>,
+    Extension(peer): Extension<PeerIdentity>,
+    headers: HeaderMap,
+    ProtectedJson(req): ProtectedJson<BackupEvidenceReq>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    const ACTION: &str = "kms:RecordBackupRecovery";
+    let svc = state.require_unsealed()?;
+    let auth = authorize(&svc, &headers, &peer, ACTION, "*", &BTreeMap::new()).await?;
+    let verifier = state.recovery_verifier.clone().ok_or_else(|| {
+        ApiError::service_unavailable("backup recovery verifier is not configured")
+    })?;
+    let invalid = |_| ApiError::bad_request("invalid backup recovery evidence");
+    let payload = B64.decode(req.payload_b64).map_err(invalid)?;
+    let signature = B64.decode(req.signature_b64).map_err(invalid)?;
+    let decoded = RecoveryEvidence::decode(&payload)
+        .map_err(|_| ApiError::bad_request("invalid backup recovery evidence"))?;
+    let resource = decoded.receipt.backup.archive_sha384;
+    audit_attempt(&svc, &auth, &peer, ACTION, &resource).await?;
+    operation::effect(Effect::Unknown);
+    let store = svc.store.clone();
+    let recorded = tokio::task::spawn_blocking(move || {
+        store.record_recovery_evidence(&verifier, &payload, &signature)
+    })
+    .await
+    .map_err(|_| ApiError::internal("recovery evidence worker stopped"))?;
+    let evidence = recorded.map_err(|error| match error {
+        StoreError::InvalidRecoveryEvidence => {
+            operation::effect(Effect::NotApplied);
+            ApiError::bad_request(error.to_string())
+        }
+        StoreError::BackupEvidenceMismatch | StoreError::BackupEvidenceRecorded => {
+            operation::effect(Effect::NotApplied);
+            ApiError::conflict(error.to_string())
+        }
+        _ => mutation_store_error(error),
+    })?;
+    audit_or_fail(
+        &svc.audit,
+        AuditParams {
+            trace_id: &auth.trace_id,
+            user: &auth.principal,
+            peer: &peer,
+            action: ACTION,
+            resource: &resource,
+            key_uuid: None,
+            key_version: None,
+            alg_id: None,
+            outcome: "ALLOW",
+            error_code: None,
+            policy_warning: None,
+        },
+    )
+    .await?;
+    Ok(Json(serde_json::json!({
+        "trace_id": auth.trace_id,
+        "identity": evidence.receipt.backup,
+        "restore_id": evidence.receipt.restore_id,
+        "verified_at_unix": evidence.verified_at_unix,
     })))
 }
 
@@ -3768,7 +4288,7 @@ async fn handle_apply_policy(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<ApplyPolicyReq>,
+    ProtectedJson(req): ProtectedJson<ApplyPolicyReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let auth = authorize(
@@ -3793,43 +4313,21 @@ async fn handle_apply_policy(
     validate_policy_set(&docs)
         .map_err(|e| ApiError::bad_request(format!("policy set invalid: {e}")))?;
 
-    // Fail-closed pre-commit intent audit before mutating persisted policies.
-    audit_or_fail(
-        &svc.audit,
-        AuditParams {
-            trace_id: &auth.trace_id,
-            user: &auth.principal,
-            peer: &peer,
-            action: "kms:PutPolicy",
-            resource: "*",
-            key_uuid: None,
-            key_version: None,
-            alg_id: None,
-            outcome: "ATTEMPT",
-            error_code: None,
-            policy_warning: None,
-        },
-    )
-    .await?;
+    audit_attempt(&svc, &auth, &peer, "kms:PutPolicy", "*").await?;
 
     let _policy_guard = state.policy_write_lock.lock().await;
+    operation::effect(Effect::Unknown);
     let store = svc.store.clone();
     let entries: Vec<(String, String)> = parsed.into_iter().map(|(d, raw)| (d.name, raw)).collect();
     tokio::task::spawn_blocking(move || {
-        let mut wtxn = store
-            .db()
-            .begin_write()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        wtxn.set_durability(Durability::Immediate)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut wtxn = store.db().begin_write()?;
+        wtxn.set_durability(Durability::Immediate)?;
         let mut delta = [0u8; 48];
         {
-            let mut tbl = wtxn
-                .open_table(T_POLICIES)
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let mut tbl = wtxn.open_table(T_POLICIES)?;
             let mut existing = Vec::new();
-            for item in tbl.iter().map_err(|e| ApiError::internal(e.to_string()))? {
-                let (k, v) = item.map_err(|e| ApiError::internal(e.to_string()))?;
+            for item in tbl.iter()? {
+                let (k, v) = item?;
                 xor_digest_into(
                     &mut delta,
                     &store.row_mac("policies", k.value().as_bytes(), v.value()),
@@ -3837,29 +4335,25 @@ async fn handle_apply_policy(
                 existing.push(k.value().to_string());
             }
             for k in existing {
-                tbl.remove(k.as_str())
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                tbl.remove(k.as_str())?;
             }
             for (name, raw) in &entries {
-                let blob = store
-                    .seal_value("policies", name.as_bytes(), raw.as_bytes())
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
-                tbl.insert(name.as_str(), blob.as_slice())
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                let blob = store.seal_value("policies", name.as_bytes(), raw.as_bytes())?;
+                tbl.insert(name.as_str(), blob.as_slice())?;
                 xor_digest_into(
                     &mut delta,
                     &store.row_mac("policies", name.as_bytes(), &blob),
                 );
             }
         }
-        store
-            .commit_managed_policies(wtxn, delta)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        Ok::<_, ApiError>(())
+        store.commit_managed_policies(wtxn, delta)?;
+        Ok::<_, StoreError>(())
     })
     .await
-    .map_err(|_| ApiError::internal("worker panicked"))??;
+    .map_err(|_| ApiError::internal("worker panicked"))?
+    .map_err(mutation_store_error)?;
 
+    operation::effect(Effect::Partial);
     {
         let mut guard = svc
             .policies
@@ -3939,7 +4433,7 @@ async fn handle_set_pqc_preset(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-    Json(req): Json<SetPqcPresetReq>,
+    ProtectedJson(req): ProtectedJson<SetPqcPresetReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
     let auth = authorize(
@@ -3955,31 +4449,15 @@ async fn handle_set_pqc_preset(
         .ok()
         .and_then(|v| v.as_str().map(ToString::to_string))
         .ok_or_else(|| ApiError::internal("failed to serialize preset"))?;
-    // Fail-closed pre-commit intent audit before persisting preset change.
-    audit_or_fail(
-        &svc.audit,
-        AuditParams {
-            trace_id: &auth.trace_id,
-            user: &auth.principal,
-            peer: &peer,
-            action: "kms:SetPqcPreset",
-            resource: &preset_str,
-            key_uuid: None,
-            key_version: None,
-            alg_id: None,
-            outcome: "ATTEMPT",
-            error_code: None,
-            policy_warning: None,
-        },
-    )
-    .await?;
+    audit_attempt(&svc, &auth, &peer, "kms:SetPqcPreset", &preset_str).await?;
     let _preset_guard = state.preset_write_lock.lock().await;
     let store = svc.store.clone();
     let ps = preset_str.clone();
+    operation::effect(Effect::Unknown);
     tokio::task::spawn_blocking(move || store.put_meta(META_PQC_PRESET, ps.as_bytes()))
         .await
         .map_err(|_| ApiError::internal("worker panicked"))?
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(mutation_store_error)?;
     svc.keys.set_pqc_preset(req.pqc_preset);
     audit_or_fail(
         &svc.audit,
@@ -4101,49 +4579,37 @@ async fn handle_kv_put(
     // Authenticate & authorize BEFORE validating path syntax (avoid unauth probing).
     let auth = authorize(&svc, &headers, &peer, "kms:KvPut", &path, &BTreeMap::new()).await?;
     kms_policy::validate_resource_path(&path).map_err(|e| ApiError::bad_request(e.to_string()))?;
-    let secret = Zeroizing::new(body.to_vec());
     audit_attempt(&svc, &auth, &peer, "kms:KvPut", &path).await?;
+    operation::effect(Effect::Unknown);
     let store = svc.store.clone();
     let path_c = path.clone();
     let new_ver = tokio::task::spawn_blocking(move || {
-        let mut wtxn = store
-            .db()
-            .begin_write()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        wtxn.set_durability(Durability::Immediate)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut wtxn = store.db().begin_write()?;
+        wtxn.set_durability(Durability::Immediate)?;
         let mut delta = [0u8; 48];
         let ver = {
-            let mut t = wtxn
-                .open_table(T_KV_SECRETS)
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let mut t = wtxn.open_table(T_KV_SECRETS)?;
             // PERF-07: O(log N) latest-version lookup via DoubleEndedIterator.
             let max_ver = t
-                .range((path_c.as_str(), 0u32)..=(path_c.as_str(), u32::MAX))
-                .map_err(|e| ApiError::internal(e.to_string()))?
+                .range((path_c.as_str(), 0u32)..=(path_c.as_str(), u32::MAX))?
                 .next_back()
-                .transpose()
-                .map_err(|e| ApiError::internal(e.to_string()))?
+                .transpose()?
                 .map_or(0u32, |(k, _)| k.value().1);
             let next_ver = max_ver
                 .checked_add(1)
-                .ok_or_else(|| ApiError::conflict("kv version overflow"))?;
+                .ok_or_else(|| StoreError::Io(std::io::Error::other("kv version overflow")))?;
             let enc_key = kms_store::encode_kv_key(&path_c, next_ver);
-            let blob = store
-                .seal_value("kv_secrets", &enc_key, secret.as_slice())
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-            t.insert((path_c.as_str(), next_ver), blob.as_slice())
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let blob = store.seal_value("kv_secrets", &enc_key, &body)?;
+            t.insert((path_c.as_str(), next_ver), blob.as_slice())?;
             xor_digest_into(&mut delta, &store.row_mac("kv_secrets", &enc_key, &blob));
             next_ver
         };
-        store
-            .commit_write_txn(wtxn, Some(delta))
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        Ok::<_, ApiError>(ver)
+        store.commit_write_txn(wtxn, Some(delta))?;
+        Ok::<_, StoreError>(ver)
     })
     .await
-    .map_err(|_| ApiError::internal("worker panicked"))??;
+    .map_err(|_| ApiError::internal("worker panicked"))?
+    .map_err(mutation_store_error)?;
 
     audit_or_fail(
         &svc.audit,
@@ -4175,7 +4641,7 @@ async fn handle_kv_get(
     headers: HeaderMap,
     Path(path): Path<String>,
     Query(q): Query<KvGetQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let auth = authorize(&svc, &headers, &peer, "kms:KvGet", &path, &BTreeMap::new()).await?;
     let store = svc.store.clone();
@@ -4240,13 +4706,12 @@ async fn handle_kv_get(
         },
     )
     .await?;
-    let val_b64 = Zeroizing::new(B64.encode(pt.as_slice()));
-    Ok(Json(serde_json::json!({
-        "trace_id": auth.trace_id,
-        "path": path,
-        "version": ver,
-        "value_b64": val_b64.as_str(),
-    })))
+    secret_response(&KvReply {
+        trace_id: &auth.trace_id,
+        path: &path,
+        version: ver,
+        value_b64: Base64Ref(pt.as_slice()),
+    })
 }
 
 async fn handle_kv_delete(
@@ -4266,49 +4731,36 @@ async fn handle_kv_delete(
     )
     .await?;
     audit_attempt(&svc, &auth, &peer, "kms:KvDelete", &path).await?;
+    operation::effect(Effect::Unknown);
     let store = svc.store.clone();
     let path_c = path.clone();
     let deleted = tokio::task::spawn_blocking(move || {
-        let mut wtxn = store
-            .db()
-            .begin_write()
-            .map_err(|e| ApiError::internal(e.to_string()))?;
-        wtxn.set_durability(Durability::Immediate)
-            .map_err(|e| ApiError::internal(e.to_string()))?;
+        let mut wtxn = store.db().begin_write()?;
+        wtxn.set_durability(Durability::Immediate)?;
         let mut delta = [0u8; 48];
         let count = {
-            let mut t = wtxn
-                .open_table(T_KV_SECRETS)
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            let mut t = wtxn.open_table(T_KV_SECRETS)?;
             let mut vers = Vec::new();
-            for item in t
-                .range((path_c.as_str(), 0u32)..=(path_c.as_str(), u32::MAX))
-                .map_err(|e| ApiError::internal(e.to_string()))?
-            {
-                let (k, v) = item.map_err(|e| ApiError::internal(e.to_string()))?;
+            for item in t.range((path_c.as_str(), 0u32)..=(path_c.as_str(), u32::MAX))? {
+                let (k, v) = item?;
                 let ver = k.value().1;
                 let ek = kms_store::encode_kv_key(&path_c, ver);
                 xor_digest_into(&mut delta, &store.row_mac("kv_secrets", &ek, v.value()));
                 vers.push(ver);
             }
             for v in &vers {
-                t.remove((path_c.as_str(), *v))
-                    .map_err(|e| ApiError::internal(e.to_string()))?;
+                t.remove((path_c.as_str(), *v))?;
             }
             vers.len()
         };
         if count > 0 {
-            store
-                .commit_write_txn(wtxn, Some(delta))
-                .map_err(|e| ApiError::internal(e.to_string()))?;
-        } else {
-            wtxn.commit()
-                .map_err(|e| ApiError::internal(e.to_string()))?;
+            store.commit_write_txn(wtxn, Some(delta))?;
         }
-        Ok::<_, ApiError>(count)
+        Ok::<_, StoreError>(count)
     })
     .await
-    .map_err(|_| ApiError::internal("worker panicked"))??;
+    .map_err(|_| ApiError::internal("worker panicked"))?
+    .map_err(mutation_store_error)?;
 
     audit_or_fail(
         &svc.audit,
@@ -4332,4 +4784,40 @@ async fn handle_kv_delete(
         "path": path,
         "deleted_versions": deleted,
     })))
+}
+
+#[cfg(test)]
+mod step_up_target_tests {
+    use super::valid_step_up_target;
+
+    #[test]
+    fn step_up_accepts_exact_global_actions_only() {
+        for action in [
+            "kms:Metrics",
+            "kms:Seal",
+            "kms:ListLeases",
+            "kms:RevokeLease",
+            "kms:Backup",
+            "kms:RecordBackupRecovery",
+            "kms:GetPolicy",
+            "kms:PutPolicy",
+            "kms:GetPqcPreset",
+            "kms:SetPqcPreset",
+        ] {
+            assert!(valid_step_up_target(action, "*"));
+            assert!(!valid_step_up_target(action, "prod/key"));
+        }
+        for action in [
+            "kms:Unseal",
+            "kms:ListKeys",
+            "kms:KvList",
+            "kms:*",
+            "kms:Sign",
+        ] {
+            assert!(!valid_step_up_target(action, "*"));
+        }
+        assert!(valid_step_up_target("kms:Sign", "prod/key"));
+        assert!(!valid_step_up_target("kms:Sign", "prod/*"));
+        assert!(!valid_step_up_target("kms:*", "prod/key"));
+    }
 }

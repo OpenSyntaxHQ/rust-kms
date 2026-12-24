@@ -88,14 +88,14 @@ fn mac_input_with_ciphertext(aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, S
 ///
 /// Automatically refuses to operate whenever `feature = "fips"` or runtime FIPS mode is active.
 #[derive(Clone)]
-pub struct Argon2idSealProvider {
-    passphrase: Zeroizing<Vec<u8>>,
+pub struct Argon2idSealProvider<'a> {
+    passphrase: &'a [u8],
     m_cost_kib: u32,
     t_cost: u32,
     p_cost: u32,
 }
 
-impl std::fmt::Debug for Argon2idSealProvider {
+impl std::fmt::Debug for Argon2idSealProvider<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Argon2idSealProvider")
             .field("passphrase", &"[REDACTED]")
@@ -106,8 +106,8 @@ impl std::fmt::Debug for Argon2idSealProvider {
     }
 }
 
-impl Argon2idSealProvider {
-    pub fn new(passphrase: Vec<u8>) -> Result<Self, SealError> {
+impl<'a> Argon2idSealProvider<'a> {
+    pub fn new(passphrase: &'a [u8]) -> Result<Self, SealError> {
         if cfg!(feature = "fips") || kms_core::is_fips_mode() {
             return Err(SealError::ForbiddenInFips(PROVIDER_ARGON2ID_V1));
         }
@@ -116,7 +116,7 @@ impl Argon2idSealProvider {
         }
         validate_argon2_bounds(ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
         Ok(Self {
-            passphrase: Zeroizing::new(passphrase),
+            passphrase,
             m_cost_kib: ARGON2_M_COST_KIB,
             t_cost: ARGON2_T_COST,
             p_cost: ARGON2_P_COST,
@@ -126,7 +126,7 @@ impl Argon2idSealProvider {
     /// Creates a minimum-compliant test-only instance for faster unit testing while still
     /// enforcing the exact production parameter bounds.
     #[cfg(test)]
-    pub fn new_for_test(passphrase: Vec<u8>) -> Result<Self, SealError> {
+    pub fn new_for_test(passphrase: &'a [u8]) -> Result<Self, SealError> {
         if cfg!(feature = "fips") || kms_core::is_fips_mode() {
             return Err(SealError::ForbiddenInFips(PROVIDER_ARGON2ID_V1));
         }
@@ -135,7 +135,7 @@ impl Argon2idSealProvider {
         }
         validate_argon2_bounds(ARGON2_MIN_M_COST_KIB, ARGON2_MIN_T_COST, ARGON2_MIN_P_COST)?;
         Ok(Self {
-            passphrase: Zeroizing::new(passphrase),
+            passphrase,
             m_cost_kib: ARGON2_MIN_M_COST_KIB,
             t_cost: ARGON2_MIN_T_COST,
             p_cost: ARGON2_MIN_P_COST,
@@ -160,7 +160,7 @@ impl Argon2idSealProvider {
     }
 }
 
-impl SealProvider for Argon2idSealProvider {
+impl SealProvider for Argon2idSealProvider<'_> {
     fn provider_id(&self) -> &'static str {
         PROVIDER_ARGON2ID_V1
     }
@@ -191,7 +191,7 @@ impl SealProvider for Argon2idSealProvider {
         };
         let meta_bytes = serde_json::to_vec(&meta)?;
         let base_kek = Self::derive_base_kek(
-            self.passphrase.as_slice(),
+            self.passphrase,
             &salt,
             meta.m_cost_kib,
             meta.t_cost,
@@ -290,12 +290,12 @@ impl SealProvider for Argon2idSealProvider {
 /// FIPS-approved passphrase sealing provider using `PBKDF2-HMAC-SHA-384`
 /// (`600_000..=5_000_000` iterations).
 #[derive(Clone)]
-pub struct Pbkdf2SealProvider {
-    passphrase: Zeroizing<Vec<u8>>,
+pub struct Pbkdf2SealProvider<'a> {
+    passphrase: &'a [u8],
     iterations: u32,
 }
 
-impl std::fmt::Debug for Pbkdf2SealProvider {
+impl std::fmt::Debug for Pbkdf2SealProvider<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Pbkdf2SealProvider")
             .field("passphrase", &"[REDACTED]")
@@ -304,20 +304,20 @@ impl std::fmt::Debug for Pbkdf2SealProvider {
     }
 }
 
-impl Pbkdf2SealProvider {
-    pub fn new(passphrase: Vec<u8>, iterations: u32) -> Result<Self, SealError> {
+impl<'a> Pbkdf2SealProvider<'a> {
+    pub fn new(passphrase: &'a [u8], iterations: u32) -> Result<Self, SealError> {
         if passphrase.is_empty() {
             return Err(SealError::InvalidPassphrase);
         }
         validate_pbkdf2_bounds(iterations)?;
         Ok(Self {
-            passphrase: Zeroizing::new(passphrase),
+            passphrase,
             iterations,
         })
     }
 }
 
-impl SealProvider for Pbkdf2SealProvider {
+impl SealProvider for Pbkdf2SealProvider<'_> {
     fn provider_id(&self) -> &'static str {
         PROVIDER_PBKDF2_V1
     }
@@ -341,8 +341,7 @@ impl SealProvider for Pbkdf2SealProvider {
             nonce,
         };
         let meta_bytes = serde_json::to_vec(&meta)?;
-        let base_kek =
-            pbkdf2_hmac_sha384_locked(self.passphrase.as_slice(), &salt, self.iterations)?;
+        let base_kek = pbkdf2_hmac_sha384_locked(self.passphrase, &salt, self.iterations)?;
         let kek_wrap = hkdf_sha384_locked::<32>(
             base_kek.as_bytes(),
             instance_uuid.as_bytes(),

@@ -38,16 +38,12 @@ mod tests {
         assert_eq!(shares.len(), 5);
 
         // Any 3 distinct shares reconstruct exact MEK
-        let subset = vec![
-            shares[0].to_string(),
-            shares[2].to_string(),
-            shares[4].to_string(),
-        ];
+        let subset = [shares[0].as_str(), shares[2].as_str(), shares[4].as_str()];
         let got = provider.unseal_mek(&sealed, UnsealInput::ShamirShares(&subset))?;
         assert_eq!(got.as_bytes(), mek.as_bytes());
 
         // Fewer than threshold fails
-        let too_few = vec![shares[0].to_string(), shares[1].to_string()];
+        let too_few = [shares[0].as_str(), shares[1].as_str()];
         assert!(
             provider
                 .unseal_mek(&sealed, UnsealInput::ShamirShares(&too_few))
@@ -55,11 +51,7 @@ mod tests {
         );
 
         // Duplicate share fails
-        let dup = vec![
-            shares[0].to_string(),
-            shares[0].to_string(),
-            shares[1].to_string(),
-        ];
+        let dup = [shares[0].as_str(), shares[0].as_str(), shares[1].as_str()];
         assert!(
             provider
                 .unseal_mek(&sealed, UnsealInput::ShamirShares(&dup))
@@ -70,7 +62,7 @@ mod tests {
         let mut bad = shares[0].to_string();
         let last = bad.pop().ok_or("empty share")?;
         bad.push(if last == 'A' { 'B' } else { 'A' });
-        let with_bad = vec![bad, shares[1].to_string(), shares[2].to_string()];
+        let with_bad = [bad.as_str(), shares[1].as_str(), shares[2].as_str()];
         assert!(
             provider
                 .unseal_mek(&sealed, UnsealInput::ShamirShares(&with_bad))
@@ -89,11 +81,12 @@ mod tests {
         let s3_raw = URL_SAFE_NO_PAD.decode(shares[3].trim_start_matches("rkms1."))?;
         let mut bad_extra = s3_raw.clone();
         bad_extra[25] ^= 0x01;
-        let with_inconsistent_extra = vec![
-            shares[0].to_string(),
-            shares[1].to_string(),
-            shares[2].to_string(),
-            rebuild_share(bad_extra),
+        let inconsistent = rebuild_share(bad_extra);
+        let with_inconsistent_extra = [
+            shares[0].as_str(),
+            shares[1].as_str(),
+            shares[2].as_str(),
+            inconsistent.as_str(),
         ];
         assert!(
             provider
@@ -138,12 +131,12 @@ mod tests {
 
         // Empty passphrase rejected at construction and unseal
         assert!(matches!(
-            Pbkdf2SealProvider::new(Vec::new(), PBKDF2_MIN_ITERATIONS),
+            Pbkdf2SealProvider::new(b"", PBKDF2_MIN_ITERATIONS),
             Err(SealError::InvalidPassphrase)
         ));
-        assert!(Pbkdf2SealProvider::new(b"pw".to_vec(), u32::MAX).is_err());
+        assert!(Pbkdf2SealProvider::new(b"pw", u32::MAX).is_err());
 
-        let pbkdf2 = Pbkdf2SealProvider::new(b"strong-pass".to_vec(), PBKDF2_MIN_ITERATIONS)?;
+        let pbkdf2 = Pbkdf2SealProvider::new(b"strong-pass", PBKDF2_MIN_ITERATIONS)?;
         let sealed = pbkdf2.seal_mek(uuid, &mek)?;
         assert!(matches!(
             pbkdf2.unseal_mek(&sealed, UnsealInput::Passphrase(b"")),
@@ -173,10 +166,10 @@ mod tests {
 
         if !(cfg!(feature = "fips") || kms_core::is_fips_mode()) {
             assert!(matches!(
-                Argon2idSealProvider::new_for_test(Vec::new()),
+                Argon2idSealProvider::new_for_test(b""),
                 Err(SealError::InvalidPassphrase)
             ));
-            let argon = Argon2idSealProvider::new_for_test(b"argon-pw".to_vec())?;
+            let argon = Argon2idSealProvider::new_for_test(b"argon-pw")?;
             let a_sealed = argon.seal_mek(uuid, &mek)?;
             for (field, val) in [
                 ("m_cost_kib", u32::MAX),
@@ -214,10 +207,8 @@ mod tests {
     fn pbkdf2_and_argon2id_respect_fips_boundary() -> Result<(), Box<dyn std::error::Error>> {
         let uuid = Uuid::new_v4();
         let mek = random_locked::<32>(true)?;
-        let pbkdf2 = Pbkdf2SealProvider::new(
-            b"correct horse battery staple".to_vec(),
-            PBKDF2_MIN_ITERATIONS,
-        )?;
+        let pbkdf2 =
+            Pbkdf2SealProvider::new(b"correct horse battery staple", PBKDF2_MIN_ITERATIONS)?;
         let sealed = pbkdf2.seal_mek(uuid, &mek)?;
         let unsealed = pbkdf2.unseal_mek(
             &sealed,
@@ -232,11 +223,11 @@ mod tests {
 
         if cfg!(feature = "fips") || kms_core::is_fips_mode() {
             assert!(matches!(
-                Argon2idSealProvider::new_for_test(b"pw".to_vec()),
+                Argon2idSealProvider::new_for_test(b"pw"),
                 Err(SealError::ForbiddenInFips(_))
             ));
         } else {
-            let argon = Argon2idSealProvider::new_for_test(b"pw".to_vec())?;
+            let argon = Argon2idSealProvider::new_for_test(b"pw")?;
             let a_sealed = argon.seal_mek(uuid, &mek)?;
             let a_unsealed = argon.unseal_mek(&a_sealed, UnsealInput::Passphrase(b"pw"))?;
             assert_eq!(mek.as_bytes(), a_unsealed.as_bytes());

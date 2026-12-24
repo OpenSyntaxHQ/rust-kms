@@ -31,12 +31,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn trace_reconciliation_checks_chain_and_rejects_duplicate_evidence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let audit_dir = dir.path().join("audit");
+        let instance = Uuid::new_v4();
+        let key = [42; 48];
+        let trace = Uuid::new_v4().to_string();
+        let writer =
+            AuditWriter::open_with_hmac_key(audit_dir.clone(), instance, 1024 * 1024, &key)?;
+        let event = |outcome: &str| AuditEventInput {
+            trace_id: trace.clone(),
+            user: "alice".into(),
+            peer: "synthetic:peer".into(),
+            action: "kms:RotateKey".into(),
+            resource: "test/key".into(),
+            key_uuid: None,
+            key_version: Some(2),
+            alg_id: None,
+            outcome: outcome.into(),
+            error_code: None,
+            policy_warning: None,
+        };
+        let lookup = || {
+            verify::reconcile_trace(
+                &audit_dir,
+                instance,
+                Some(&key),
+                None,
+                None,
+                verify::TraceQuery {
+                    trace_id: &trace,
+                    principal: "alice",
+                    peer: "synthetic:peer",
+                    action: "kms:RotateKey",
+                    resource: "test/key",
+                },
+            )
+        };
+        writer.append(event("ATTEMPT")).await?;
+        assert_eq!(lookup()?.status, "inconclusive");
+        writer.append(event("APPLIED")).await?;
+        let result = lookup()?;
+        assert_eq!(result.status, "applied");
+        assert_eq!(result.key_version, Some(2));
+        writer.append(event("APPLIED")).await?;
+        assert_eq!(lookup()?.status, "inconclusive");
+        drop(writer);
+        let file = audit_dir.join("audit-00000001.ndjson");
+        let content = std::fs::read_to_string(&file)?.replacen("alice", "other", 1);
+        std::fs::write(file, content)?;
+        assert!(lookup().is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn audit_chain_three_segments_tamper_matrix() -> Result<(), Box<dyn std::error::Error>> {
         let base = tempdir()?;
         let dir = base.path().join("audit");
         let uuid = Uuid::new_v4();
         let hmac_key = [0x42u8; 48];
-        let writer = AuditWriter::open_with_hmac_key(dir.clone(), uuid, 1024, hmac_key)?;
+        let writer = AuditWriter::open_with_hmac_key(dir.clone(), uuid, 1024, &hmac_key)?;
 
         // Duplicate writer lock must fail closed
         assert!(matches!(

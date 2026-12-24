@@ -4,8 +4,8 @@ use std::path::Path;
 use kms_core::{
     AEAD_NONCE_LEN, AlgId, DerivedSubkeys, EncryptionContext, KmsEnvelopeV1, StoredKemSecret,
     StoredSigningSecret, aes256_gcm_open_raw, aes256_gcm_seal_raw, ct_eq, fill_random,
-    hkdf_sha384_locked, hpke_open_secret, hpke_seal_to_public, random_locked, sha384, sign_message,
-    verify_signature,
+    hkdf_sha384_locked, hpke_open_secret, hpke_seal_to_public, random_locked, sha384,
+    sha384_reader, sign_message, verify_signature,
 };
 use redb::{
     Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, Value,
@@ -14,9 +14,10 @@ use redb::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::BackupIdentity;
 use crate::schema::{
-    META_LAST_CREATED_BACKUP, META_LAST_VERIFIED_BACKUP, SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS,
-    T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_USAGE_INDEX, T_USED_NONCES,
+    SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES,
+    T_USAGE_INDEX, T_USED_NONCES,
 };
 use crate::store::{KmsStore, StoreError};
 
@@ -56,6 +57,27 @@ pub struct BackupManifest {
     pub hkdf_salt_hex: Option<String>,
     /// True when keyed HMAC-SHA-384 audit checkpoints were active at backup time.
     pub audit_hmac_enabled: bool,
+}
+
+impl BackupManifest {
+    fn identity(&self, digest: [u8; 48]) -> Result<BackupIdentity, StoreError> {
+        let mut tip = [0; 48];
+        hex::decode_to_slice(&self.audit_tip_hash, &mut tip)
+            .map_err(|_| StoreError::InvalidRecoveryEvidence)?;
+        Ok(BackupIdentity {
+            instance_uuid: self.instance_uuid,
+            archive_sha384: hex::encode(digest),
+            created_at_unix: self.created_at_unix,
+            audit_seq: self.audit_seq,
+            audit_tip_hash: hex::encode(tip),
+        })
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CreatedBackup {
+    pub manifest: BackupManifest,
+    pub identity: BackupIdentity,
 }
 
 type HeaderSignFn<'a> = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>, StoreError> + 'a>;
@@ -461,7 +483,11 @@ pub fn create_encrypted_backup_with_options(
     audit_seq: u64,
     audit_tip_hash: String,
     options: BackupOptions<'_>,
-) -> Result<BackupManifest, StoreError> {
+) -> Result<CreatedBackup, StoreError> {
+    let _creation = store
+        .backup_creation
+        .lock()
+        .map_err(|_| StoreError::StateRootMismatch)?;
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -480,12 +506,10 @@ pub fn create_encrypted_backup_with_options(
         kms_os::verify_private_directory(parent)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(output_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(StoreError::Io(std::io::Error::other(
-            "refusing to overwrite symlink backup output path",
-        )));
+    match std::fs::symlink_metadata(output_path) {
+        Ok(_) => return Err(StoreError::AlreadyExists(output_path.display().to_string())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
     let snap_parent = output_path
         .parent()
@@ -610,14 +634,21 @@ pub fn create_encrypted_backup_with_options(
 
     let mut nonce = [0u8; AEAD_NONCE_LEN];
     fill_random(&mut nonce)?;
-    let derived_key = match &cek_opt {
-        Some(cek) => kms_os::LockedBuf::<32>::from_slice_secret_mem(cek.as_bytes())
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?,
+    let derived_key = match cek_opt {
+        Some(cek) => cek,
         None => derive_backup_enc_key(store.subkeys().backup_kek_seed.as_bytes(), &manifest)?,
     };
     let ct = aes256_gcm_seal_raw(derived_key.as_bytes(), &nonce, &header, &db_bytes)?;
     let ct_len = u64::try_from(ct.len())
-        .map_err(|_| StoreError::Io(std::io::Error::other("backup payload too large")))?;
+        .map_err(|_| StoreError::Io(std::io::Error::other("backup payload too large")))?
+        .to_be_bytes();
+    let identity = manifest.identity(sha384_reader(
+        header
+            .as_slice()
+            .chain(nonce.as_slice())
+            .chain(ct_len.as_slice())
+            .chain(ct.as_slice()),
+    )?)?;
 
     let parent = output_path
         .parent()
@@ -644,17 +675,24 @@ pub fn create_encrypted_backup_with_options(
 
         f.write_all(&header)?;
         f.write_all(&nonce)?;
-        f.write_all(&ct_len.to_be_bytes())?;
+        f.write_all(&ct_len)?;
         f.write_all(&ct)?;
         f.sync_all()?;
         drop(f);
         #[cfg(target_os = "windows")]
         kms_os::set_private_path_permissions(&tmp, 0o600)
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        // SEC-17: refuse overwriting an existing backup file atomically via hard_link.
-        std::fs::hard_link(&tmp, output_path)?;
+        // Invalidate previous evidence before any new destination is visible.
+        store.begin_backup(&identity)?;
+        std::fs::hard_link(&tmp, output_path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                StoreError::BackupPending(Box::new(error.into()))
+            } else {
+                StoreError::BackupPublicationUnknown(Box::new(error.into()))
+            }
+        })?;
         let _ = std::fs::remove_file(&tmp);
-        sync_dir(parent)?;
+        sync_dir(parent).map_err(|e| StoreError::BackupPublicationUnknown(Box::new(e)))?;
         Ok(())
     })();
 
@@ -663,8 +701,10 @@ pub fn create_encrypted_backup_with_options(
     }
     write_res?;
 
-    store.put_meta(META_LAST_CREATED_BACKUP, &now.to_be_bytes())?;
-    Ok(manifest)
+    store
+        .publish_backup(&identity)
+        .map_err(|e| StoreError::BackupMetadataUnconfirmed(Box::new(e)))?;
+    Ok(CreatedBackup { manifest, identity })
 }
 
 fn stage_restore_files(
@@ -777,6 +817,9 @@ impl BackupReader {
     pub fn manifest(&self) -> &BackupManifest {
         &self.manifest
     }
+    pub fn identity(&self) -> Result<BackupIdentity, StoreError> {
+        self.manifest.identity(sha384(&self.bytes))
+    }
     pub fn sealed_mek(&self) -> &[u8] {
         &self.sealed
     }
@@ -837,17 +880,12 @@ impl BackupReader {
         );
         let staging = op.stage();
         self.stage(unlock, &staging)?;
-        let store = KmsStore::open_restored(
+        KmsStore::open_restored(
             &staging.join("state.redb"),
             keys,
             self.manifest.instance_uuid,
             op.journal().id,
-        )?;
-        store.put_meta(
-            META_LAST_VERIFIED_BACKUP,
-            &kms_os::unix_now_secs().to_be_bytes(),
-        )?;
-        Ok(store)
+        )
     }
 
     fn begin(&self, dir: &Path) -> Result<crate::install::Install, StoreError> {

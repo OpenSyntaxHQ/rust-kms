@@ -1,5 +1,6 @@
 //! Offline recipient credentials protected by the existing seal and AEAD providers.
 use base64::{Engine, engine::general_purpose::STANDARD};
+use kms_core::serde_zeroizing::SecretBuffer;
 use kms_core::{
     AlgId, EncryptionContext, KmsEnvelopeV1, StoredKemSecret, check_kem_consistency,
     open_direct_envelope, random_locked, seal_direct_envelope, sha384,
@@ -46,12 +47,11 @@ pub(super) fn save(
     let pair_public = secret.public_key_bytes();
     let wrapping = random_locked::<32>(true)?;
     let id = Uuid::new_v4();
-    let pass = Zeroizing::new(pass.as_bytes().to_vec());
+    let pass = pass.as_bytes();
     let seal = if kms_core::is_fips_mode() {
-        Pbkdf2SealProvider::new(pass.to_vec(), kms_seal::PBKDF2_MIN_ITERATIONS)?
-            .seal_mek(id, &wrapping)?
+        Pbkdf2SealProvider::new(pass, kms_seal::PBKDF2_MIN_ITERATIONS)?.seal_mek(id, &wrapping)?
     } else {
-        Argon2idSealProvider::new(pass.to_vec())?.seal_mek(id, &wrapping)?
+        Argon2idSealProvider::new(pass)?.seal_mek(id, &wrapping)?
     };
     let mut file = RecipientFile {
         version: VERSION,
@@ -60,12 +60,13 @@ pub(super) fn save(
         seal,
         envelope: String::new(),
     };
-    let secret_json = Zeroizing::new(serde_json::to_vec(secret)?);
+    let mut secret_json = SecretBuffer::new(MAX_FILE as usize);
+    serde_json::to_writer(&mut secret_json, secret)?;
     let envelope = seal_direct_envelope(
         wrapping.as_bytes(),
         id,
         VERSION,
-        &secret_json,
+        secret_json.as_ref(),
         &file.context(),
     )?;
     file.envelope = STANDARD.encode(envelope.encode()?);

@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 use crate::event::{
     AuditEventInput, AuditRecord, SERVER_AUDIT_PRINCIPAL, canonical_event_json, compute_entry_hash,
@@ -110,7 +109,7 @@ impl AuditWriter {
         dir: PathBuf,
         instance_uuid: Uuid,
         max_segment_bytes: u64,
-        audit_hmac_key: [u8; 48],
+        audit_hmac_key: &[u8; 48],
     ) -> Result<Self, AuditError> {
         Self::open_with_options(
             dir,
@@ -127,12 +126,9 @@ impl AuditWriter {
         instance_uuid: Uuid,
         max_segment_bytes: u64,
         daily_rotation: bool,
-        audit_hmac_key: Option<[u8; 48]>,
+        raw_audit_hmac_key: Option<&[u8; 48]>,
     ) -> Result<Self, AuditError> {
-        let raw_audit_hmac_key = audit_hmac_key.map(Zeroizing::new);
-        let audit_hmac_key = raw_audit_hmac_key
-            .as_ref()
-            .map(|k| HmacSha384Key::new(k.as_slice()));
+        let audit_hmac_key = raw_audit_hmac_key.map(|k| HmacSha384Key::new(k.as_slice()));
         if std::fs::symlink_metadata(&dir).is_ok() {
             kms_os::verify_private_dir_mode(&dir, 0o027).map_err(|e| {
                 AuditError::IntegrityViolation {
@@ -161,7 +157,7 @@ impl AuditWriter {
 
         let lock_file = acquire_exclusive_lock(&dir)?;
         let (next_seq, prev_hash, segment_id, need_segment_open) =
-            load_resume_state(&dir, instance_uuid, raw_audit_hmac_key.as_deref())?;
+            load_resume_state(&dir, instance_uuid, raw_audit_hmac_key)?;
         let current_utc_day = utc_day_string(SystemTime::now());
         // Sized to absorb bursts from both local UDS (256) and PQ mTLS (256) listeners.
         let (tx, mut rx) = mpsc::channel::<WriteReq>(1024);

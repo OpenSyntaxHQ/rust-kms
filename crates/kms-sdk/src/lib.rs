@@ -8,11 +8,16 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use bytes::Bytes;
+use http::HeaderValue;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use kms_core::serde_zeroizing::{
+    Base64Ref, MAX_RPC_REQUEST_BYTES, MAX_RPC_RESPONSE_BYTES, SecretBuffer, SecretText,
+};
 use kms_core::{AEAD_NONCE_LEN, aes256_gcm_open_raw, aes256_gcm_seal_raw, fill_random, sha384};
 pub use kms_core::{EncryptionContext, KmsEnvelopeV1};
 use kms_os::LockedBuf;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -23,7 +28,6 @@ pub const DEFAULT_WINDOWS_PIPE: &str = r"\\.\pipe\rust-kms";
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const DEK_CACHE_TTL: Duration = Duration::from_secs(300);
 const DEK_CACHE_MAX_OPS: u64 = 10_000;
 const DEK_CACHE_MAX_ENTRIES: usize = 64;
@@ -41,20 +45,174 @@ type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
 struct Reply {
     trace_id: Uuid,
     status: u16,
-    value: serde_json::Value,
+    body: SecretBuffer,
 }
 
 impl Reply {
+    fn read<T: DeserializeOwned>(&self) -> Result<T, SdkError> {
+        serde_json::from_slice(self.body.as_ref()).map_err(|_| self.decode_error())
+    }
+
+    fn decode_error(&self) -> SdkError {
+        SdkError::OutcomeUnknown {
+            trace_id: self.trace_id,
+            phase: RequestPhase::Decode,
+            status: Some(self.status),
+        }
+    }
+
     fn decode<T>(
         self,
         parse: impl FnOnce(serde_json::Value) -> Result<T, SdkError>,
     ) -> Result<T, SdkError> {
-        parse(self.value).map_err(|_| SdkError::OutcomeUnknown {
-            trace_id: self.trace_id,
-            phase: RequestPhase::Decode,
-            status: Some(self.status),
-        })
+        parse(self.read()?).map_err(|_| self.decode_error())
     }
+}
+
+fn request_body(value: &impl Serialize) -> Result<Bytes, SdkError> {
+    let mut body = SecretBuffer::new(MAX_RPC_REQUEST_BYTES);
+    serde_json::to_writer(&mut body, value)
+        .map_err(|_| SdkError::InvalidInput("could not encode request within body limit".into()))?;
+    Ok(Bytes::from_owner(body))
+}
+
+fn credential_header(token: SecretText) -> Result<HeaderValue, SdkError> {
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(token))
+        .map_err(|_| SdkError::InvalidInput("invalid IPC credential".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn borrowed_credential_header(token: &str) -> Result<HeaderValue, SdkError> {
+    credential_header(Zeroizing::new(token.to_owned()).into())
+}
+
+#[derive(Deserialize)]
+struct LeaseReply {
+    lease_token: SecretText,
+    expires_at_unix: u64,
+}
+
+#[derive(Deserialize)]
+struct StepUpReply {
+    step_up_token: SecretText,
+    expires_at_unix: u64,
+}
+
+#[derive(Deserialize)]
+struct PlaintextReply {
+    #[serde(with = "kms_core::serde_zeroizing")]
+    plaintext_b64: Zeroizing<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+struct DataKeyReply {
+    #[serde(with = "kms_core::serde_zeroizing")]
+    plaintext_dek_b64: Zeroizing<Vec<u8>>,
+    wrapped_dek_b64: String,
+}
+
+#[derive(Deserialize)]
+struct SharedSecretReply {
+    #[serde(with = "kms_core::serde_zeroizing")]
+    shared_secret_b64: Zeroizing<Vec<u8>>,
+}
+
+#[derive(Deserialize)]
+struct EncapsulationReply {
+    #[serde(with = "kms_core::serde_zeroizing")]
+    shared_secret_b64: Zeroizing<Vec<u8>>,
+    kem_ciphertext_b64: String,
+    key_version: u32,
+}
+
+#[derive(Deserialize)]
+struct DerivationReply {
+    #[serde(with = "kms_core::serde_zeroizing")]
+    derived_key_b64: Zeroizing<Vec<u8>>,
+    key_version: u32,
+}
+
+#[derive(Deserialize)]
+struct KvReply {
+    #[serde(with = "kms_core::serde_zeroizing")]
+    value_b64: Zeroizing<Vec<u8>>,
+}
+
+fn fixed_secret(reply: &Reply, bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, SdkError> {
+    let bytes: &[u8; 32] = bytes.try_into().map_err(|_| reply.decode_error())?;
+    let mut out = Zeroizing::new([0; 32]);
+    out.copy_from_slice(bytes);
+    Ok(out)
+}
+
+/// A single-use token returned by an approved step-up request.
+pub struct IssuedStepUp {
+    pub token: Zeroizing<String>,
+    pub trace_id: Uuid,
+    pub expires_at_unix: u64,
+}
+
+impl std::fmt::Debug for IssuedStepUp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IssuedStepUp")
+            .field("token", &"[REDACTED]")
+            .field("trace_id", &self.trace_id)
+            .field("expires_at_unix", &self.expires_at_unix)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MutationState {
+    NotApplied,
+    Applied,
+    Partial,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditState {
+    NotRecorded,
+    Confirmed,
+    Unconfirmed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialState {
+    Unused,
+    Consumed,
+    Unknown,
+}
+
+fn response_outcome(
+    headers: &http::HeaderMap,
+    trace_id: Uuid,
+) -> Option<(MutationState, AuditState, CredentialState)> {
+    let header = |name| headers.get(name)?.to_str().ok();
+    if header("x-kms-trace-id")?.parse::<Uuid>().ok()? != trace_id {
+        return None;
+    }
+    let mutation = match header("x-kms-mutation-state")? {
+        "not_applied" => MutationState::NotApplied,
+        "applied" => MutationState::Applied,
+        "partial" => MutationState::Partial,
+        "unknown" => MutationState::Unknown,
+        _ => return None,
+    };
+    let audit = match header("x-kms-audit-state")? {
+        "not_recorded" => AuditState::NotRecorded,
+        "confirmed" => AuditState::Confirmed,
+        "unconfirmed" => AuditState::Unconfirmed,
+        _ => return None,
+    };
+    let credential = match header("x-kms-credential-state")? {
+        "unused" => CredentialState::Unused,
+        "consumed" => CredentialState::Consumed,
+        "unknown" => CredentialState::Unknown,
+        _ => return None,
+    };
+    Some((mutation, audit, credential))
 }
 
 /// Errors returned by [`KmsClient`].
@@ -69,6 +227,17 @@ pub enum SdkError {
         phase: RequestPhase,
         status: Option<u16>,
     },
+    /// A response with independently classified operation and audit outcomes.
+    #[error(
+        "KMS operation failed (trace {trace_id}, HTTP {status}, mutation {mutation:?}, audit {audit:?}, credential {credential:?})"
+    )]
+    OperationFailed {
+        trace_id: Uuid,
+        status: u16,
+        mutation: MutationState,
+        audit: AuditState,
+        credential: CredentialState,
+    },
     #[error("IPC connection failed: {0}")]
     Io(#[from] std::io::Error),
 
@@ -81,11 +250,12 @@ pub enum SdkError {
     #[error("invalid path or identifier: {0}")]
     InvalidInput(String),
 
-    #[error("KMS returned error status {status}: {body}")]
-    Remote { status: u16, body: String },
-
-    #[error("serialization error: {0}")]
-    Serde(#[from] serde_json::Error),
+    #[error("KMS returned error status {status} (trace {trace_id}): {body}")]
+    Remote {
+        trace_id: Uuid,
+        status: u16,
+        body: String,
+    },
 
     #[error("base64 decode error: {0}")]
     Base64(#[from] base64::DecodeError),
@@ -98,7 +268,7 @@ pub enum SdkError {
 }
 
 struct CachedLease {
-    token: Zeroizing<String>,
+    token: HeaderValue,
     expires_at_unix: u64,
 }
 
@@ -172,39 +342,23 @@ impl KmsClient {
 
     /// Calls `POST /v1/auth/ipc-login` and caches the short-TTL lease handle + expiry in memory.
     pub async fn login(&self) -> Result<(), SdkError> {
-        let val = self
-            .send_raw(
-                "POST",
-                "/v1/auth/ipc-login",
-                None,
-                None,
-                Some(&serde_json::json!({})),
-            )
+        let reply = self
+            .send_unauthenticated("POST", "/v1/auth/ipc-login", Bytes::from_static(b"{}"))
             .await?;
-        val.decode(|val| {
-            let tok = val["lease_token"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing lease_token in login response".into()))?;
-            // PERF-06: fail closed if server omits expiry instead of treating 0 as immortal.
-            let exp = val["expires_at_unix"]
-                .as_u64()
-                .filter(|&e| e > 0)
-                .ok_or_else(|| {
-                    SdkError::Http("missing or zero expires_at_unix in login response".into())
-                })?;
-            let mut guard = self
-                .lease
-                .lock()
-                .map_err(|_| SdkError::Http("lease cache lock poisoned".into()))?;
-            *guard = Some(CachedLease {
-                token: Zeroizing::new(tok.to_string()),
-                expires_at_unix: exp,
-            });
-            Ok(())
-        })
+        let lease: LeaseReply = reply.read()?;
+        if lease.expires_at_unix == 0 {
+            return Err(reply.decode_error());
+        }
+        let token = credential_header(lease.lease_token).map_err(|_| reply.decode_error())?;
+        let mut guard = self.lease.lock().map_err(|_| reply.decode_error())?;
+        *guard = Some(CachedLease {
+            token,
+            expires_at_unix: lease.expires_at_unix,
+        });
+        Ok(())
     }
 
-    fn current_valid_token(&self) -> Result<Option<Zeroizing<String>>, SdkError> {
+    fn current_valid_token(&self) -> Result<Option<HeaderValue>, SdkError> {
         let now = kms_os::unix_now_secs();
         let guard = self
             .lease
@@ -213,14 +367,14 @@ impl KmsClient {
         Ok(guard.as_ref().and_then(|c| {
             // Refresh slightly early (15s skew).
             if c.expires_at_unix > now.saturating_add(15) {
-                Some(Zeroizing::new(c.token.as_str().to_string()))
+                Some(c.token.clone())
             } else {
                 None
             }
         }))
     }
 
-    async fn ensure_token(&self) -> Result<Zeroizing<String>, SdkError> {
+    async fn ensure_token(&self) -> Result<HeaderValue, SdkError> {
         if let Some(t) = self.current_valid_token()? {
             return Ok(t);
         }
@@ -234,9 +388,9 @@ impl KmsClient {
             .ok_or_else(|| SdkError::Http("failed to acquire lease token".into()))
     }
 
-    fn invalidate_token(&self, rejected: &str) {
+    fn invalidate_token(&self, rejected: &HeaderValue) {
         if let Ok(mut guard) = self.lease.lock()
-            && guard.as_ref().is_some_and(|l| l.token.as_str() == rejected)
+            && guard.as_ref().is_some_and(|l| l.token == *rejected)
         {
             *guard = None;
         }
@@ -291,69 +445,48 @@ impl KmsClient {
         &self,
         method: &str,
         path: &str,
-        override_lease: Option<&str>,
         step_up: Option<&str>,
         payload: Option<&serde_json::Value>,
     ) -> Result<Reply, SdkError> {
-        let bytes = payload
-            .map(serde_json::to_vec)
-            .transpose()?
-            .unwrap_or_default();
-        self.authenticated(
-            method,
-            path,
-            override_lease,
-            step_up,
-            bytes.into(),
-            "application/json",
-        )
-        .await
+        let bytes = payload.map(request_body).transpose()?.unwrap_or_default();
+        self.authenticated(method, path, step_up, bytes, "application/json")
+            .await
     }
 
     async fn authenticated(
         &self,
         method: &str,
         path: &str,
-        override_lease: Option<&str>,
         step_up: Option<&str>,
         bytes: Bytes,
         content_type: &'static str,
     ) -> Result<Reply, SdkError> {
         let validated = Self::validate_uri_path(path)?;
+        let step_up = step_up.map(borrowed_credential_header).transpose()?;
         let route = validated.split('?').next().unwrap_or_default();
-        let automatic = override_lease.is_none()
-            && !matches!(route, "/v1/health" | "/v1/auth/ipc-login" | "/v1/unseal");
-        let mut token = if automatic {
-            Some(self.ensure_token().await?)
-        } else {
-            None
-        };
+        let mut token = self.ensure_token().await?;
         let trace_id = Uuid::new_v4();
-        let mut refresh = automatic
-            && step_up.is_none()
+        let mut refresh = step_up.is_none()
             // Only handlers whose sole 401 is authenticate_lease before work.
-            && (matches!(route, "/v1/keys"|"/v1/kv"|"/v1/rotate"|"/v1/key-state"|"/v1/seal"|"/v1/encrypt"|"/v1/decrypt"|"/v1/generate-data-key"|"/v1/re-encrypt"|"/v1/sign"|"/v1/verify"|"/v1/encapsulate"|"/v1/decapsulate"|"/v1/hpke-open"|"/v1/mac"|"/v1/mac/verify"|"/v1/derive-key"|"/v1/leases"|"/v1/lease/revoke"|"/v1/lease/revoke-hash"|"/v1/backup"|"/v1/policy"|"/v1/policy/apply"|"/v1/pqc-preset") || route.starts_with("/v1/keys/") || route.starts_with("/v1/kv/"));
+            && (matches!(route, "/v1/keys"|"/v1/kv"|"/v1/rotate"|"/v1/key-state"|"/v1/seal"|"/v1/encrypt"|"/v1/decrypt"|"/v1/generate-data-key"|"/v1/re-encrypt"|"/v1/sign"|"/v1/verify"|"/v1/encapsulate"|"/v1/decapsulate"|"/v1/hpke-open"|"/v1/mac"|"/v1/mac/verify"|"/v1/derive-key"|"/v1/leases"|"/v1/lease/revoke"|"/v1/lease/revoke-hash"|"/v1/backup"|"/v1/backup/evidence"|"/v1/policy"|"/v1/policy/apply"|"/v1/pqc-preset") || route.starts_with("/v1/keys/") || route.starts_with("/v1/kv/"));
         loop {
-            let lease = token.as_ref().map(|t| t.as_str()).or(override_lease);
             let result = self
                 .dispatch(
                     method,
                     &validated,
-                    lease,
-                    step_up,
+                    Some(&token),
+                    step_up.as_ref(),
                     bytes.clone(),
                     content_type,
                     trace_id,
                 )
                 .await;
             if refresh
-                && matches!(&result,Err(SdkError::Remote{status:401,body}) if body=="Unauthorized")
+                && matches!(&result,Err(SdkError::Remote{status:401,body,..}) if body=="Unauthorized")
             {
                 refresh = false;
-                if let Some(rejected) = lease {
-                    self.invalidate_token(rejected);
-                }
-                token = Some(self.ensure_token().await?);
+                self.invalidate_token(&token);
+                token = self.ensure_token().await?;
             } else {
                 return result;
             }
@@ -364,39 +497,51 @@ impl KmsClient {
         &self,
         path: &str,
         step_up: Option<&str>,
-        payload: &serde_json::Value,
+        payload: &impl Serialize,
     ) -> Result<Reply, SdkError> {
-        self.authed_request("POST", path, None, step_up, Some(payload))
-            .await
+        self.authenticated(
+            "POST",
+            path,
+            step_up,
+            request_body(payload)?,
+            "application/json",
+        )
+        .await
     }
 
-    /// Checks daemon liveness & backup staleness (`GET /v1/health`).
+    /// Returns health, including the structured lifecycle body when the daemon is unavailable.
     pub async fn health(&self) -> Result<serde_json::Value, SdkError> {
-        self.send_raw("GET", "/v1/health", None, None, None)
+        self.send_unauthenticated("GET", "/v1/health", Bytes::new())
             .await
-            .map(|r| r.value)
+            .and_then(|r| r.read())
     }
 
     /// Requests daemon unseal over local IPC (`POST /v1/unseal`).
     pub async fn unseal(
         &self,
-        shamir_shares: Option<Vec<String>>,
-        passphrase: Option<Zeroizing<String>>,
+        shamir_shares: Option<&[&str]>,
+        passphrase: Option<&str>,
         hardware: bool,
     ) -> Result<serde_json::Value, SdkError> {
-        let body = serde_json::json!({
-            "shamir_shares": shamir_shares,
-            "passphrase": passphrase.as_deref(),
-            "hardware": hardware,
-        });
-        self.send_raw("POST", "/v1/unseal", None, None, Some(&body))
+        #[derive(Serialize)]
+        struct UnsealRequest<'a> {
+            shamir_shares: Option<&'a [&'a str]>,
+            passphrase: Option<&'a str>,
+            hardware: bool,
+        }
+        let body = request_body(&UnsealRequest {
+            shamir_shares,
+            passphrase,
+            hardware,
+        })?;
+        self.send_unauthenticated("POST", "/v1/unseal", body)
             .await
-            .map(|r| r.value)
+            .and_then(|r| r.read())
     }
 
     /// Seals the running daemon in memory (`POST /v1/seal`).
-    pub async fn seal(&self) -> Result<serde_json::Value, SdkError> {
-        self.post_json("/v1/seal", None, &serde_json::json!({}))
+    pub async fn seal(&self, step_up: Option<&str>) -> Result<serde_json::Value, SdkError> {
+        self.post_json_with_stepup("/v1/seal", step_up, &serde_json::json!({}))
             .await
     }
 
@@ -411,48 +556,35 @@ impl KmsClient {
         approval_nonce: &str,
         approval_expires_at_unix: u64,
         approval_mac_hex: &str,
-    ) -> Result<Zeroizing<String>, SdkError> {
-        let val = self
+    ) -> Result<IssuedStepUp, SdkError> {
+        #[derive(Serialize)]
+        struct ApprovalRequest<'a> {
+            action: &'a str,
+            resource: &'a str,
+            approver_principal: &'a str,
+            approval_nonce: &'a str,
+            approval_expires_at_unix: u64,
+            approval_mac_hex: &'a str,
+        }
+        let reply = self
             .typed_post(
                 "/v1/auth/step-up",
                 None,
-                &serde_json::json!({
-                    "action": action,
-                    "resource": resource,
-                    "approver_principal": approver_principal,
-                    "approval_nonce": approval_nonce,
-                    "approval_expires_at_unix": approval_expires_at_unix,
-                    "approval_mac_hex": approval_mac_hex,
-                }),
+                &ApprovalRequest {
+                    action,
+                    resource,
+                    approver_principal,
+                    approval_nonce,
+                    approval_expires_at_unix,
+                    approval_mac_hex,
+                },
             )
             .await?;
-        val.decode(|val| {
-            let tok = val["step_up_token"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing step_up_token".into()))?;
-            Ok(Zeroizing::new(tok.to_string()))
-        })
-    }
-
-    /// Calls `POST /v1/auth/step-up` without an approval attestation (fails closed on hardened
-    /// daemons unless an external MFA verifier approves the request).
-    pub async fn issue_step_up(
-        &self,
-        action: &str,
-        resource: &str,
-    ) -> Result<Zeroizing<String>, SdkError> {
-        let val = self
-            .typed_post(
-                "/v1/auth/step-up",
-                None,
-                &serde_json::json!({ "action": action, "resource": resource }),
-            )
-            .await?;
-        val.decode(|val| {
-            let tok = val["step_up_token"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing step_up_token".into()))?;
-            Ok(Zeroizing::new(tok.to_string()))
+        let issued: StepUpReply = reply.read()?;
+        Ok(IssuedStepUp {
+            trace_id: reply.trace_id,
+            token: issued.step_up_token.into_inner(),
+            expires_at_unix: issued.expires_at_unix,
         })
     }
 
@@ -464,7 +596,6 @@ impl KmsClient {
     ) -> Result<serde_json::Value, SdkError> {
         self.post_json(
             "/v1/keys",
-            None,
             &serde_json::json!({ "alias": alias, "alg": alg, "usage": usage }),
         )
         .await
@@ -475,12 +606,12 @@ impl KmsClient {
             Some(s) if !s.is_empty() => format!("/v1/keys?search={}", url_encode_query(s)),
             _ => "/v1/keys".to_string(),
         };
-        self.get_json(&path, None).await
+        self.get_json(&path).await
     }
 
     pub async fn describe_key(&self, key_ref: &str) -> Result<serde_json::Value, SdkError> {
         let p = Self::encode_segment_path(key_ref)?;
-        self.get_json(&format!("/v1/keys/{p}"), None).await
+        self.get_json(&format!("/v1/keys/{p}")).await
     }
 
     pub async fn get_public_key(
@@ -493,12 +624,12 @@ impl KmsClient {
             Some(v) => format!("/v1/keys/{p}/public-key?version={v}"),
             None => format!("/v1/keys/{p}/public-key"),
         };
-        self.get_json(&path, None).await
+        self.get_json(&path).await
     }
 
     pub async fn get_usage(&self, key_ref: &str) -> Result<serde_json::Value, SdkError> {
         let p = Self::encode_segment_path(key_ref)?;
-        self.get_json(&format!("/v1/keys/{p}/usage"), None).await
+        self.get_json(&format!("/v1/keys/{p}/usage")).await
     }
 
     /// Envelope-encrypts a payload via KMS (`POST /v1/encrypt`).
@@ -508,11 +639,17 @@ impl KmsClient {
         plaintext: &[u8],
         ctx: &EncryptionContext,
     ) -> Result<Vec<u8>, SdkError> {
-        let payload = serde_json::json!({
-            "key_ref": key_ref,
-            "plaintext_b64": B64.encode(plaintext),
-            "encryption_context": ctx.0,
-        });
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key_ref: &'a str,
+            plaintext_b64: Base64Ref<'a>,
+            encryption_context: &'a EncryptionContext,
+        }
+        let payload = Request {
+            key_ref,
+            plaintext_b64: Base64Ref(plaintext),
+            encryption_context: ctx,
+        };
         let val = self.typed_post("/v1/encrypt", None, &payload).await?;
         val.decode(|val| {
             let env_b64 = val["envelope_b64"]
@@ -533,12 +670,7 @@ impl KmsClient {
             "encryption_context": ctx.0,
         });
         let val = self.typed_post("/v1/decrypt", None, &payload).await?;
-        val.decode(|val| {
-            let pt_b64 = val["plaintext_b64"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing plaintext_b64".into()))?;
-            Ok(Zeroizing::new(B64.decode(pt_b64)?))
-        })
+        Ok(val.read::<PlaintextReply>()?.plaintext_b64)
     }
 
     /// Re-encrypts an envelope from source key/context to destination key/context (`POST /v1/re-encrypt`).
@@ -582,26 +714,12 @@ impl KmsClient {
         let val = self
             .typed_post("/v1/generate-data-key", None, &payload)
             .await?;
-        val.decode(|val| {
-            let dek_vec = Zeroizing::new(
-                B64.decode(
-                    val["plaintext_dek_b64"]
-                        .as_str()
-                        .ok_or_else(|| SdkError::Http("missing plaintext_dek_b64".into()))?,
-                )?,
-            );
-            let mut dek = Zeroizing::new([0u8; 32]);
-            if dek_vec.len() != 32 {
-                return Err(SdkError::Http("DEK length != 32".into()));
-            }
-            dek.copy_from_slice(dek_vec.as_slice());
-            let wrapped = B64.decode(
-                val["wrapped_dek_b64"]
-                    .as_str()
-                    .ok_or_else(|| SdkError::Http("missing wrapped_dek_b64".into()))?,
-            )?;
-            Ok((dek, wrapped))
-        })
+        let issued: DataKeyReply = val.read()?;
+        let dek = fixed_secret(&val, &issued.plaintext_dek_b64)?;
+        let wrapped = B64
+            .decode(issued.wrapped_dek_b64)
+            .map_err(|_| val.decode_error())?;
+        Ok((dek, wrapped))
     }
 
     /// Encrypts `plaintext` locally using a cached `LockedBuf<32>` DEK (5-min TTL / 10k-op cap)
@@ -704,10 +822,15 @@ impl KmsClient {
         message: &[u8],
         step_up_token: Option<&str>,
     ) -> Result<(Vec<u8>, u32), SdkError> {
-        let payload = serde_json::json!({
-            "key_ref": key_ref,
-            "message_b64": B64.encode(message),
-        });
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key_ref: &'a str,
+            message_b64: Base64Ref<'a>,
+        }
+        let payload = Request {
+            key_ref,
+            message_b64: Base64Ref(message),
+        };
         let val = self.typed_post("/v1/sign", step_up_token, &payload).await?;
         val.decode(|val| {
             let sig = B64.decode(
@@ -730,16 +853,23 @@ impl KmsClient {
         message: &[u8],
         signature: &[u8],
     ) -> Result<bool, SdkError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key_ref: &'a str,
+            key_version: u32,
+            message_b64: Base64Ref<'a>,
+            signature_b64: Base64Ref<'a>,
+        }
         let val = self
             .typed_post(
                 "/v1/verify",
                 None,
-                &serde_json::json!({
-                    "key_ref": key_ref,
-                    "key_version": key_version,
-                    "message_b64": B64.encode(message),
-                    "signature_b64": B64.encode(signature),
-                }),
+                &Request {
+                    key_ref,
+                    key_version,
+                    message_b64: Base64Ref(message),
+                    signature_b64: Base64Ref(signature),
+                },
             )
             .await?;
         val.decode(|val| {
@@ -760,30 +890,12 @@ impl KmsClient {
                 &serde_json::json!({ "key_ref": key_ref }),
             )
             .await?;
-        val.decode(|val| {
-            let ct = B64.decode(
-                val["kem_ciphertext_b64"]
-                    .as_str()
-                    .ok_or_else(|| SdkError::Http("missing kem_ciphertext_b64".into()))?,
-            )?;
-            let ss_vec = Zeroizing::new(
-                B64.decode(
-                    val["shared_secret_b64"]
-                        .as_str()
-                        .ok_or_else(|| SdkError::Http("missing shared_secret_b64".into()))?,
-                )?,
-            );
-            if ss_vec.len() != 32 {
-                return Err(SdkError::Http("shared secret length != 32".into()));
-            }
-            let mut ss = Zeroizing::new([0u8; 32]);
-            ss.copy_from_slice(ss_vec.as_slice());
-            let ver = val["key_version"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| SdkError::Http("missing key_version".into()))?;
-            Ok((ct, ss, ver))
-        })
+        let issued: EncapsulationReply = val.read()?;
+        let secret = fixed_secret(&val, &issued.shared_secret_b64)?;
+        let ciphertext = B64
+            .decode(issued.kem_ciphertext_b64)
+            .map_err(|_| val.decode_error())?;
+        Ok((ciphertext, secret, issued.key_version))
     }
 
     pub async fn decapsulate(
@@ -803,21 +915,8 @@ impl KmsClient {
                 }),
             )
             .await?;
-        val.decode(|val| {
-            let ss_vec = Zeroizing::new(
-                B64.decode(
-                    val["shared_secret_b64"]
-                        .as_str()
-                        .ok_or_else(|| SdkError::Http("missing shared_secret_b64".into()))?,
-                )?,
-            );
-            if ss_vec.len() != 32 {
-                return Err(SdkError::Http("shared secret length != 32".into()));
-            }
-            let mut ss = Zeroizing::new([0u8; 32]);
-            ss.copy_from_slice(ss_vec.as_slice());
-            Ok(ss)
-        })
+        let issued: SharedSecretReply = val.read()?;
+        fixed_secret(&val, &issued.shared_secret_b64)
     }
 
     pub async fn hpke_open(
@@ -826,24 +925,26 @@ impl KmsClient {
         ctx: &EncryptionContext,
         psk: Option<(&[u8], &[u8])>,
     ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            envelope_b64: Base64Ref<'a>,
+            encryption_context: &'a EncryptionContext,
+            psk_b64: Option<Base64Ref<'a>>,
+            psk_id_b64: Option<Base64Ref<'a>>,
+        }
         let val = self
             .typed_post(
                 "/v1/hpke-open",
                 None,
-                &serde_json::json!({
-                    "envelope_b64": B64.encode(envelope),
-                    "encryption_context": ctx.0,
-                    "psk_b64": psk.map(|(p, _)| B64.encode(p)),
-                    "psk_id_b64": psk.map(|(_, id)| B64.encode(id)),
-                }),
+                &Request {
+                    envelope_b64: Base64Ref(envelope),
+                    encryption_context: ctx,
+                    psk_b64: psk.map(|(key, _)| Base64Ref(key)),
+                    psk_id_b64: psk.map(|(_, id)| Base64Ref(id)),
+                },
             )
             .await?;
-        val.decode(|val| {
-            let pt_b64 = val["plaintext_b64"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing plaintext_b64".into()))?;
-            Ok(Zeroizing::new(B64.decode(pt_b64)?))
-        })
+        Ok(val.read::<PlaintextReply>()?.plaintext_b64)
     }
 
     pub async fn mac_generate(
@@ -851,14 +952,19 @@ impl KmsClient {
         key_ref: &str,
         message: &[u8],
     ) -> Result<(Vec<u8>, u32), SdkError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key_ref: &'a str,
+            message_b64: Base64Ref<'a>,
+        }
         let val = self
             .typed_post(
                 "/v1/mac",
                 None,
-                &serde_json::json!({
-                    "key_ref": key_ref,
-                    "message_b64": B64.encode(message),
-                }),
+                &Request {
+                    key_ref,
+                    message_b64: Base64Ref(message),
+                },
             )
             .await?;
         val.decode(|val| {
@@ -882,16 +988,23 @@ impl KmsClient {
         message: &[u8],
         mac: &[u8],
     ) -> Result<bool, SdkError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key_ref: &'a str,
+            key_version: u32,
+            message_b64: Base64Ref<'a>,
+            mac_b64: Base64Ref<'a>,
+        }
         let val = self
             .typed_post(
                 "/v1/mac/verify",
                 None,
-                &serde_json::json!({
-                    "key_ref": key_ref,
-                    "key_version": key_version,
-                    "message_b64": B64.encode(message),
-                    "mac_b64": B64.encode(mac),
-                }),
+                &Request {
+                    key_ref,
+                    key_version,
+                    message_b64: Base64Ref(message),
+                    mac_b64: Base64Ref(mac),
+                },
             )
             .await?;
         val.decode(|val| {
@@ -907,31 +1020,25 @@ impl KmsClient {
         info: &[u8],
         out_len: usize,
     ) -> Result<(Zeroizing<Vec<u8>>, u32), SdkError> {
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key_ref: &'a str,
+            info_b64: Base64Ref<'a>,
+            out_len: usize,
+        }
         let val = self
             .typed_post(
                 "/v1/derive-key",
                 None,
-                &serde_json::json!({
-                    "key_ref": key_ref,
-                    "info_b64": B64.encode(info),
-                    "out_len": out_len,
-                }),
+                &Request {
+                    key_ref,
+                    info_b64: Base64Ref(info),
+                    out_len,
+                },
             )
             .await?;
-        val.decode(|val| {
-            let out = Zeroizing::new(
-                B64.decode(
-                    val["derived_key_b64"]
-                        .as_str()
-                        .ok_or_else(|| SdkError::Http("missing derived_key_b64".into()))?,
-                )?,
-            );
-            let ver = val["key_version"]
-                .as_u64()
-                .and_then(|v| u32::try_from(v).ok())
-                .ok_or_else(|| SdkError::Http("missing key_version".into()))?;
-            Ok((out, ver))
-        })
+        let derived: DerivationReply = val.read()?;
+        Ok((derived.derived_key_b64, derived.key_version))
     }
 
     pub async fn rotate_key(
@@ -941,7 +1048,6 @@ impl KmsClient {
     ) -> Result<serde_json::Value, SdkError> {
         self.post_json(
             "/v1/rotate",
-            None,
             &serde_json::json!({
                 "key_ref": key_ref,
                 "sample_ciphertext_b64": sample_ciphertext.map(|b| B64.encode(b)),
@@ -955,18 +1061,24 @@ impl KmsClient {
         payload: &serde_json::Value,
         step_up_token: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        self.post_json_with_stepup("/v1/key-state", None, step_up_token, payload)
+        self.post_json_with_stepup("/v1/key-state", step_up_token, payload)
             .await
     }
 
-    pub async fn list_leases(&self) -> Result<serde_json::Value, SdkError> {
-        self.get_json("/v1/leases", None).await
+    pub async fn list_leases(&self, step_up: Option<&str>) -> Result<serde_json::Value, SdkError> {
+        self.authed_request("GET", "/v1/leases", step_up, None)
+            .await
+            .and_then(|reply| reply.read())
     }
 
-    pub async fn revoke_lease(&self, principal: &str) -> Result<serde_json::Value, SdkError> {
-        self.post_json(
+    pub async fn revoke_lease(
+        &self,
+        principal: &str,
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        self.post_json_with_stepup(
             "/v1/lease/revoke",
-            None,
+            step_up,
             &serde_json::json!({ "principal": principal }),
         )
         .await
@@ -975,51 +1087,87 @@ impl KmsClient {
     pub async fn revoke_lease_hash(
         &self,
         token_hash_hex: &str,
+        step_up: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        self.post_json(
+        self.post_json_with_stepup(
             "/v1/lease/revoke-hash",
-            None,
+            step_up,
             &serde_json::json!({ "token_hash_hex": token_hash_hex }),
         )
         .await
     }
 
-    pub async fn backup(&self, output_path: &str) -> Result<serde_json::Value, SdkError> {
-        self.post_json(
+    pub async fn backup(
+        &self,
+        output_path: &str,
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        self.post_json_with_stepup(
             "/v1/backup",
-            None,
+            step_up,
             &serde_json::json!({ "output_path": output_path }),
         )
         .await
     }
 
-    pub async fn policy_list(&self) -> Result<serde_json::Value, SdkError> {
-        self.get_json("/v1/policy", None).await
+    pub async fn record_backup_recovery(
+        &self,
+        payload: &[u8],
+        signature: &[u8],
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        self.post_json_with_stepup(
+            "/v1/backup/evidence",
+            step_up,
+            &serde_json::json!({
+                "payload_b64": B64.encode(payload),
+                "signature_b64": B64.encode(signature),
+            }),
+        )
+        .await
+    }
+
+    pub async fn policy_list(&self, step_up: Option<&str>) -> Result<serde_json::Value, SdkError> {
+        self.authed_request("GET", "/v1/policy", step_up, None)
+            .await
+            .and_then(|reply| reply.read())
     }
 
     pub async fn policy_apply(
         &self,
         policies_toml: Vec<String>,
+        step_up: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        self.post_json(
+        self.post_json_with_stepup(
             "/v1/policy/apply",
-            None,
+            step_up,
             &serde_json::json!({ "policies_toml": policies_toml }),
         )
         .await
     }
 
-    pub async fn get_pqc_preset(&self) -> Result<serde_json::Value, SdkError> {
-        self.get_json("/v1/pqc-preset", None).await
+    pub async fn get_pqc_preset(
+        &self,
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        self.authed_request("GET", "/v1/pqc-preset", step_up, None)
+            .await
+            .and_then(|reply| reply.read())
     }
 
-    pub async fn set_pqc_preset(&self, preset: &str) -> Result<serde_json::Value, SdkError> {
-        self.put_json(
+    pub async fn set_pqc_preset(
+        &self,
+        preset: &str,
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        self.authed_request(
+            "PUT",
             "/v1/pqc-preset",
-            None,
-            &serde_json::json!({ "pqc_preset": preset }),
+            step_up,
+            Some(&serde_json::json!({ "pqc_preset": preset })),
         )
         .await
+        .and_then(|reply| reply.read())
     }
 
     /// Fetches the latest (or specific `version`) KV secret into memory (`GET /v1/kv/{path}`).
@@ -1037,111 +1185,79 @@ impl KmsClient {
             Some(v) => format!("/v1/kv/{p}?version={v}"),
             None => format!("/v1/kv/{p}"),
         };
-        let val = self.authed_request("GET", &uri, None, None, None).await?;
-        val.decode(|val| {
-            let b64 = val["value_b64"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing value_b64".into()))?;
-            Ok(Zeroizing::new(B64.decode(b64)?))
-        })
+        let val = self.authed_request("GET", &uri, None, None).await?;
+        Ok(val.read::<KvReply>()?.value_b64)
     }
 
     pub async fn kv_put(&self, path: &str, value: &[u8]) -> Result<serde_json::Value, SdkError> {
         let p = Self::encode_segment_path(path)?;
         let uri = Self::validate_uri_path(&format!("/v1/kv/{p}"))?;
-        Ok(self
-            .authenticated(
-                "POST",
-                &uri,
-                None,
-                None,
-                Bytes::copy_from_slice(value),
-                "application/octet-stream",
-            )
-            .await?
-            .value)
+        let mut body = SecretBuffer::new(MAX_RPC_REQUEST_BYTES);
+        body.append(value)
+            .map_err(|_| SdkError::InvalidInput("KV value exceeds body limit".into()))?;
+        self.authenticated(
+            "POST",
+            &uri,
+            None,
+            Bytes::from_owner(body),
+            "application/octet-stream",
+        )
+        .await?
+        .read()
     }
 
     pub async fn kv_list(&self) -> Result<serde_json::Value, SdkError> {
-        self.get_json("/v1/kv", None).await
+        self.get_json("/v1/kv").await
     }
 
     pub async fn kv_delete(&self, path: &str) -> Result<serde_json::Value, SdkError> {
         let p = Self::encode_segment_path(path)?;
-        self.delete_json(&format!("/v1/kv/{p}"), None).await
+        self.delete_json(&format!("/v1/kv/{p}")).await
     }
 
-    pub async fn get_json(
-        &self,
-        path: &str,
-        lease_token: Option<&str>,
-    ) -> Result<serde_json::Value, SdkError> {
-        self.authed_request("GET", path, lease_token, None, None)
+    async fn get_json(&self, path: &str) -> Result<serde_json::Value, SdkError> {
+        self.authed_request("GET", path, None, None)
             .await
-            .map(|r| r.value)
+            .and_then(|r| r.read())
     }
 
-    pub async fn delete_json(
-        &self,
-        path: &str,
-        lease_token: Option<&str>,
-    ) -> Result<serde_json::Value, SdkError> {
-        self.authed_request("DELETE", path, lease_token, None, None)
+    async fn delete_json(&self, path: &str) -> Result<serde_json::Value, SdkError> {
+        self.authed_request("DELETE", path, None, None)
             .await
-            .map(|r| r.value)
+            .and_then(|r| r.read())
     }
 
-    pub async fn put_json(
+    async fn post_json(
         &self,
         path: &str,
-        lease_token: Option<&str>,
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value, SdkError> {
-        self.authed_request("PUT", path, lease_token, None, Some(payload))
-            .await
-            .map(|r| r.value)
+        self.post_json_with_stepup(path, None, payload).await
     }
 
-    pub async fn post_json(
+    async fn post_json_with_stepup(
         &self,
         path: &str,
-        lease_token: Option<&str>,
-        payload: &serde_json::Value,
-    ) -> Result<serde_json::Value, SdkError> {
-        self.post_json_with_stepup(path, lease_token, None, payload)
-            .await
-    }
-
-    pub async fn post_json_with_stepup(
-        &self,
-        path: &str,
-        lease_token: Option<&str>,
         step_up: Option<&str>,
         payload: &serde_json::Value,
     ) -> Result<serde_json::Value, SdkError> {
-        self.authed_request("POST", path, lease_token, step_up, Some(payload))
+        self.typed_post(path, step_up, payload)
             .await
-            .map(|r| r.value)
+            .and_then(|r| r.read())
     }
 
-    async fn send_raw(
+    async fn send_unauthenticated(
         &self,
         method: &str,
         path: &str,
-        lease: Option<&str>,
-        step_up: Option<&str>,
-        payload: Option<&serde_json::Value>,
+        bytes: Bytes,
     ) -> Result<Reply, SdkError> {
-        let bytes = payload
-            .map(serde_json::to_vec)
-            .transpose()?
-            .unwrap_or_default();
         self.dispatch(
             method,
             path,
-            lease,
-            step_up,
-            bytes.into(),
+            None,
+            None,
+            bytes,
             "application/json",
             Uuid::new_v4(),
         )
@@ -1153,8 +1269,8 @@ impl KmsClient {
         &self,
         method: &str,
         path: &str,
-        lease: Option<&str>,
-        step_up: Option<&str>,
+        lease: Option<&HeaderValue>,
+        step_up: Option<&HeaderValue>,
         bytes: Bytes,
         content_type: &'static str,
         trace_id: Uuid,
@@ -1166,10 +1282,10 @@ impl KmsClient {
             .header("content-type", content_type)
             .header("x-kms-trace-id", trace_id.to_string());
         if let Some(tok) = lease {
-            builder = builder.header("x-kms-lease-token", tok);
+            builder = builder.header("x-kms-lease-token", tok.clone());
         }
         if let Some(su) = step_up {
-            builder = builder.header("x-kms-stepup-token", su);
+            builder = builder.header("x-kms-stepup-token", su.clone());
         }
         let mut req = builder
             .body(Full::new(bytes))
@@ -1218,8 +1334,18 @@ impl KmsClient {
             }
         };
         let status = resp.status();
+        let health_unavailable = method == "GET"
+            && path == "/v1/health"
+            && status.as_u16() == 503
+            && resp
+                .headers()
+                .get("x-kms-trace-id")
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| Uuid::parse_str(value).ok())
+                == Some(trace_id);
+        let outcome = response_outcome(resp.headers(), trace_id);
         let code = Some(status.as_u16());
-        let mut collected = Zeroizing::new(Vec::new());
+        let mut collected = SecretBuffer::new(MAX_RPC_RESPONSE_BYTES);
         let mut body = resp.into_body();
         let body_error = || unknown(RequestPhase::Body, code);
         while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
@@ -1227,20 +1353,53 @@ impl KmsClient {
             .map_err(|_| body_error())?
         {
             if let Ok(data) = frame.map_err(|_| body_error())?.into_data() {
-                if collected.len().saturating_add(data.len()) > MAX_RESPONSE_BYTES {
-                    return Err(body_error());
-                }
-                collected.extend_from_slice(&data);
+                collected.append(&data).map_err(|_| body_error())?;
             }
         }
-        if status.is_server_error() || status.as_u16() == 408 {
-            return Err(unknown(RequestPhase::Server, code));
+        if health_unavailable
+            && let Ok(value) = serde_json::from_slice::<serde_json::Value>(collected.as_ref())
+            && value["sealed"].is_boolean()
+            && value["backup"].is_object()
+            && matches!(
+                value["lifecycle"].as_str(),
+                Some("sealed" | "sealing" | "unsealing" | "stopping" | "unavailable")
+            )
+        {
+            return Ok(Reply {
+                trace_id,
+                status: status.as_u16(),
+                body: collected,
+            });
         }
-        let value: serde_json::Value =
-            serde_json::from_slice(&collected).map_err(|_| unknown(RequestPhase::Decode, code))?;
         if !status.is_success() {
-            let error = value["error"]
-                .as_str()
+            #[derive(Deserialize)]
+            struct Rejection {
+                #[serde(default)]
+                error: Option<SecretText>,
+            }
+            let decoded = serde_json::from_slice::<Rejection>(collected.as_ref());
+            if let Some((mutation, audit, credential)) = outcome
+                && decoded.as_ref().is_ok_and(|value| value.error.is_some())
+                && (status.is_server_error()
+                    || mutation != MutationState::NotApplied
+                    || credential != CredentialState::Unused)
+            {
+                return Err(SdkError::OperationFailed {
+                    trace_id,
+                    status: status.as_u16(),
+                    mutation,
+                    audit,
+                    credential,
+                });
+            }
+            if status.is_server_error() || status.as_u16() == 408 {
+                return Err(unknown(RequestPhase::Server, code));
+            }
+            let rejection = decoded.map_err(|_| unknown(RequestPhase::Decode, code))?;
+            let error = rejection
+                .error
+                .as_ref()
+                .map(SecretText::as_str)
                 .filter(|e| {
                     matches!(
                         *e,
@@ -1254,6 +1413,7 @@ impl KmsClient {
                 })
                 .unwrap_or("Rejected");
             return Err(SdkError::Remote {
+                trace_id,
                 status: status.as_u16(),
                 body: error.into(),
             });
@@ -1268,7 +1428,7 @@ impl KmsClient {
         Ok(Reply {
             trace_id,
             status: status.as_u16(),
-            value,
+            body: collected,
         })
     }
 
@@ -1370,13 +1530,21 @@ mod tests {
         {
             let mut g = client.lease.lock().map_err(|_| "lock poisoned")?;
             *g = Some(CachedLease {
-                token: Zeroizing::new("rkmst_super_secret_token_value_123456".into()),
+                token: borrowed_credential_header("rkmst_super_secret_token_value_123456")?,
                 expires_at_unix: kms_os::unix_now_secs() + 600,
             });
         }
         let dbg = format!("{client:?}");
         assert!(!dbg.contains("rkmst_super_secret_token_value_123456"));
         assert!(dbg.contains("[REDACTED]"));
+        let header = client.current_valid_token()?.ok_or("missing token")?;
+        let cloned = header.clone();
+        assert!(cloned.is_sensitive());
+        assert_eq!(header.as_bytes().as_ptr(), cloned.as_bytes().as_ptr());
+        drop(header);
+        drop(client);
+        assert_eq!(cloned.to_str()?, "rkmst_super_secret_token_value_123456");
+        assert!(!format!("{cloned:?}").contains("rkmst_super_secret_token_value_123456"));
         Ok(())
     }
 
@@ -1386,7 +1554,7 @@ mod tests {
         {
             let mut g = client.lease.lock().map_err(|_| "lock poisoned")?;
             *g = Some(CachedLease {
-                token: Zeroizing::new("rkmst_old".into()),
+                token: borrowed_credential_header("rkmst_old")?,
                 expires_at_unix: 0,
             });
         }
@@ -1449,7 +1617,7 @@ mod tests {
         }
         for t in tasks {
             let tok = t.await??;
-            assert_eq!(tok.as_str(), "rkmst_tok123");
+            assert_eq!(tok.to_str()?, "rkmst_tok123");
         }
         assert_eq!(login_hits.load(Ordering::SeqCst), 1);
         srv.abort();
@@ -1457,6 +1625,7 @@ mod tests {
         Ok(())
     }
 }
+
 #[cfg(all(test, unix))]
 mod replay_tests {
     use super::*;
@@ -1485,6 +1654,42 @@ mod replay_tests {
         }
         stream.read_exact(&mut vec![0; len]).await?;
         Ok(trace)
+    }
+
+    #[tokio::test]
+    async fn malformed_secret_reply_reports_decode_without_response_data()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let path = std::env::temp_dir().join(format!("sdk-{}.sock", Uuid::new_v4()));
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let server = tokio::spawn(async move {
+            let mut socket = BufReader::new(listener.accept().await?.0);
+            let trace = read_request(&mut socket).await?;
+            let payload = r#"{"plaintext_b64":"dGVz!synthetic-secret-marker"}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            socket.write_all(response.as_bytes()).await?;
+            Ok::<_, std::io::Error>(trace)
+        });
+        let client = KmsClient::with_socket(path.clone());
+        *client.lease.lock().map_err(|_| "lease lock")? = Some(CachedLease {
+            token: borrowed_credential_header("synthetic")?,
+            expires_at_unix: u64::MAX,
+        });
+        let result = client
+            .decrypt(b"synthetic envelope", &EncryptionContext::new())
+            .await;
+        let trace = server.await??;
+        std::fs::remove_file(path)?;
+        let err = result.err().ok_or("accepted malformed secret reply")?;
+        assert!(!format!("{err:?} {err}").contains("synthetic-secret-marker"));
+        assert!(matches!(err, SdkError::OutcomeUnknown {
+            trace_id,
+            phase: RequestPhase::Decode,
+            status: Some(200),
+        } if trace_id.to_string() == trace));
+        Ok(())
     }
 
     #[tokio::test]
@@ -1533,7 +1738,7 @@ mod replay_tests {
             });
             let client = KmsClient::with_socket(path.clone());
             *client.lease.lock().map_err(|_| "lease lock")? = Some(CachedLease {
-                token: Zeroizing::new("old".into()),
+                token: borrowed_credential_header("old")?,
                 expires_at_unix: u64::MAX,
             });
             if guarded {
@@ -1545,12 +1750,12 @@ mod replay_tests {
                 ));
             } else {
                 client.kv_put("prod/app/db", b"value").await?;
-                client.invalidate_token("old");
+                client.invalidate_token(&borrowed_credential_header("old")?);
                 assert_eq!(
                     client
                         .current_valid_token()?
                         .ok_or("missing lease")?
-                        .as_str(),
+                        .to_str()?,
                     "fresh"
                 );
             }
@@ -1569,6 +1774,9 @@ mod replay_tests {
             "HTTP/1.1 503 Busy\r\nContent-Length: 2\r\n\r\n{}",
             "stall",
             "oversize",
+            "confirmed-commit",
+            "foreign-trace",
+            "malformed-typed",
         ]
         .into_iter()
         .enumerate()
@@ -1587,6 +1795,25 @@ mod replay_tests {
                         .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n")
                         .await?;
                     stream.write_all(&vec![0; 1048577]).await?;
+                } else if matches!(
+                    response,
+                    "confirmed-commit" | "foreign-trace" | "malformed-typed"
+                ) {
+                    let echoed = if response != "foreign-trace" {
+                        trace.clone()
+                    } else {
+                        Uuid::new_v4().to_string()
+                    };
+                    let body = if response == "malformed-typed" {
+                        "!"
+                    } else {
+                        r#"{"error":"AuditUnavailable"}"#
+                    };
+                    let typed = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nx-kms-trace-id: {echoed}\r\nx-kms-mutation-state: applied\r\nx-kms-audit-state: unconfirmed\r\nx-kms-credential-state: consumed\r\n\r\n{body}",
+                        body.len()
+                    );
+                    stream.write_all(typed.as_bytes()).await?;
                 } else if response == "stall" {
                     tokio::time::sleep(Duration::from_millis(250)).await;
                 } else {
@@ -1602,25 +1829,34 @@ mod replay_tests {
                 .with_timeouts(Duration::from_secs(1), Duration::from_millis(150));
             client.health().await?;
             *client.lease.lock().map_err(|_| "lease lock")? = Some(CachedLease {
-                token: Zeroizing::new("synthetic".into()),
+                token: borrowed_credential_header("synthetic")?,
                 expires_at_unix: u64::MAX,
             });
             let result = match case {
                 0 => client.kv_put("prod/app/db", b"value").await,
                 1 => client.rotate_key("prod/app/db", None).await,
-                2 => client.backup("/synthetic").await,
-                _ => {
-                    client
-                        .post_json("/v1/rotate", Some("synthetic"), &serde_json::json!({}))
-                        .await
-                }
+                2 => client.backup("/synthetic", None).await,
+                _ => client.seal(None).await,
             };
             let (trace, replay) = server.await??;
             std::fs::remove_file(path)?;
             assert!(!replay, "replayed after dispatch");
-            assert!(
-                matches!(result,Err(SdkError::OutcomeUnknown{trace_id,..}) if trace_id.to_string()==trace)
-            );
+            if response == "confirmed-commit" {
+                assert!(matches!(
+                    result,
+                    Err(SdkError::OperationFailed {
+                        trace_id,
+                        status: 503,
+                        mutation: MutationState::Applied,
+                        audit: AuditState::Unconfirmed,
+                        credential: CredentialState::Consumed,
+                    }) if trace_id.to_string() == trace
+                ));
+            } else {
+                assert!(
+                    matches!(result,Err(SdkError::OutcomeUnknown{trace_id,..}) if trace_id.to_string()==trace)
+                );
+            }
             assert!(!trace.is_empty());
         }
         Ok(())

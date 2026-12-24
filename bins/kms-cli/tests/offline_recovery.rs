@@ -127,8 +127,7 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
     }
     ok(init.output()?)?;
     let text = zeroize::Zeroizing::new(fs::read_to_string(&shares_output)?);
-    let shares =
-        zeroize::Zeroizing::new(text.lines().take(2).map(str::to_owned).collect::<Vec<_>>());
+    let shares: Vec<&str> = text.lines().take(2).collect();
     assert_eq!(shares.len(), 2);
     let escrow = source.join("sealed.mek.shamir-escrow");
     let sealed: SealedMekFile = serde_json::from_slice(&fs::read(&escrow)?)?;
@@ -307,7 +306,7 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         audit.clone(),
         uuid,
         kms_audit::DEFAULT_SEGMENT_MAX_BYTES,
-        key,
+        &key,
     )?;
     event
         .append(kms_audit::AuditEventInput {

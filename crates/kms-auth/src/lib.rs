@@ -295,7 +295,13 @@ impl LeaseManager {
         let mut raw_bytes = Zeroizing::new([0u8; 32]);
         fill_random(raw_bytes.as_mut())?;
         let prefix = if is_step_up { "rkms_su_" } else { "rkmst_" };
-        let token = Zeroizing::new(format!("{prefix}{}", hex::encode(raw_bytes.as_slice())));
+        let alphabet = b"0123456789abcdef";
+        let mut token = Zeroizing::new(String::with_capacity(prefix.len() + raw_bytes.len() * 2));
+        token.push_str(prefix);
+        for &byte in raw_bytes.as_slice() {
+            token.push(char::from(alphabet[usize::from(byte >> 4)]));
+            token.push(char::from(alphabet[usize::from(byte & 0xf)]));
+        }
         let token_hash = sha384(token.as_bytes());
         Ok((token, token_hash))
     }
@@ -608,19 +614,6 @@ impl LeaseManager {
         Ok(entry.clone())
     }
 
-    /// Deprecated compatibility helper; transport callers enforce single-use bound MFA via
-    /// [`Self::consume_step_up`].
-    #[deprecated(note = "use consume_step_up for bound single-use step-up verification")]
-    pub fn validate_step_up(&self, token: &str) -> Result<LeaseRecord, AuthError> {
-        let now = kms_os::unix_now_secs();
-        let hash = sha384(token.as_bytes());
-        let entry = self.active.get(&hash).ok_or(AuthError::InvalidLease)?;
-        if !entry.is_step_up || entry.expires_at_unix <= now {
-            return Err(AuthError::InvalidLease);
-        }
-        Ok(entry.clone())
-    }
-
     /// Verifies a bound step-up MFA token against `(expected_principal, expected_action,
     /// expected_resource, expected_peer)` and atomically deletes it for single-use enforcement.
     pub fn consume_step_up(
@@ -643,7 +636,6 @@ impl LeaseManager {
             return Err(AuthError::InvalidLease);
         }
         if rec.expires_at_unix <= now {
-            self.delete_leases_locked(&[(hash, rec.dedup_key)], true)?;
             return Err(AuthError::InvalidLease);
         }
         let rec_peer = normalize_peer_for_dedup(&rec.peer_endpoint);

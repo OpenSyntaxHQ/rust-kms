@@ -1,0 +1,348 @@
+use std::cell::RefCell;
+use std::sync::Arc;
+
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use http_body_util::BodyExt;
+use kms_audit::{AuditEventInput, AuditWriter};
+use kms_core::serde_zeroizing::SecretBuffer;
+
+use super::{Access, ApiError, Gate, MAX_BODY_BYTES, trace_id_from};
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Effect {
+    #[default]
+    NotApplied,
+    Applied,
+    Partial,
+    Unknown,
+}
+
+impl Effect {
+    fn header(self) -> &'static str {
+        match self {
+            Self::NotApplied => "not_applied",
+            Self::Applied => "applied",
+            Self::Partial => "partial",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    fn terminal(self) -> &'static str {
+        match self {
+            Self::NotApplied => "FAILED",
+            Self::Applied => "APPLIED",
+            Self::Partial => "PARTIAL",
+            Self::Unknown => "UNKNOWN",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Credential {
+    #[default]
+    Unused,
+    Consumed,
+    Unknown,
+}
+
+impl Credential {
+    fn header(self) -> &'static str {
+        match self {
+            Self::Unused => "unused",
+            Self::Consumed => "consumed",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+enum AuditState {
+    #[default]
+    NotRecorded,
+    Confirmed,
+    Unconfirmed,
+}
+
+impl AuditState {
+    fn header(self) -> &'static str {
+        match self {
+            Self::NotRecorded => "not_recorded",
+            Self::Confirmed => "confirmed",
+            Self::Unconfirmed => "unconfirmed",
+        }
+    }
+}
+
+#[derive(Default)]
+struct Progress {
+    #[cfg(test)]
+    fault: Option<AuditFault>,
+    #[cfg(test)]
+    pause: Option<std::sync::Arc<AuditPause>>,
+    effect: Effect,
+    credential: Credential,
+    audit: AuditState,
+    pending: Option<(AuditWriter, AuditEventInput)>,
+    generation: Option<Access>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+pub(crate) enum AuditFault {
+    Intent,
+    Outcome,
+    SealFlush,
+}
+
+#[cfg(test)]
+pub(super) fn fail_seal_flush() -> bool {
+    PROGRESS
+        .try_with(|progress| matches!(progress.borrow().fault, Some(AuditFault::SealFlush)))
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct AuditPause {
+    pub reached: tokio::sync::Notify,
+    pub resume: tokio::sync::Notify,
+    pub finished: tokio::sync::Notify,
+    pub after_allow: bool,
+}
+
+tokio::task_local! {
+    static PROGRESS: RefCell<Progress>;
+}
+
+pub(super) fn retain(access: Access) {
+    let _ = PROGRESS.try_with(|progress| {
+        progress.borrow_mut().generation.get_or_insert(access);
+    });
+}
+
+pub(super) fn effect(effect: Effect) {
+    let _ = PROGRESS.try_with(|p| p.borrow_mut().effect = effect);
+}
+
+pub(super) fn credential(credential: Credential) {
+    let _ = PROGRESS.try_with(|p| {
+        let mut p = p.borrow_mut();
+        if p.credential != Credential::Consumed {
+            p.credential = credential;
+        }
+    });
+}
+
+pub(super) fn pending() -> bool {
+    PROGRESS
+        .try_with(|p| p.borrow().pending.is_some())
+        .unwrap_or(false)
+}
+
+pub(super) async fn append(
+    writer: &AuditWriter,
+    mut entry: AuditEventInput,
+) -> Result<(), ApiError> {
+    let _ = PROGRESS.try_with(|p| {
+        let mut p = p.borrow_mut();
+        if p.pending.as_ref().is_some_and(|(_, intent)| {
+            intent.action == entry.action && intent.resource == entry.resource
+        }) {
+            match entry.outcome.as_str() {
+                "ALLOW" => {
+                    entry.outcome = "APPLIED".into();
+                    p.effect = Effect::Applied;
+                    p.pending = None;
+                }
+                "PARTIAL" => {
+                    p.effect = Effect::Partial;
+                    p.pending = None;
+                }
+                _ => {}
+            }
+        }
+    });
+    #[cfg(test)]
+    if PROGRESS
+        .try_with(|p| {
+            let mut p = p.borrow_mut();
+            if matches!(
+                (p.fault, entry.outcome.as_str()),
+                (Some(AuditFault::Intent), "ATTEMPT") | (Some(AuditFault::Outcome), "APPLIED")
+            ) {
+                p.fault = None;
+                p.audit = AuditState::Unconfirmed;
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false)
+    {
+        return Err(ApiError::audit_unavailable(
+            "injected acknowledgement failure",
+        ));
+    }
+    let intent = (entry.outcome == "ATTEMPT").then(|| entry.clone());
+    #[cfg(test)]
+    let allowed = entry.outcome == "ALLOW";
+    let result = writer.append(entry).await;
+    let _ = PROGRESS.try_with(|p| {
+        let mut p = p.borrow_mut();
+        p.audit = if result.is_ok() {
+            AuditState::Confirmed
+        } else {
+            AuditState::Unconfirmed
+        };
+        if let Some(intent) = intent.filter(|_| result.is_ok()) {
+            p.pending = Some((writer.clone(), intent));
+        }
+    });
+    #[cfg(test)]
+    if result.is_ok()
+        && let Some(pause) = PROGRESS
+            .try_with(|p| {
+                let p = p.borrow();
+                p.pause
+                    .as_ref()
+                    .filter(|pause| {
+                        if pause.after_allow {
+                            allowed
+                        } else {
+                            p.pending.is_some()
+                        }
+                    })
+                    .cloned()
+            })
+            .unwrap_or(None)
+    {
+        pause.reached.notify_one();
+        pause.resume.notified().await;
+    }
+    result
+        .map(|_| ())
+        .map_err(|_| ApiError::audit_unavailable("audit acknowledgement unavailable"))
+}
+
+async fn finish(mut response: Response) -> Response {
+    let pending = PROGRESS.with(|p| p.borrow_mut().pending.take());
+    if let Some((writer, mut entry)) = pending {
+        if response.status().is_success() {
+            response = ApiError::internal("operation outcome was not acknowledged").into_response();
+        }
+        let effect = PROGRESS.with(|p| p.borrow().effect);
+        entry.outcome = effect.terminal().into();
+        entry.error_code = Some(format!("Http{}", response.status().as_u16()));
+        if let Err(error) = append(&writer, entry).await {
+            response = error.into_response();
+        }
+    }
+    PROGRESS.with(|p| annotate(&mut response, &p.borrow()));
+    #[cfg(test)]
+    PROGRESS.with(|p| {
+        if let Some(pause) = &p.borrow().pause {
+            pause.finished.notify_one();
+        }
+    });
+    response
+}
+
+fn annotate(response: &mut Response, progress: &Progress) {
+    let headers = response.headers_mut();
+    headers.insert(
+        "x-kms-mutation-state",
+        HeaderValue::from_static(progress.effect.header()),
+    );
+    headers.insert(
+        "x-kms-audit-state",
+        HeaderValue::from_static(progress.audit.header()),
+    );
+    headers.insert(
+        "x-kms-credential-state",
+        HeaderValue::from_static(progress.credential.header()),
+    );
+}
+
+fn rejected(response: impl IntoResponse) -> Response {
+    let mut response = response.into_response();
+    annotate(&mut response, &Progress::default());
+    response
+}
+
+// Body collection holds a bounded request slot, but is cancellable before
+// dispatch. Once dispatched, the task keeps any generation permit through audit.
+pub(super) async fn run(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+    let permit = match gate.request() {
+        Ok(permit) => permit,
+        Err(error)
+            if error.status == StatusCode::SERVICE_UNAVAILABLE
+                && req.uri().path() == "/v1/health" =>
+        {
+            return next.run(req).await;
+        }
+        Err(error) => return rejected(error),
+    };
+    let (parts, mut incoming) = req.into_parts();
+    let collect = async {
+        let mut bytes = SecretBuffer::new(MAX_BODY_BYTES);
+        while let Some(frame) = incoming.frame().await {
+            if let Ok(data) = frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() {
+                bytes
+                    .append(&data)
+                    .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+            }
+        }
+        Ok::<_, StatusCode>(bytes)
+    };
+    let body = match tokio::time::timeout(std::time::Duration::from_secs(15), collect).await {
+        Ok(Ok(bytes)) => Bytes::from_owner(bytes),
+        Ok(Err(status)) => {
+            return rejected((status, "request body could not be read"));
+        }
+        Err(_) => {
+            return rejected((
+                StatusCode::REQUEST_TIMEOUT,
+                "request body deadline exceeded",
+            ));
+        }
+    };
+    drop(incoming);
+    let req = Request::from_parts(parts, Body::from(body));
+    let trace = trace_id_from(req.headers());
+    let progress = Progress {
+        #[cfg(test)]
+        fault: req.extensions().get::<AuditFault>().copied(),
+        #[cfg(test)]
+        pause: req
+            .extensions()
+            .get::<std::sync::Arc<AuditPause>>()
+            .cloned(),
+        ..Progress::default()
+    };
+    match tokio::spawn(PROGRESS.scope(RefCell::new(progress), async move {
+        let _permit = permit;
+        finish(next.run(req).await).await
+    }))
+    .await
+    {
+        Ok(response) => response,
+        Err(_) => {
+            tracing::error!(trace_id = %trace, "operation task stopped before outcome acknowledgement");
+            let mut response = ApiError::internal("operation task stopped").into_response();
+            annotate(
+                &mut response,
+                &Progress {
+                    effect: Effect::Unknown,
+                    credential: Credential::Unknown,
+                    audit: AuditState::Unconfirmed,
+                    ..Progress::default()
+                },
+            );
+            response
+        }
+    }
+}

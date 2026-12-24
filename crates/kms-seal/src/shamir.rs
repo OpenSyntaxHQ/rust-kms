@@ -156,14 +156,13 @@ impl ShamirSealProvider {
 
         let mut envelopes = Vec::with_capacity(raw_shares.0.len());
         for raw_share in &raw_shares.0 {
-            let share_buf = Zeroizing::new(raw_share.clone());
-            if share_buf.len() != 33 {
+            if raw_share.len() != 33 {
                 return Err(SealError::InvalidQuorum(format!(
                     "unexpected GF(256) share length {}",
-                    share_buf.len()
+                    raw_share.len()
                 )));
             }
-            let share_index = share_buf[0];
+            let share_index = raw_share[0];
             if share_index < 1 || share_index > self.total_n {
                 return Err(SealError::InvalidQuorum(format!(
                     "generated share index {share_index} out of range 1..={}",
@@ -178,13 +177,13 @@ impl ShamirSealProvider {
             payload.push(self.threshold_m);
             payload.push(self.total_n);
             payload.push(share_index);
-            payload.extend_from_slice(share_buf.as_slice());
+            payload.extend_from_slice(raw_share);
             let checksum = sha384(payload.as_slice());
             payload.extend_from_slice(&checksum[..SHARE_CHECKSUM_LEN]);
-            let encoded = Zeroizing::new(format!(
-                "rkms1.{}",
-                URL_SAFE_NO_PAD.encode(payload.as_slice())
-            ));
+            let mut encoded =
+                Zeroizing::new(String::with_capacity(6 + payload.len().div_ceil(3) * 4));
+            encoded.push_str("rkms1.");
+            URL_SAFE_NO_PAD.encode_string(payload.as_slice(), &mut encoded);
             envelopes.push(encoded);
         }
         Ok((sealed, envelopes))
@@ -360,11 +359,10 @@ impl SealProvider for ShamirSealProvider {
             Gf256::combine_bytes(&raw_shares.0[..m])
                 .map_err(|e| SealError::InvalidQuorum(format!("combine failed: {e:?}")))?,
         );
-        if reconstructed.len() != 32 {
-            return Err(SealError::InvalidQuorum(
-                "reconstructed MEK length != 32".into(),
-            ));
-        }
+        let mek_bytes: &[u8; 32] = reconstructed
+            .as_slice()
+            .try_into()
+            .map_err(|_| SealError::InvalidQuorum("reconstructed MEK length != 32".into()))?;
 
         // Verify ALL extra submitted shares beyond threshold_m reconstruct the exact same MEK.
         for extra_idx in m..raw_shares.0.len() {
@@ -381,9 +379,7 @@ impl SealProvider for ShamirSealProvider {
             }
         }
 
-        let mut arr = Zeroizing::new([0u8; 32]);
-        arr.copy_from_slice(reconstructed.as_slice());
-        let mek = LockedBuf::<32>::from_slice_secret_mem(&arr)?;
+        let mek = LockedBuf::<32>::from_slice_secret_mem(mek_bytes)?;
         sealed.verify_mek(&mek)?;
         Ok(mek)
     }

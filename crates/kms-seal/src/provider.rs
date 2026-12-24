@@ -148,7 +148,7 @@ impl SealedMekFile {
 /// Caller credential input supplied when unsealing the MEK.
 pub enum UnsealInput<'a> {
     /// Base64/ASCII encoded `ShamirShareEnvelopeV1` custodian shares.
-    ShamirShares(&'a [String]),
+    ShamirShares(&'a [&'a str]),
     /// Passphrase bytes for Argon2id (non-FIPS) or PBKDF2-HMAC-SHA-384 (FIPS).
     Passphrase(&'a [u8]),
     /// No external input required (TPM 2.0 / Windows CNG auto-unseal).

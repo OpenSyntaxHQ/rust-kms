@@ -12,12 +12,15 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::aead::{open_record_with_key, seal_record_with_key};
+use crate::recovery_evidence::{
+    AcceptedEvidence, BackupHealth, BackupIdentity, BackupStatus, RecoveryEvidence,
+    RecoveryVerifier,
+};
 use crate::schema::{
-    META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID, META_LAST_CREATED_BACKUP,
-    META_LAST_VERIFIED_BACKUP, META_POLICIES_MANAGED, META_PQC_PRESET, META_RECORD_EPOCH,
-    META_SCHEMA_VERSION, META_SECURITY_HISTORY, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES,
-    T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_USAGE_INDEX,
-    T_USED_NONCES,
+    META_BACKUP_STATUS, META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID,
+    META_POLICIES_MANAGED, META_PQC_PRESET, META_RECORD_EPOCH, META_SCHEMA_VERSION,
+    META_SECURITY_HISTORY, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS,
+    T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_USAGE_INDEX, T_USED_NONCES,
 };
 
 const CANARY_KEY_NAME: &[u8] = b"__meta_canary__";
@@ -102,6 +105,24 @@ pub enum StoreError {
     #[error("commit outcome unknown, close and verify database before retrying")]
     OutcomeUnknown,
 
+    #[error("backup destination publication or durability is unknown")]
+    BackupPublicationUnknown(#[source] Box<StoreError>),
+
+    #[error("backup archive is durable but creation metadata was not acknowledged")]
+    BackupMetadataUnconfirmed(#[source] Box<StoreError>),
+
+    #[error("backup was not published and the backup status is pending")]
+    BackupPending(#[source] Box<StoreError>),
+
+    #[error("invalid backup recovery evidence")]
+    InvalidRecoveryEvidence,
+
+    #[error("backup recovery evidence does not match the current published archive")]
+    BackupEvidenceMismatch,
+
+    #[error("recovery evidence is already recorded for this archive and verifier")]
+    BackupEvidenceRecorded,
+
     #[error("redb savepoint error: {0}")]
     Savepoint(#[from] redb::SavepointError),
 
@@ -126,7 +147,7 @@ pub enum StoreError {
     #[error("database state integrity root mismatch (possible offline row rollback or deletion)")]
     StateRootMismatch,
 
-    #[error("restored image lacks credential invalidation for this installation")]
+    #[error("restored image lacks credential and backup status reset for this installation")]
     RestoreAuthenticationState,
 
     #[error("database already exists at `{0}`")]
@@ -149,9 +170,14 @@ pub struct KmsStore {
     epoch: AtomicU64,
     history: SecurityHistory,
     needs_reopen: AtomicBool,
+    #[cfg(test)]
+    lose_commit_ack: AtomicBool,
+    #[cfg(test)]
+    lose_backup_publication_ack: AtomicBool,
     /// In-memory XOR accumulator of keyed per-row digests across integrity-protected tables.
     /// Updated strictly after `wtxn.commit()` succeeds so failed commits never desync.
     tables_xor: Mutex<[u8; 48]>,
+    pub(crate) backup_creation: Mutex<()>,
 }
 
 impl std::fmt::Debug for KmsStore {
@@ -220,6 +246,10 @@ fn compute_row_mac(mac: &HmacSha384Key, table_name: &str, key: &[u8], blob: &[u8
     buf.extend_from_slice(&blen.to_be_bytes());
     buf.extend_from_slice(blob);
     mac.sign(&buf)
+}
+
+fn backup_status_row_mac(mac: &HmacSha384Key, blob: &[u8]) -> [u8; 48] {
+    compute_row_mac(mac, "meta", META_BACKUP_STATUS.as_bytes(), blob)
 }
 
 fn compute_final_state_root(
@@ -309,6 +339,10 @@ macro_rules! scan_tables_xor {
                 &compute_row_mac(mac, "used_nonces", k.value(), &v.value().to_be_bytes()),
             );
         }
+        if let Some(value) = rtxn.open_table(T_META)?.get(META_BACKUP_STATUS)? {
+            let _ = meta_mac_verify(mac, META_BACKUP_STATUS, value.value())?;
+            xor_digest_into(&mut acc, &backup_status_row_mac(mac, value.value()));
+        }
         acc
     }};
 }
@@ -397,6 +431,7 @@ fn renew_security_history(
         usage_since_unix: kms_os::unix_now_secs().max(1),
     };
     inputs.history = history;
+    txn.open_table(T_META)?.remove(META_BACKUP_STATUS)?;
     let tables_xor = scan_tables_xor!(mac, txn);
     let root = compute_final_state_root(mac, &tables_xor, inputs);
     let mut meta = txn.open_table(T_META)?;
@@ -484,8 +519,6 @@ impl KmsStore {
             put_m(&mut meta, META_RECORD_EPOCH, &1u64.to_be_bytes())?;
             put_m(&mut meta, META_PQC_PRESET, initial_pqc_preset.as_bytes())?;
             put_m(&mut meta, META_POLICIES_MANAGED, b"0")?;
-            put_m(&mut meta, META_LAST_CREATED_BACKUP, &0u64.to_be_bytes())?;
-            put_m(&mut meta, META_LAST_VERIFIED_BACKUP, &0u64.to_be_bytes())?;
 
             let mut canary = Zeroizing::new([0u8; 32]);
             fill_random(canary.as_mut())?;
@@ -527,7 +560,12 @@ impl KmsStore {
             epoch: AtomicU64::new(1),
             history,
             needs_reopen: AtomicBool::new(false),
+            #[cfg(test)]
+            lose_commit_ack: AtomicBool::new(false),
+            #[cfg(test)]
+            lose_backup_publication_ack: AtomicBool::new(false),
             tables_xor: Mutex::new([0u8; 48]),
+            backup_creation: Mutex::new(()),
         })
     }
 
@@ -577,7 +615,12 @@ impl KmsStore {
             epoch: AtomicU64::new(inputs.epoch),
             history: inputs.history,
             needs_reopen: AtomicBool::new(false),
+            #[cfg(test)]
+            lose_commit_ack: AtomicBool::new(false),
+            #[cfg(test)]
+            lose_backup_publication_ack: AtomicBool::new(false),
             tables_xor: Mutex::new(tables_xor),
+            backup_creation: Mutex::new(()),
         })
     }
 
@@ -612,7 +655,8 @@ impl KmsStore {
             if let Some(generation) = generation
                 && (inputs.history.approval_generation != generation
                     || !txn.open_table(T_LEASES)?.is_empty()?
-                    || !txn.open_table(T_USED_NONCES)?.is_empty()?)
+                    || !txn.open_table(T_USED_NONCES)?.is_empty()?
+                    || txn.open_table(T_META)?.get(META_BACKUP_STATUS)?.is_some())
             {
                 return Err(StoreError::RestoreAuthenticationState);
             }
@@ -679,6 +723,12 @@ impl KmsStore {
 
     fn commit(&self, txn: redb::WriteTransaction) -> Result<(), StoreError> {
         if self.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        #[cfg(test)]
+        if self.lose_commit_ack.swap(false, Ordering::AcqRel) {
+            txn.commit()?;
+            self.needs_reopen.store(true, Ordering::Release);
             return Err(StoreError::OutcomeUnknown);
         }
         match txn.commit() {
@@ -773,10 +823,7 @@ impl KmsStore {
     pub fn put_meta(&self, key: &str, value: &[u8]) -> Result<(), StoreError> {
         let mut wtxn = self.db.begin_write()?;
         wtxn.set_durability(Durability::Immediate)?;
-        if !matches!(
-            key,
-            META_LAST_CREATED_BACKUP | META_LAST_VERIFIED_BACKUP | META_PQC_PRESET
-        ) {
+        if key != META_PQC_PRESET {
             return Err(StoreError::MetaMacMismatch(
                 "reserved metadata field".into(),
             ));
@@ -784,6 +831,141 @@ impl KmsStore {
         let enc = meta_mac_encode(&self.meta_mac, key, value);
         wtxn.open_table(T_META)?.insert(key, enc.as_slice())?;
         self.finalize(wtxn, None, false, || {})
+    }
+
+    fn update_backup_status(
+        &self,
+        update: impl FnOnce(Option<BackupStatus>) -> Result<Option<BackupStatus>, StoreError>,
+    ) -> Result<(), StoreError> {
+        let mut txn = self.db.begin_write()?;
+        txn.set_durability(Durability::Immediate)?;
+        let mut delta = [0; 48];
+        {
+            let mut meta = txn.open_table(T_META)?;
+            let current = if let Some(row) = meta.get(META_BACKUP_STATUS)? {
+                let bytes = meta_mac_verify(&self.meta_mac, META_BACKUP_STATUS, row.value())?;
+                delta = backup_status_row_mac(&self.meta_mac, row.value());
+                Some(serde_json::from_slice(&bytes)?)
+            } else {
+                None
+            };
+            let Some(updated) = update(current)? else {
+                return Ok(());
+            };
+            let updated = serde_json::to_vec(&updated)?;
+            let row = meta_mac_encode(&self.meta_mac, META_BACKUP_STATUS, &updated);
+            xor_digest_into(&mut delta, &backup_status_row_mac(&self.meta_mac, &row));
+            meta.insert(META_BACKUP_STATUS, row.as_slice())?;
+        }
+        self.finalize(txn, Some(delta), false, || {})
+    }
+
+    pub(crate) fn begin_backup(&self, backup: &BackupIdentity) -> Result<(), StoreError> {
+        self.update_backup_status(|_| {
+            Ok(Some(BackupStatus {
+                backup: backup.clone(),
+                published: false,
+                verified: None,
+                verify_after_unix: backup.created_at_unix,
+            }))
+        })
+    }
+
+    pub(crate) fn publish_backup(&self, backup: &BackupIdentity) -> Result<(), StoreError> {
+        #[cfg(test)]
+        if self
+            .lose_backup_publication_ack
+            .swap(false, Ordering::AcqRel)
+        {
+            self.needs_reopen.store(true, Ordering::Release);
+        }
+        self.update_backup_status(|status| {
+            let mut status = status
+                .filter(|status| !status.published && &status.backup == backup)
+                .ok_or(StoreError::BackupEvidenceMismatch)?;
+            status.published = true;
+            Ok(Some(status))
+        })
+    }
+
+    /// Discard evidence under a retired pin before publishing a newly opened generation.
+    pub fn configure_backup_verifier(
+        &self,
+        verifier: Option<&RecoveryVerifier>,
+    ) -> Result<(), StoreError> {
+        self.update_backup_status(|status| {
+            let Some(mut status) = status else {
+                return Ok(None);
+            };
+            if !status
+                .verified
+                .as_ref()
+                .is_some_and(|proof| !verifier.is_some_and(|pin| proof.matches(pin)))
+            {
+                return Ok(None);
+            }
+            status.verified = None;
+            status.verify_after_unix = status
+                .verify_after_unix
+                .max(kms_os::unix_now_secs().saturating_add(1));
+            Ok(Some(status))
+        })
+    }
+
+    pub fn record_recovery_evidence(
+        &self,
+        verifier: &RecoveryVerifier,
+        payload: &[u8],
+        signature: &[u8],
+    ) -> Result<RecoveryEvidence, StoreError> {
+        let evidence = RecoveryEvidence::decode(payload)?;
+        if evidence.receipt.backup.instance_uuid != self.instance_uuid
+            || evidence.verified_at_unix > kms_os::unix_now_secs()
+        {
+            return Err(StoreError::InvalidRecoveryEvidence);
+        }
+        verifier.verify(payload, signature)?;
+        self.update_backup_status(|status| {
+            let mut status = status
+                .filter(|status| status.published && status.backup == evidence.receipt.backup)
+                .ok_or(StoreError::BackupEvidenceMismatch)?;
+            if evidence.verified_at_unix < status.verify_after_unix {
+                return Err(StoreError::InvalidRecoveryEvidence);
+            }
+            if status
+                .verified
+                .as_ref()
+                .is_some_and(|evidence| evidence.matches(verifier))
+            {
+                return Err(StoreError::BackupEvidenceRecorded);
+            }
+            status.verified = Some(AcceptedEvidence::new(&evidence, verifier));
+            Ok(Some(status))
+        })?;
+        Ok(evidence)
+    }
+
+    pub fn backup_health(
+        &self,
+        verifier: Option<&RecoveryVerifier>,
+        max_age_hours: u64,
+    ) -> Result<BackupHealth, StoreError> {
+        if self.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        let status = self
+            .get_meta(META_BACKUP_STATUS)?
+            .map(|bytes| serde_json::from_slice(&bytes))
+            .transpose()?;
+        if self.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        Ok(BackupHealth::from_status(
+            status,
+            verifier,
+            kms_os::unix_now_secs(),
+            max_age_hours,
+        ))
     }
 
     /// Encrypts a record value bound to `(table_name, encoded_key)` and returns the wire blob.
@@ -941,9 +1123,185 @@ impl KmsStore {
 
 /// Decrypted `(key, zeroizing_plaintext)` entry returned by [`KmsStore::list_str_encrypted`].
 pub type DecryptedRow = (String, Zeroizing<Vec<u8>>);
+
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+
+    #[test]
+    fn commit_with_lost_ack_requires_verified_reopen() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let instance = Uuid::new_v4();
+        let mek = kms_core::random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
+        let database = dir.path().join("state.redb");
+        let store = KmsStore::create(&database, instance, derive()?, "pq-hybrid")?;
+        store.lose_commit_ack.store(true, Ordering::Release);
+        assert!(matches!(
+            store.put_meta(META_PQC_PRESET, b"pq-strict"),
+            Err(StoreError::OutcomeUnknown)
+        ));
+        assert!(store.needs_reopen());
+        assert!(matches!(
+            store.put_meta(META_PQC_PRESET, b"audit-warn"),
+            Err(StoreError::OutcomeUnknown)
+        ));
+        drop(store);
+        let reopened = KmsStore::open(&database, derive()?)?;
+        assert!(!reopened.needs_reopen());
+        assert_eq!(
+            reopened.get_meta(META_PQC_PRESET)?.as_deref(),
+            Some(b"pq-strict".as_slice())
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_publication_is_reported_when_metadata_commit_is_unconfirmed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let instance = Uuid::new_v4();
+        let mek = kms_core::random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
+        let database = dir.path().join("state.redb");
+        let store = KmsStore::create(&database, instance, derive()?, "pq-hybrid")?;
+        let seal = dir.path().join("sealed.mek");
+        kms_os::offline::create_private(&seal, b"synthetic seal")?;
+        let archive = dir.path().join("archive.rkmsbak");
+        // The archive is durable when the publication commit encounters the latch.
+        store
+            .lose_backup_publication_ack
+            .store(true, Ordering::Release);
+        assert!(matches!(
+            crate::create_encrypted_backup_with_options(
+                &store, &database, &seal, &archive, 0, "00".repeat(48),
+                crate::BackupOptions::default(),
+            ),
+            Err(StoreError::BackupMetadataUnconfirmed(source))
+                if matches!(*source, StoreError::OutcomeUnknown)
+        ));
+        assert_eq!(
+            crate::BackupReader::open(&archive, None)?
+                .manifest()
+                .instance_uuid,
+            instance
+        );
+        drop(store);
+        let reopened = KmsStore::open(&database, derive()?)?;
+        assert_eq!(reopened.backup_health(None, 24)?.status, "pending");
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_evidence_is_bound_to_the_current_archive_and_verifier()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::RecoveryReceipt;
+        use kms_core::{AlgId, artifact_signing_digest, generate_signing_keypair, sign_message};
+
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let uuid = Uuid::new_v4();
+        let mek = kms_core::random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
+        let path = dir.path().join("state.redb");
+        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let signer = generate_signing_keypair(AlgId::MlDsa65)?;
+        let verifier = RecoveryVerifier::new(signer.public_key.clone())?;
+        let other_signer = generate_signing_keypair(AlgId::MlDsa65)?;
+        let other = RecoveryVerifier::new(other_signer.public_key.clone())?;
+        let now = kms_os::unix_now_secs();
+        let backup = BackupIdentity {
+            instance_uuid: uuid,
+            archive_sha384: "0a".repeat(48),
+            created_at_unix: now - 2,
+            audit_seq: 3,
+            audit_tip_hash: "fe".repeat(48),
+        };
+        let evidence = RecoveryEvidence {
+            receipt: RecoveryReceipt {
+                backup: backup.clone(),
+                restore_id: Uuid::new_v4(),
+            },
+            verified_at_unix: now,
+        };
+        let payload = evidence.encode()?;
+        let sig = sign_message(&signer, &artifact_signing_digest(&sha384(&payload)))?;
+        let record = |store: &KmsStore| store.record_recovery_evidence(&verifier, &payload, &sig);
+        store.begin_backup(&backup)?;
+        assert!(matches!(
+            record(&store),
+            Err(StoreError::BackupEvidenceMismatch)
+        ));
+        store.publish_backup(&backup)?;
+        assert!(matches!(
+            store.record_recovery_evidence(&other, &payload, &sig),
+            Err(StoreError::InvalidRecoveryEvidence)
+        ));
+        let mut tampered = payload.clone();
+        tampered[44] ^= 1;
+        assert!(matches!(
+            store.record_recovery_evidence(&verifier, &tampered, &sig),
+            Err(StoreError::InvalidRecoveryEvidence)
+        ));
+        let mut foreign = evidence.clone();
+        foreign.receipt.backup.instance_uuid = Uuid::new_v4();
+        let foreign = foreign.encode()?;
+        let foreign_sig = sign_message(&signer, &artifact_signing_digest(&sha384(&foreign)))?;
+        assert!(matches!(
+            store.record_recovery_evidence(&verifier, &foreign, &foreign_sig),
+            Err(StoreError::InvalidRecoveryEvidence)
+        ));
+        store.lose_commit_ack.store(true, Ordering::Release);
+        assert!(matches!(record(&store), Err(StoreError::OutcomeUnknown)));
+        assert!(store.backup_health(Some(&verifier), 24).is_err());
+        drop(store);
+        let store = KmsStore::open(&path, derive()?)?;
+        assert_eq!(store.backup_health(Some(&verifier), 24)?.status, "verified");
+        assert_eq!(store.backup_health(Some(&verifier), 0)?.status, "stale");
+        assert_eq!(store.backup_health(Some(&other), 24)?.status, "unverified");
+        assert!(matches!(
+            record(&store),
+            Err(StoreError::BackupEvidenceRecorded)
+        ));
+        store.configure_backup_verifier(Some(&other))?;
+        store.configure_backup_verifier(Some(&verifier))?;
+        assert_eq!(
+            store.backup_health(Some(&verifier), 24)?.status,
+            "unverified"
+        );
+        assert!(matches!(
+            record(&store),
+            Err(StoreError::InvalidRecoveryEvidence)
+        ));
+        let newer = BackupIdentity {
+            archive_sha384: "0b".repeat(48),
+            ..backup.clone()
+        };
+        store.begin_backup(&newer)?;
+        assert_eq!(store.backup_health(Some(&verifier), 24)?.status, "pending");
+        store.publish_backup(&newer)?;
+        assert!(matches!(
+            record(&store),
+            Err(StoreError::BackupEvidenceMismatch)
+        ));
+        assert_eq!(
+            store.backup_health(Some(&verifier), 24)?.status,
+            "unverified"
+        );
+        drop(store);
+        let db = Database::open(&path)?;
+        let txn = db.begin_write()?;
+        txn.open_table(T_META)?.remove(META_BACKUP_STATUS)?;
+        txn.commit()?;
+        drop(db);
+        assert!(matches!(
+            KmsStore::open(&path, derive()?),
+            Err(StoreError::StateRootMismatch)
+        ));
+        Ok(())
+    }
 
     #[test]
     fn history_rows_are_covered_by_the_state_root() -> Result<(), Box<dyn std::error::Error>> {

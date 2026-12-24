@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
@@ -10,6 +9,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use clap::Parser;
 use kms_audit::{AuditWriter, DEFAULT_SEGMENT_MAX_BYTES};
 use kms_auth::LeaseManager;
+use kms_core::serde_zeroizing::SecretBuffer;
 use kms_core::{AlgId, derive_mek_subkeys};
 use kms_keys::KeyManager;
 use kms_os::{
@@ -23,7 +23,7 @@ use kms_seal::{
     Argon2idSealProvider, Pbkdf2SealProvider, SealProvider, SealedMekFile, ShamirMetadata,
     ShamirSealProvider, UnsealInput,
 };
-use kms_store::{KmsStore, META_PQC_PRESET, T_POLICIES};
+use kms_store::{KmsStore, META_PQC_PRESET, RecoveryVerifier, T_POLICIES};
 use kms_transport::{
     AppState, AuthBindings, BackupRuntimeConfig, LifecycleController, UnsealReq, UnsealedServices,
     build_router,
@@ -71,6 +71,12 @@ struct MtlsConfig {
     cnsa2_strict: bool,
 }
 
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum UnsealMode {
+    Tpm2,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DaemonConfig {
@@ -99,9 +105,9 @@ struct DaemonConfig {
     step_up_hmac_key_file: Option<PathBuf>,
     #[serde(default)]
     auth_bindings: AuthBindingsConfig,
-    /// Optional unseal mode for unattended dev/TPM startup (prefer `kms-cli unseal` over IPC).
+    /// Optional TPM-backed unattended unseal.
     #[serde(default)]
-    unseal_mode: Option<String>,
+    unseal_mode: Option<UnsealMode>,
     #[serde(default)]
     tpm_tcti: Option<String>,
     #[serde(default)]
@@ -114,6 +120,8 @@ struct DaemonConfig {
     backup_recipient_pubkey_b64: Option<String>,
     #[serde(default)]
     backup_signing_key_alias: Option<String>,
+    #[serde(default)]
+    backup_recovery_verifier_pubkey_b64: Option<String>,
     /// Additional Windows SID strings granted `GRGW` on `\\.\pipe\rust-kms` (`COMP-02`).
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     #[serde(default)]
@@ -139,8 +147,6 @@ struct AuthBindingsConfig {
     windows_sids: HashMap<String, String>,
     #[serde(default)]
     mtls_spkis: HashMap<String, String>,
-    #[serde(default)]
-    mtls_cns: HashMap<String, String>,
 }
 
 impl AuthBindingsConfig {
@@ -170,17 +176,10 @@ impl AuthBindingsConfig {
             }
             mtls_spkis.insert(normalized, v);
         }
-        if !self.mtls_cns.is_empty() {
-            tracing::warn!(
-                count = self.mtls_cns.len(),
-                "auth_bindings.mtls_cns is deprecated and ignored for authorization; configure auth_bindings.mtls_spkis"
-            );
-        }
         Ok(AuthBindings {
             unix_uids,
             windows_sids: self.windows_sids,
             mtls_spkis,
-            mtls_cns: self.mtls_cns,
         })
     }
 }
@@ -190,16 +189,15 @@ fn read_file_bytes_capped(
     max_bytes: u64,
     label: &str,
 ) -> Result<Zeroizing<Vec<u8>>, String> {
-    let mut buf = Zeroizing::new(Vec::new());
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed to read `{label}`: {e}"))?;
-    if (buf.len() as u64) > max_bytes {
-        return Err(format!(
+    let limit =
+        usize::try_from(max_bytes).map_err(|_| format!("invalid size limit for `{label}`"))?;
+    match SecretBuffer::read_from(file, limit) {
+        Ok(buf) => Ok(buf.into_inner()),
+        Err(err) if err.kind() == std::io::ErrorKind::InvalidData => Err(format!(
             "`{label}` exceeds maximum size of {max_bytes} bytes"
-        ));
+        )),
+        Err(err) => Err(format!("failed to read `{label}`: {err}")),
     }
-    Ok(buf)
 }
 
 fn read_file_to_string_capped(
@@ -310,22 +308,23 @@ fn unseal_mek_from_req(
 ) -> Result<kms_os::LockedBuf<32>, String> {
     if let Some(shares) = &req.shamir_shares {
         let prov = shamir_provider_from_sealed(sealed)?;
+        let shares: Vec<&str> = shares.iter().map(|share| share.as_str()).collect();
         return prov
-            .unseal_mek(sealed, UnsealInput::ShamirShares(shares))
+            .unseal_mek(sealed, UnsealInput::ShamirShares(&shares))
             .map_err(|e| e.to_string());
     }
     if let Some(pass) = &req.passphrase {
-        let p_bytes = Zeroizing::new(pass.as_bytes().to_vec());
+        let p_bytes = pass.as_str().as_bytes();
         if sealed.provider_id == kms_seal::PROVIDER_PBKDF2_V1 {
-            let prov = Pbkdf2SealProvider::new(p_bytes.to_vec(), kms_seal::PBKDF2_MIN_ITERATIONS)
+            let prov = Pbkdf2SealProvider::new(p_bytes, kms_seal::PBKDF2_MIN_ITERATIONS)
                 .map_err(|e| e.to_string())?;
             return prov
-                .unseal_mek(sealed, UnsealInput::Passphrase(p_bytes.as_slice()))
+                .unseal_mek(sealed, UnsealInput::Passphrase(p_bytes))
                 .map_err(|e| e.to_string());
         }
-        let prov = Argon2idSealProvider::new(p_bytes.to_vec()).map_err(|e| e.to_string())?;
+        let prov = Argon2idSealProvider::new(p_bytes).map_err(|e| e.to_string())?;
         return prov
-            .unseal_mek(sealed, UnsealInput::Passphrase(p_bytes.as_slice()))
+            .unseal_mek(sealed, UnsealInput::Passphrase(p_bytes))
             .map_err(|e| e.to_string());
     }
     if req.hardware {
@@ -434,18 +433,16 @@ fn open_services(
     }
 
     // COMP-06: warn immediately on unseal/startup if verified backup is missing or stale.
-    let last_bak = store
-        .get_meta(kms_store::META_LAST_VERIFIED_BACKUP)
-        .ok()
-        .flatten()
-        .and_then(|v| <[u8; 8]>::try_from(v.as_slice()).ok())
-        .map(u64::from_be_bytes)
-        .unwrap_or(0);
-    let max_age_secs = cfg.backup_max_age_hours.saturating_mul(3600);
-    if last_bak == 0 || kms_os::unix_now_secs().saturating_sub(last_bak) > max_age_secs {
+    store
+        .configure_backup_verifier(cfg.recovery_verifier.as_deref())
+        .map_err(|error| error.to_string())?;
+    let backup_health = store
+        .backup_health(cfg.recovery_verifier.as_deref(), cfg.backup_max_age_hours)
+        .map_err(|error| error.to_string())?;
+    if backup_health.stale {
         tracing::warn!(
             instance_uuid = %instance_uuid,
-            last_verified_backup_unix = last_bak,
+            backup_status = backup_health.status,
             backup_max_age_hours = cfg.backup_max_age_hours,
             "verified backup is missing or stale at unseal"
         );
@@ -456,7 +453,7 @@ fn open_services(
         instance_uuid,
         cfg.audit_max_segment_bytes,
         cfg.audit_rotate_daily,
-        cfg.audit_hmac_key.as_deref().copied(),
+        cfg.audit_hmac_key.as_deref().map(|key| &**key),
     )
     .map_err(|e| e.to_string())?;
 
@@ -479,7 +476,8 @@ struct DaemonLifecycle {
     backup_max_age_hours: u64,
     backup_dir: Option<PathBuf>,
     backup_signing_key_alias: Option<String>,
-    audit_hmac_key: Option<Zeroizing<[u8; 48]>>,
+    recovery_verifier: Option<Arc<RecoveryVerifier>>,
+    audit_hmac_key: Option<Arc<Zeroizing<[u8; 48]>>>,
     tpm_tcti: Option<String>,
     tpm_policy_mode: Option<String>,
     tpm_pcrs: Option<Vec<u32>>,
@@ -487,21 +485,12 @@ struct DaemonLifecycle {
 }
 
 impl LifecycleController for DaemonLifecycle {
-    fn unseal(
+    fn prepare_unseal(
         &self,
         req: &UnsealReq,
-        state: &AppState,
         auth_bindings: Arc<AuthBindings>,
         policies: Arc<RwLock<Vec<PolicyDoc>>>,
-    ) -> Result<Uuid, String> {
-        if state
-            .unsealed
-            .read()
-            .map_err(|_| "state lock poisoned".to_string())?
-            .is_some()
-        {
-            return Err("KMS is already unsealed".into());
-        }
+    ) -> Result<(UnsealedServices, bool), String> {
         let sealed_path = self.data_dir.join("sealed.mek");
         let sealed = read_sealed_header(&sealed_path).map_err(|e| e.to_string())?;
         let mek = unseal_mek_from_req(
@@ -512,23 +501,15 @@ impl LifecycleController for DaemonLifecycle {
             self.tpm_pcrs.as_deref(),
         )?;
         let uuid = sealed.instance_uuid;
-        let svc = open_services(
-            self,
-            uuid,
-            mek,
-            auth_bindings,
-            policies,
-            &state.policies_db_managed,
-        )?;
-        let mut guard = state
-            .unsealed
-            .write()
-            .map_err(|_| "state lock poisoned".to_string())?;
-        if guard.is_some() {
-            return Err("KMS is already unsealed".into());
-        }
-        *guard = Some(svc);
-        Ok(uuid)
+        let staged_policies = Arc::new(RwLock::new(
+            policies
+                .read()
+                .map_err(|_| "policy lock poisoned".to_string())?
+                .clone(),
+        ));
+        let managed = AtomicBool::new(false);
+        let svc = open_services(self, uuid, mek, auth_bindings, staged_policies, &managed)?;
+        Ok((svc, managed.load(Ordering::Acquire)))
     }
 
     fn backup_config(&self) -> Option<BackupRuntimeConfig> {
@@ -536,7 +517,6 @@ impl LifecycleController for DaemonLifecycle {
             data_dir: self.data_dir.clone(),
             audit_dir: self.audit_dir.clone(),
             backup_dir: self.backup_dir.clone(),
-            backup_max_age_hours: self.backup_max_age_hours,
             recipient_kem: self.recipient_kem.clone(),
             audit_hmac_key: self.audit_hmac_key.clone(),
             signing_key_alias: self.backup_signing_key_alias.clone(),
@@ -561,95 +541,38 @@ impl std::fmt::Debug for DaemonLifecycle {
 
 fn try_auto_unseal(
     lc: &DaemonLifecycle,
-    mode: Option<&str>,
+    mode: Option<UnsealMode>,
 ) -> Result<Option<(Uuid, kms_os::LockedBuf<32>)>, Box<dyn std::error::Error>> {
-    // Validate mode upfront so typos/unsupported modes always fail closed even if sealed.mek is absent.
-    match mode {
-        None | Some("env-passphrase") | Some("env-shamir") => {}
-        #[cfg(all(target_os = "linux", feature = "tpm2"))]
-        Some("tpm2") => {}
-        #[cfg(not(all(target_os = "linux", feature = "tpm2")))]
-        Some("tpm2") => {
-            return Err(
-                "unseal_mode=\"tpm2\" requires a Linux build with the `tpm2` feature enabled"
-                    .into(),
-            );
-        }
-        Some(other) => {
-            return Err(format!("unknown or unsupported unseal_mode `{other}`").into());
-        }
-    }
-
-    let Some(mode) = mode else {
+    let Some(UnsealMode::Tpm2) = mode else {
         return Ok(None);
     };
-    let sealed_path = lc.data_dir.join("sealed.mek");
-    match std::fs::symlink_metadata(&sealed_path) {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e.into()),
+    #[cfg(not(all(target_os = "linux", feature = "tpm2")))]
+    {
+        let _ = lc;
+        Err("unseal_mode=\"tpm2\" requires a Linux build with the `tpm2` feature enabled".into())
     }
-    let sealed = read_sealed_header(&sealed_path)?;
-
-    match mode {
-        "env-passphrase" => {
-            tracing::warn!(
-                "unseal_mode=\"env-passphrase\" reads KMS_UNSEAL_PASSPHRASE from env; prefer `kms-cli unseal` over IPC or systemd LoadCredential="
-            );
-            let pass_raw = match std::env::var("KMS_UNSEAL_PASSPHRASE") {
-                Ok(v) => Zeroizing::new(v),
-                Err(std::env::VarError::NotPresent) => return Ok(None),
-                Err(e) => return Err(format!("invalid KMS_UNSEAL_PASSPHRASE env var: {e}").into()),
-            };
-            let p_bytes = Zeroizing::new(pass_raw.as_bytes().to_vec());
-            let mek = if sealed.provider_id == kms_seal::PROVIDER_PBKDF2_V1 {
-                let prov =
-                    Pbkdf2SealProvider::new(p_bytes.to_vec(), kms_seal::PBKDF2_MIN_ITERATIONS)?;
-                prov.unseal_mek(&sealed, UnsealInput::Passphrase(p_bytes.as_slice()))?
-            } else {
-                let prov = Argon2idSealProvider::new(p_bytes.to_vec())?;
-                prov.unseal_mek(&sealed, UnsealInput::Passphrase(p_bytes.as_slice()))?
-            };
-            Ok(Some((sealed.instance_uuid, mek)))
+    #[cfg(all(target_os = "linux", feature = "tpm2"))]
+    {
+        let sealed_path = lc.data_dir.join("sealed.mek");
+        match std::fs::symlink_metadata(&sealed_path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
         }
-        "env-shamir" => {
-            tracing::warn!(
-                "unseal_mode=\"env-shamir\" reads KMS_UNSEAL_SHAMIR_SHARES from env; prefer `kms-cli unseal` over IPC or systemd LoadCredential="
-            );
-            let raw = match std::env::var("KMS_UNSEAL_SHAMIR_SHARES") {
-                Ok(v) => Zeroizing::new(v),
-                Err(std::env::VarError::NotPresent) => return Ok(None),
-                Err(e) => {
-                    return Err(format!("invalid KMS_UNSEAL_SHAMIR_SHARES env var: {e}").into());
-                }
-            };
-            let shares: Zeroizing<Vec<String>> = Zeroizing::new(
-                raw.split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-            );
-            let prov = shamir_provider_from_sealed(&sealed)?;
-            let mek = prov.unseal_mek(&sealed, UnsealInput::ShamirShares(&shares))?;
-            Ok(Some((sealed.instance_uuid, mek)))
-        }
-        #[cfg(all(target_os = "linux", feature = "tpm2"))]
-        "tpm2" => {
-            let req = UnsealReq {
-                shamir_shares: None,
-                passphrase: None,
-                hardware: true,
-            };
-            let mek = unseal_mek_from_req(
-                &sealed,
-                &req,
-                lc.tpm_tcti.clone(),
-                lc.tpm_policy_mode.as_deref(),
-                lc.tpm_pcrs.as_deref(),
-            )?;
-            Ok(Some((sealed.instance_uuid, mek)))
-        }
-        other => Err(format!("unknown or unsupported unseal_mode `{other}`").into()),
+        let sealed = read_sealed_header(&sealed_path)?;
+        let req = UnsealReq {
+            shamir_shares: None,
+            passphrase: None,
+            hardware: true,
+        };
+        let mek = unseal_mek_from_req(
+            &sealed,
+            &req,
+            lc.tpm_tcti.clone(),
+            lc.tpm_policy_mode.as_deref(),
+            lc.tpm_pcrs.as_deref(),
+        )?;
+        Ok(Some((sealed.instance_uuid, mek)))
     }
 }
 
@@ -684,15 +607,10 @@ fn load_hex48_key_file(
     };
     let file = open_verified_private_file(p)?;
     let text = read_file_to_string_capped(file, MAX_KEY_FILE_BYTES, &p.display().to_string())?;
-    let raw = Zeroizing::new(hex::decode(text.trim())?);
-    if raw.len() != 48 {
-        return Err(format!(
-            "{field_name} must contain exactly 48 hex-encoded bytes (96 hex chars)"
-        )
-        .into());
-    }
     let mut key = Zeroizing::new([0u8; 48]);
-    key.copy_from_slice(raw.as_slice());
+    hex::decode_to_slice(text.trim(), key.as_mut()).map_err(|_| {
+        format!("{field_name} must contain exactly 48 hex-encoded bytes (96 hex chars)")
+    })?;
     Ok(Some(key))
 }
 
@@ -779,6 +697,7 @@ async fn run_daemon(
     cfg_path: PathBuf,
     external_stop: Option<tokio::sync::oneshot::Receiver<()>>,
     on_ready: Option<Box<dyn FnOnce() + Send>>,
+    on_stopping: Option<Box<dyn FnOnce() + Send>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let cfg_file = open_verified_readonly_config_file(&cfg_path)?;
     let cfg_text = read_file_to_string_capped(
@@ -810,6 +729,15 @@ async fn run_daemon(
     )?;
     let audit_hmac_key = load_audit_hmac_key(cfg.audit_hmac_key_file.as_ref())?;
     let step_up_hmac_key = load_step_up_hmac_key(cfg.step_up_hmac_key_file.as_ref())?;
+    let recovery_verifier = cfg
+        .backup_recovery_verifier_pubkey_b64
+        .as_deref()
+        .map(|key| -> Result<_, Box<dyn std::error::Error>> {
+            let pin = RecoveryVerifier::new(B64.decode(key.trim())?)
+                .map_err(|_| "invalid ML-DSA-65 backup recovery verifier public key")?;
+            Ok(Arc::new(pin))
+        })
+        .transpose()?;
     let lifecycle = Arc::new(DaemonLifecycle {
         data_dir: cfg.data_dir.clone(),
         audit_dir: cfg.audit_dir.clone(),
@@ -819,7 +747,8 @@ async fn run_daemon(
         backup_max_age_hours: cfg.backup_max_age_hours.max(1),
         backup_dir: cfg.backup_dir.clone(),
         backup_signing_key_alias: cfg.backup_signing_key_alias.clone(),
-        audit_hmac_key,
+        recovery_verifier: recovery_verifier.clone(),
+        audit_hmac_key: audit_hmac_key.map(Arc::new),
         tpm_tcti: cfg.tpm_tcti.clone(),
         tpm_policy_mode: cfg.tpm_policy_mode.clone(),
         tpm_pcrs: cfg.tpm_pcrs.clone(),
@@ -843,7 +772,7 @@ async fn run_daemon(
         Err(e) => return Err(e.into()),
     };
 
-    let state = match try_auto_unseal(&lifecycle, cfg.unseal_mode.as_deref())? {
+    let state = match try_auto_unseal(&lifecycle, cfg.unseal_mode)? {
         Some((instance_uuid, mek)) => {
             let db_managed = AtomicBool::new(false);
             let svc = open_services(
@@ -876,259 +805,67 @@ async fn run_daemon(
             )
             .with_step_up_hmac_key(step_up_hmac_key)
         }
-    };
+    }
+    .with_recovery_verifier(recovery_verifier);
 
-    // PERF-02 / PERF-17: dedicated systemd watchdog task completely decoupled from blocking redb
-    // writes so backup/compaction/flush cannot starve WatchdogSec=30s and cause SIGABRT.
-    let (bg_stop_tx, mut wd_stop_rx) = tokio::sync::watch::channel(false);
-    let mut gc_stop_rx = bg_stop_tx.subscribe();
-    let wd_task = tokio::spawn(async move {
-        let mut wd_tick = tokio::time::interval(Duration::from_secs(5));
-        wd_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = wd_tick.tick() => notify_systemd_watchdog(),
-                _ = wd_stop_rx.changed() => break,
-            }
-        }
-    });
-    let bg_state = state.clone();
-    let gc_task = tokio::spawn(async move {
-        let mut flush_tick = tokio::time::interval(Duration::from_secs(5));
-        flush_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut gc_tick = tokio::time::interval(Duration::from_secs(60));
-        gc_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = gc_stop_rx.changed() => break,
-                _ = flush_tick.tick() => {
-                    if let Some(svc) = bg_state.unsealed.read().ok().and_then(|g| g.clone()) {
-                        let k = svc.keys.clone();
-                        match tokio::task::spawn_blocking(move || k.flush_usage_deltas()).await {
-                            Ok(Err(e)) => tracing::warn!(error = %e, "flush_usage_deltas failed"),
-                            Err(e) => tracing::error!(error = %e, "flush_usage_deltas panicked"),
-                            Ok(Ok(_)) => {}
-                        }
-                    }
-                }
-                _ = gc_tick.tick() => {
-                    if let Some(svc) = bg_state.unsealed.read().ok().and_then(|g| g.clone()) {
-                        let l = svc.leases.clone();
-                        let k = svc.keys.clone();
-                        match tokio::task::spawn_blocking(move || l.sweep_expired()).await {
-                            Ok(Err(e)) => tracing::warn!(error = %e, "lease sweep_expired failed"),
-                            Err(e) => tracing::error!(error = %e, "lease sweep_expired panicked"),
-                            Ok(Ok(_)) => {}
-                        }
-                        match tokio::task::spawn_blocking(move || k.purge_expired_deletions()).await {
-                            Ok(Err(e)) => tracing::warn!(error = %e, "purge_expired_deletions failed"),
-                            Err(e) => tracing::error!(error = %e, "purge_expired_deletions panicked"),
-                            Ok(Ok(n)) if n > 0 => tracing::info!(purged = n, "purged expired key deletions"),
-                            Ok(Ok(_)) => {}
-                        }
-                    }
-                }
-            }
-        }
-    });
-
-    let router = build_router(state.clone());
-
-    // Optional PQ mTLS listener.
-    let mtls_task = if let Some(ref mtls) = cfg.mtls {
-        let tls_cfg = kms_transport::load_pq_mtls_config_from_pem_files(
+    let mtls = if let Some(mtls) = &cfg.mtls {
+        let tls = kms_transport::load_pq_mtls_config_from_pem_files(
             &mtls.server_cert_pem,
             &mtls.server_key_pem,
             &mtls.client_ca_pem,
             mtls.cnsa2_strict,
         )?;
-        let tcp_listener = tokio::net::TcpListener::bind(&mtls.listen_addr).await?;
-        tracing::info!(addr = %mtls.listen_addr, cnsa2_strict = mtls.cnsa2_strict, "kms-daemon listening on PQ mTLS");
-        let app_mtls = router.clone();
-        Some(tokio::spawn(async move {
-            if let Err(e) = kms_transport::serve_mtls(tcp_listener, tls_cfg, app_mtls).await {
-                tracing::error!(error = %e, "PQ mTLS listener terminated");
-            }
-        }))
+        let listener = tokio::net::TcpListener::bind(&mtls.listen_addr).await?;
+        tracing::info!(addr = %listener.local_addr()?, "bound PQ mTLS listener");
+        Some((listener, tls))
     } else {
         None
     };
 
     #[cfg(unix)]
-    {
+    let (listener, socket_path, mut signals, mut sighup) = {
+        use std::os::unix::fs::MetadataExt;
         use tokio::signal::unix::{SignalKind, signal};
-
-        let (listener, _sock_lock, socket_activated) = match take_systemd_unix_listener()? {
-            Some(l) => {
-                tracing::info!("using systemd socket-activated Unix domain socket (fd 3)");
-                (l, None, true)
-            }
+        let signals = (
+            signal(SignalKind::interrupt())?,
+            signal(SignalKind::terminate())?,
+        );
+        let sighup = signal(SignalKind::hangup())?;
+        let (listener, socket_path) = match take_systemd_unix_listener()? {
+            Some(listener) => (listener, None),
             None => {
-                let (l, lock) = kms_transport::bind_unix_socket_guarded(&cfg.socket_path)?;
-                (l, Some(lock), false)
+                let (listener, lock) = kms_transport::bind_unix_socket_guarded(&cfg.socket_path)?;
+                let metadata = std::fs::symlink_metadata(&cfg.socket_path)?;
+                (
+                    listener,
+                    Some(OwnedSocket {
+                        path: cfg.socket_path.clone(),
+                        identity: (metadata.dev(), metadata.ino()),
+                        _lock: lock,
+                    }),
+                )
             }
         };
         if cfg.enable_seccomp {
             install_seccomp_filter(SeccompPolicy::default())?;
         }
-        notify_systemd_ready();
-        if let Some(cb) = on_ready {
-            cb();
-        }
-        tracing::info!(
-            socket = %cfg.socket_path.display(),
-            socket_activated,
-            "kms-daemon listening on UDS"
-        );
-
-        let allow_root = cfg.allow_root_cli;
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sighup = signal(SignalKind::hangup())?;
-        let pdir_reload = cfg.policy_dir.clone();
-        let pol_reload = policies.clone();
-        let state_reload = state.clone();
-        let stop_rx = external_stop;
-        let mut listener_failed = false;
-
-        tokio::select! {
-            res = kms_transport::serve_unix(listener, router, allow_root) => {
-                if let Err(e) = res {
-                    listener_failed = true;
-                    tracing::error!(error = %e, "UDS listener terminated");
-                }
-            }
-            _ = async {
-                if let Some(rx) = stop_rx {
-                    let _ = rx.await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                tracing::info!("external stop signal received; sealing state");
-            }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("SIGINT received; sealing state");
-            }
-            _ = sigterm.recv() => {
-                tracing::info!("SIGTERM received; sealing state");
-            }
-            _ = async {
-                loop {
-                    let _ = sighup.recv().await;
-                    let _policy_guard = state_reload.policy_write_lock.lock().await;
-                    if state_reload.policies_db_managed.load(Ordering::Acquire) {
-                        tracing::warn!(
-                            "SIGHUP ignored for policy_dir because T_POLICIES overrides disk policies; update via POST /v1/policy/apply"
-                        );
-                        continue;
-                    }
-                    let svc_opt = state_reload
-                        .unsealed
-                        .read()
-                        .ok()
-                        .and_then(|g| g.clone());
-                    if let Some(svc) = svc_opt {
-                        let store = svc.store.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            load_policies_from_store(&store).map_err(|e| e.to_string())
-                        })
-                        .await
-                        {
-                            Ok(Ok(db_policies)) if !db_policies.is_empty() => {
-                                state_reload
-                                    .policies_db_managed
-                                    .store(true, Ordering::Release);
-                                tracing::warn!(
-                                    "SIGHUP ignored for policy_dir because T_POLICIES overrides disk policies; update via POST /v1/policy/apply"
-                                );
-                                continue;
-                            }
-                            Ok(Ok(_)) => {}
-                            Ok(Err(e)) => {
-                                tracing::error!(
-                                    error = %e,
-                                    "SIGHUP aborted: failed to read T_POLICIES; keeping previous policies"
-                                );
-                                continue;
-                            }
-                            Err(e) => {
-                                tracing::error!(
-                                    error = %e,
-                                    "SIGHUP aborted: T_POLICIES reader task failed; keeping previous policies"
-                                );
-                                continue;
-                            }
-                        }
-                    }
-                    let pdir = pdir_reload.clone();
-                    match tokio::task::spawn_blocking(move || load_policies_from_dir(pdir.as_ref()))
-                        .await
-                    {
-                        Ok(Ok(new_docs)) => match pol_reload.write() {
-                            Ok(mut g) => {
-                                let count = new_docs.len();
-                                *g = new_docs;
-                                tracing::info!(count, "SIGHUP reloaded policies from disk");
-                            }
-                            Err(_) => {
-                                tracing::error!("SIGHUP policy reload failed: policy lock poisoned");
-                            }
-                        },
-                        Ok(Err(e)) => {
-                            tracing::error!(error = %e, "SIGHUP policy reload failed; keeping previous policies");
-                        }
-                        Err(e) => {
-                            tracing::error!(error = %e, "SIGHUP policy reload task failed; keeping previous policies");
-                        }
-                    }
-                }
-            } => {}
-        }
-
-        if let Some(t) = mtls_task {
-            t.abort();
-        }
-        let _ = bg_stop_tx.send(true);
-        let _ = wd_task.await;
-        let _ = gc_task.await;
-        // Flush deltas, audit shutdown, seal memory, and unlink socket (unless socket-activated).
-        let taken = state.unsealed.write().ok().and_then(|mut g| g.take());
-        if let Some(svc) = taken {
-            let k = svc.keys.clone();
-            match tokio::task::spawn_blocking(move || k.flush_usage_deltas()).await {
-                Ok(Err(e)) => tracing::error!(error = %e, "shutdown flush_usage_deltas failed"),
-                Err(e) => tracing::error!(error = %e, "shutdown flush_usage_deltas task failed"),
-                Ok(Ok(_)) => {}
-            }
-            let outcome = if listener_failed { "ERROR" } else { "ALLOW" };
-            let err_code = listener_failed.then(|| "ListenerError".to_string());
-            if let Err(e) = svc
-                .audit
-                .append_server("kms:DaemonShutdown", "sealed", outcome, err_code)
-                .await
-            {
-                tracing::error!(error = %e, "failed to record kms:DaemonShutdown audit event");
-            }
-        }
-        if !socket_activated {
-            let _ = std::fs::remove_file(&cfg.socket_path);
-        }
-    }
+        tracing::info!(socket = %cfg.socket_path.display(), socket_activated = socket_path.is_none(), "bound local IPC");
+        (listener, socket_path, signals, sighup)
+    };
 
     #[cfg(target_os = "windows")]
-    {
+    let (listener, pipe_name, sddl, mut interrupt) = {
         let _ = cfg.enable_seccomp;
-        // COMP-02: build explicit protected SDDL granting GA to SY/BA and GRGW to configured SIDs.
+        let interrupt = tokio::signal::windows::ctrl_c()?;
         let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
         for sid in &cfg.windows_pipe_allowed_sids {
             let trimmed = sid.trim();
-            let valid_sid = trimmed.strip_prefix("S-1-").is_some_and(|rest| {
+            if !trimmed.strip_prefix("S-1-").is_some_and(|rest| {
                 !rest.is_empty()
                     && rest
                         .split('-')
                         .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            });
-            if !valid_sid {
+            }) {
                 return Err(format!(
                     "invalid Windows SID `{trimmed}` in windows_pipe_allowed_sids"
                 )
@@ -1137,58 +874,256 @@ async fn run_daemon(
             sddl.push_str(&format!("(A;;GRGW;;;{trimmed})"));
         }
         let pipe_name = cfg.socket_path.to_string_lossy().to_string();
-        let stop_rx = external_stop;
-        notify_systemd_ready();
-        if let Some(cb) = on_ready {
-            cb();
+        let listener = kms_transport::create_windows_named_pipe(&pipe_name, &sddl, true)?;
+        (listener, pipe_name, sddl, interrupt)
+    };
+
+    let (stop, stop_rx) = tokio::sync::watch::channel(false);
+    let (failure_tx, mut failure_rx) = tokio::sync::mpsc::unbounded_channel();
+    let control = kms_transport::ListenerControl::new(stop_rx.clone(), failure_tx);
+    let app = build_router(state.clone());
+    let mut workers = tokio::task::JoinSet::new();
+    let local_control = control.clone();
+    #[cfg(unix)]
+    workers.spawn(kms_transport::serve_unix(
+        listener,
+        app.clone(),
+        cfg.allow_root_cli,
+        local_control,
+    ));
+    #[cfg(target_os = "windows")]
+    workers.spawn(kms_transport::serve_windows(
+        listener,
+        pipe_name,
+        sddl,
+        app.clone(),
+        local_control,
+    ));
+    if let Some((listener, tls)) = mtls {
+        workers.spawn(kms_transport::serve_mtls(listener, tls, app, control));
+    } else {
+        drop(control);
+    }
+    workers.spawn(run_maintenance(state.clone(), stop_rx.clone()));
+
+    #[cfg(unix)]
+    {
+        let state = state.clone();
+        let mut stopped = stop_rx;
+        let policy_dir = cfg.policy_dir.clone();
+        workers.spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = wait_for_stop(&mut stopped) => return Ok(()),
+                    signal = sighup.recv() => {
+                        if signal.is_none() {
+                            return Err(std::io::Error::other("SIGHUP listener stopped").into());
+                        }
+                        reload_policies(&state, policy_dir.clone()).await?;
+                    }
+                }
+            }
+        });
+    }
+
+    notify_systemd_ready();
+    if let Some(ready) = on_ready {
+        ready();
+    }
+    let (watchdog_stop, mut watchdog_rx) = tokio::sync::watch::channel(false);
+    let watchdog = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(5));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = watchdog_rx.wait_for(|stop| *stop) => break,
+                _ = tick.tick() => notify_systemd_watchdog(),
+            }
         }
-        let mut listener_failed = false;
+    });
+
+    let os_stop = async {
+        #[cfg(unix)]
         tokio::select! {
-            res = kms_transport::serve_windows(pipe_name, sddl.to_string(), router) => {
-                if let Err(e) = res {
-                    listener_failed = true;
-                    tracing::error!(error = %e, "Windows Named Pipe listener terminated");
+            _ = signals.0.recv() => {}
+            _ = signals.1.recv() => {}
+        }
+        #[cfg(target_os = "windows")]
+        let _ = interrupt.recv().await;
+    };
+    let mut error = tokio::select! {
+        biased;
+        failure = failure_rx.recv() => Some(match failure {
+            Some((listener, cause)) => format!("{listener} failed: {cause}"),
+            None => "listener reporting channel closed".into(),
+        }),
+        joined = workers.join_next() => Some(worker_error(joined).unwrap_or_else(|| "daemon worker exited before shutdown".into())),
+        _ = os_stop => None,
+        _ = async {
+            match external_stop {
+                Some(rx) => { let _ = rx.await; }
+                None => std::future::pending().await,
+            }
+        } => None,
+    };
+
+    if let Err(cause) = state.stop_admission() {
+        error.get_or_insert(cause);
+    }
+    if let Some(stopping) = on_stopping {
+        stopping();
+    }
+    stop.send_replace(true);
+    while let Some(result) = workers.join_next().await {
+        if let Some(cause) = worker_error(Some(result)) {
+            error.get_or_insert(cause);
+        }
+    }
+    if let Err(cause) = state
+        .shutdown(error.as_deref().map(|_| "SupervisorError"))
+        .await
+    {
+        tracing::error!(%cause, "daemon shutdown was not fully acknowledged");
+        error.get_or_insert(cause);
+    }
+    #[cfg(unix)]
+    drop(socket_path);
+    watchdog_stop.send_replace(true);
+    if let Err(cause) = watchdog.await {
+        error.get_or_insert_with(|| cause.to_string());
+    }
+    match error {
+        Some(error) => Err(error.into()),
+        None => Ok(()),
+    }
+}
+
+fn worker_error(
+    joined: Option<Result<Result<(), kms_transport::TransportError>, tokio::task::JoinError>>,
+) -> Option<String> {
+    match joined {
+        Some(Ok(Ok(()))) => None,
+        Some(Ok(Err(error))) => Some(error.to_string()),
+        Some(Err(error)) => Some(error.to_string()),
+        None => Some("daemon worker set is empty".into()),
+    }
+}
+
+#[cfg(unix)]
+struct OwnedSocket {
+    path: PathBuf,
+    identity: (u64, u64),
+    _lock: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Drop for OwnedSocket {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        let removed = std::fs::symlink_metadata(&self.path).and_then(|metadata| {
+            if self.identity == (metadata.dev(), metadata.ino()) {
+                std::fs::remove_file(&self.path)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(error) = removed
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::error!(%error, path = %self.path.display(), "failed to remove daemon socket");
+        }
+    }
+}
+
+async fn run_maintenance(
+    state: AppState,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), kms_transport::TransportError> {
+    let mut flush = tokio::time::interval(Duration::from_secs(5));
+    let mut sweep = tokio::time::interval(Duration::from_secs(60));
+    flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            _ = wait_for_stop(&mut stop) => return Ok(()),
+            _ = flush.tick() => {
+                if let Some(Err(error)) = state.maintain(|svc| svc.keys.flush_usage_deltas())
+                    .await.map_err(std::io::Error::other)?
+                {
+                    tracing::warn!(%error, "usage delta flush failed");
                 }
             }
-            _ = async {
-                if let Some(rx) = stop_rx {
-                    let _ = rx.await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
-                tracing::info!("SCM stop signal received; sealing state");
-            }
-            _ = tokio::signal::ctrl_c() => {
-                tracing::info!("shutdown signal received; sealing state");
-            }
-        }
-        if let Some(t) = mtls_task {
-            t.abort();
-        }
-        let _ = bg_stop_tx.send(true);
-        let _ = wd_task.await;
-        let _ = gc_task.await;
-        let taken = state.unsealed.write().ok().and_then(|mut g| g.take());
-        if let Some(svc) = taken {
-            let k = svc.keys.clone();
-            match tokio::task::spawn_blocking(move || k.flush_usage_deltas()).await {
-                Ok(Err(e)) => tracing::error!(error = %e, "shutdown flush_usage_deltas failed"),
-                Err(e) => tracing::error!(error = %e, "shutdown flush_usage_deltas task failed"),
-                Ok(Ok(_)) => {}
-            }
-            let outcome = if listener_failed { "ERROR" } else { "ALLOW" };
-            let err_code = listener_failed.then(|| "ListenerError".to_string());
-            if let Err(e) = svc
-                .audit
-                .append_server("kms:DaemonShutdown", "sealed", outcome, err_code)
-                .await
-            {
-                tracing::error!(error = %e, "failed to record kms:DaemonShutdown audit event");
+            _ = sweep.tick() => {
+                state.maintain(|svc| {
+                    if let Err(error) = svc.leases.sweep_expired() {
+                        tracing::warn!(%error, "lease sweep failed");
+                    }
+                    match svc.keys.purge_expired_deletions() {
+                        Ok(n) if n > 0 => tracing::info!(purged = n, "purged expired key deletions"),
+                        Err(error) => tracing::warn!(%error, "key purge failed"),
+                        _ => {}
+                    }
+                }).await.map_err(std::io::Error::other)?;
             }
         }
     }
+}
 
+async fn wait_for_stop(stop: &mut tokio::sync::watch::Receiver<bool>) {
+    let _ = stop.wait_for(|stopped| *stopped).await;
+}
+
+#[cfg(unix)]
+async fn reload_policies(
+    state: &AppState,
+    policy_dir: Option<PathBuf>,
+) -> Result<(), kms_transport::TransportError> {
+    let _guard = state.policy_write_lock.lock().await;
+    if state.policies_db_managed.load(Ordering::Acquire) {
+        tracing::warn!("SIGHUP ignored for database-managed policy");
+        return Ok(());
+    }
+    let policies = state.policies.clone();
+    let managed = state.policies_db_managed.clone();
+    let publish = |policies: &RwLock<Vec<PolicyDoc>>, path: Option<&PathBuf>| {
+        match load_policies_from_dir(path) {
+            Ok(docs) => {
+                let mut current = policies
+                    .write()
+                    .map_err(|_| std::io::Error::other("policy lock poisoned"))?;
+                *current = docs;
+                tracing::info!(count = current.len(), "SIGHUP reloaded policies from disk");
+            }
+            Err(error) => tracing::error!(%error, "SIGHUP failed; keeping previous policies"),
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let path = policy_dir.clone();
+    let active = state.maintain(move |svc| {
+        match load_policies_from_store(&svc.store) {
+            Ok(docs) if !docs.is_empty() => {
+                managed.store(true, Ordering::Release);
+                tracing::warn!("SIGHUP ignored for database-managed policy");
+                Ok(())
+            }
+            Ok(_) => publish(&policies, path.as_ref()),
+            Err(error) => {
+                tracing::error!(%error, "SIGHUP could not load database policy; keeping previous policies");
+                Ok(())
+            }
+        }
+    }).await.map_err(std::io::Error::other)?;
+    if let Some(result) = active {
+        result?;
+    } else if state.is_sealed() {
+        let policies = state.policies.clone();
+        tokio::task::spawn_blocking(move || publish(&policies, policy_dir.as_ref()))
+            .await
+            .map_err(std::io::Error::other)??;
+    }
     Ok(())
 }
 
@@ -1233,31 +1168,41 @@ fn run_windows_service_dispatcher(cfg_path: PathBuf) -> Result<(), Box<dyn std::
                 wait_hint: Duration::from_secs(30),
                 process_id: None,
             });
-            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
             let ready_handle = status_handle;
-            let ready_watcher = std::thread::spawn(move || {
-                if ready_rx.blocking_recv().is_ok() {
-                    let _ = ready_handle.set_service_status(ServiceStatus {
-                        service_type: ServiceType::OWN_PROCESS,
-                        current_state: ServiceState::Running,
-                        controls_accepted: ServiceControlAccept::STOP
-                            | ServiceControlAccept::SHUTDOWN,
-                        exit_code: ServiceExitCode::Win32(0),
-                        checkpoint: 0,
-                        wait_hint: Duration::default(),
-                        process_id: None,
-                    });
-                }
+            let stop_handle = status_handle;
+            let on_ready = Box::new(move || {
+                let _ = ready_handle.set_service_status(ServiceStatus {
+                    service_type: ServiceType::OWN_PROCESS,
+                    current_state: ServiceState::Running,
+                    controls_accepted: ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN,
+                    exit_code: ServiceExitCode::Win32(0),
+                    checkpoint: 0,
+                    wait_hint: Duration::default(),
+                    process_id: None,
+                });
+            });
+            let on_stopping = Box::new(move || {
+                let _ = stop_handle.set_service_status(ServiceStatus {
+                    service_type: ServiceType::OWN_PROCESS,
+                    current_state: ServiceState::StopPending,
+                    controls_accepted: ServiceControlAccept::empty(),
+                    exit_code: ServiceExitCode::Win32(0),
+                    checkpoint: 1,
+                    wait_hint: Duration::from_secs(30),
+                    process_id: None,
+                });
             });
             let exit_code = match (
                 WINDOWS_CFG_PATH.get().cloned(),
                 tokio::runtime::Runtime::new(),
             ) {
                 (Some(cfg), Ok(rt)) => {
-                    let on_ready = Box::new(move || {
-                        let _ = ready_tx.send(());
-                    });
-                    match rt.block_on(run_daemon(cfg, Some(stop_rx), Some(on_ready))) {
+                    match rt.block_on(run_daemon(
+                        cfg,
+                        Some(stop_rx),
+                        Some(on_ready),
+                        Some(on_stopping),
+                    )) {
                         Ok(()) => 0,
                         Err(e) => {
                             tracing::error!(error = %e, "Windows service daemon failed");
@@ -1274,7 +1219,6 @@ fn run_windows_service_dispatcher(cfg_path: PathBuf) -> Result<(), Box<dyn std::
                     1
                 }
             };
-            let _ = ready_watcher.join();
             let _ = status_handle.set_service_status(ServiceStatus {
                 service_type: ServiceType::OWN_PROCESS,
                 current_state: ServiceState::Stopped,
@@ -1358,5 +1302,28 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let rt = tokio::runtime::Runtime::new()?;
-    rt.block_on(run_daemon(cfg_path, None, None))
+    rt.block_on(run_daemon(cfg_path, None, None, None))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn removed_auth_configuration_fails_closed() {
+        let base = r#"
+data_dir = "data"
+audit_dir = "audit"
+socket_path = "socket"
+"#;
+        assert!(toml::from_str::<DaemonConfig>(base).is_ok());
+        let tpm = format!("{base}unseal_mode = \"tpm2\"");
+        assert!(toml::from_str::<DaemonConfig>(&tpm).is_ok());
+        for mode in ["env-passphrase", "env-shamir"] {
+            let config = format!("{base}unseal_mode = \"{mode}\"");
+            assert!(toml::from_str::<DaemonConfig>(&config).is_err());
+        }
+        let config = format!("{base}[auth_bindings.mtls_cns]\n\"example.test\" = \"svc:test\"");
+        assert!(toml::from_str::<DaemonConfig>(&config).is_err());
+    }
 }

@@ -2,12 +2,15 @@
 //! RFC 4648 Base64 strings (never JSON integer arrays) and zeroizing temporary decode buffers.
 
 use std::fmt;
+use std::io::{self, Read, Write};
 
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+pub const MAX_RPC_REQUEST_BYTES: usize = 256 * 1024;
+pub const MAX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
 
 fn b64_encode_zeroizing(input: &[u8]) -> Zeroizing<String> {
     let cap = input.len().div_ceil(3) * 4;
@@ -54,7 +57,7 @@ fn b64_val(b: u8) -> Option<u8> {
     }
 }
 
-fn b64_decode_zeroizing(input: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+pub fn b64_decode_zeroizing(input: &str) -> Result<Zeroizing<Vec<u8>>, &'static str> {
     let bytes = input.as_bytes();
     if bytes.is_empty() {
         return Ok(Zeroizing::new(Vec::new()));
@@ -139,7 +142,14 @@ where
     d.deserialize_str(Base64ZeroizingVisitor)
 }
 
-struct Base64Ref<'a>(&'a [u8]);
+/// Serializes borrowed bytes without leaving an unguarded Base64 string.
+pub struct Base64Ref<'a>(pub &'a [u8]);
+
+impl fmt::Debug for Base64Ref<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Base64Ref([REDACTED])")
+    }
+}
 
 impl Serialize for Base64Ref<'_> {
     fn serialize<S>(&self, s: S) -> Result<S::Ok, S::Error>
@@ -148,6 +158,114 @@ impl Serialize for Base64Ref<'_> {
     {
         let encoded = b64_encode_zeroizing(self.0);
         s.serialize_str(encoded.as_str())
+    }
+}
+
+/// Text that remains guarded even when a subsequent field fails deserialization.
+#[derive(Debug)]
+pub struct SecretText(Zeroizing<String>);
+
+impl SecretText {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn into_inner(self) -> Zeroizing<String> {
+        self.0
+    }
+
+    pub fn decode_base64(self) -> Result<Zeroizing<Vec<u8>>, &'static str> {
+        b64_decode_zeroizing(self.as_str())
+    }
+}
+
+impl From<Zeroizing<String>> for SecretText {
+    fn from(value: Zeroizing<String>) -> Self {
+        Self(value)
+    }
+}
+
+impl AsRef<[u8]> for SecretText {
+    fn as_ref(&self) -> &[u8] {
+        self.as_str().as_bytes()
+    }
+}
+
+impl<'de> Deserialize<'de> for SecretText {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        String::deserialize(d).map(Zeroizing::new).map(Self)
+    }
+}
+
+/// Bounded owner for serialized or collected bytes. Growth drops and wipes the
+/// previous allocation before reusing the buffer.
+#[derive(Debug)]
+pub struct SecretBuffer {
+    bytes: Zeroizing<Vec<u8>>,
+    limit: usize,
+}
+
+impl SecretBuffer {
+    pub fn new(limit: usize) -> Self {
+        Self {
+            bytes: Zeroizing::new(Vec::new()),
+            limit,
+        }
+    }
+
+    pub fn append(&mut self, input: &[u8]) -> io::Result<()> {
+        let len = self.bytes.len().saturating_add(input.len());
+        if len > self.limit {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "size limit exceeded",
+            ));
+        }
+        if len > self.bytes.capacity() {
+            let capacity = len
+                .max(self.bytes.capacity().saturating_mul(2))
+                .min(self.limit);
+            let mut next = Zeroizing::new(Vec::with_capacity(capacity));
+            next.extend_from_slice(&self.bytes);
+            self.bytes = next;
+        }
+        self.bytes.extend_from_slice(input);
+        Ok(())
+    }
+
+    pub fn read_from(mut reader: impl Read, limit: usize) -> io::Result<Self> {
+        let mut out = Self::new(limit);
+        let mut chunk = Zeroizing::new([0u8; 8192]);
+        loop {
+            let capacity = (limit - out.bytes.len()).saturating_add(1).min(chunk.len());
+            match reader.read(&mut chunk[..capacity]) {
+                Ok(0) => return Ok(out),
+                Ok(len) => out.append(&chunk[..len])?,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    pub fn into_inner(self) -> Zeroizing<Vec<u8>> {
+        self.bytes
+    }
+}
+
+impl AsRef<[u8]> for SecretBuffer {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl Write for SecretBuffer {
+    fn write(&mut self, input: &[u8]) -> io::Result<usize> {
+        self.append(input)?;
+        Ok(input.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -211,5 +329,30 @@ pub mod bytes48 {
         let raw = Vec::<u8>::deserialize(d)?;
         raw.try_into()
             .map_err(|_| serde::de::Error::custom("expected 48 bytes"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_representations_and_bounded_growth() -> Result<(), Box<dyn std::error::Error>> {
+        let token: SecretText = serde_json::from_str(r#""test marker""#)?;
+        let binary = Base64Ref(token.as_ref());
+        let expected = br#"{"a":"test marker"}"#;
+        let mut body = SecretBuffer::new(expected.len());
+        body.write_all(b"{\"a\":")?;
+        serde_json::to_writer(&mut body, token.as_str())?;
+        body.write_all(b"}")?;
+        assert!(body.write_all(b"overflow").is_err());
+        assert_eq!(body.as_ref(), expected);
+        assert!(!format!("{token:?} {binary:?} {body:?}").contains("test marker"));
+        assert_eq!(
+            b64_decode_zeroizing(&b64_encode_zeroizing(binary.0))?.as_slice(),
+            b"test marker"
+        );
+        assert!(b64_decode_zeroizing("dGVz!!!!").is_err());
+        Ok(())
     }
 }

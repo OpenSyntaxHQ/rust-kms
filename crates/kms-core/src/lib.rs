@@ -25,10 +25,10 @@ pub use envelope::{
 pub use error::CoreError;
 pub use hpke::{hpke_export_secret, hpke_open_secret, hpke_seal_to_public};
 pub use kdf::{
-    DerivedSubkeys, HmacSha384Key, ct_eq, derive_mek_subkeys, fill_random, hkdf_sha384_derive,
-    hkdf_sha384_locked, hmac_sha384, hmac_sha384_verify, hmac_sha512, hmac_sha512_verify,
-    pbkdf2_hmac_sha384_locked, random_locked, sha3_256, sha256, sha384, sha384_reader, sha512,
-    sp800_108_counter_kdf_sha384, spki_sha384_hex,
+    DerivedSubkeys, HmacSha384Key, artifact_signing_digest, ct_eq, derive_mek_subkeys, fill_random,
+    hkdf_sha384_derive, hkdf_sha384_locked, hmac_sha384, hmac_sha384_verify, hmac_sha512,
+    hmac_sha512_verify, pbkdf2_hmac_sha384_locked, random_locked, sha3_256, sha256, sha384,
+    sha384_reader, sha512, sp800_108_counter_kdf_sha384, spki_sha384_hex,
 };
 pub use kem::{
     StoredKemSecret, XWING_LABEL, check_kem_consistency, generate_kem_keypair,

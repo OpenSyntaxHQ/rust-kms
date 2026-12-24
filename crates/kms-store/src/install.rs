@@ -282,6 +282,7 @@ impl Install {
         sync_dir(self.target())
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

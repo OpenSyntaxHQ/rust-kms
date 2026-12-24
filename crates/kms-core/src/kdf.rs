@@ -51,6 +51,15 @@ pub fn sha384_reader<R: std::io::Read>(mut reader: R) -> Result<[u8; 48], std::i
     Ok(out)
 }
 
+/// Domain-separated signing input for an artifact's SHA-384 digest.
+pub fn artifact_signing_digest(file_digest: &[u8; 48]) -> [u8; 48] {
+    const DOMAIN: &[u8] = b"rust-kms-artifact-v1\0";
+    let mut message = [0; DOMAIN.len() + 48];
+    message[..DOMAIN.len()].copy_from_slice(DOMAIN);
+    message[DOMAIN.len()..].copy_from_slice(file_digest);
+    sha384(&message)
+}
+
 /// Computes SHA-512 digest.
 pub fn sha512(data: &[u8]) -> [u8; 64] {
     let d = digest::digest(&digest::SHA512, data);

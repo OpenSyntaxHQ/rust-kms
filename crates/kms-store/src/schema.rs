@@ -38,8 +38,7 @@ pub const META_SCHEMA_VERSION: &str = "schema_version";
 pub const META_RECORD_EPOCH: &str = "record_epoch";
 pub const META_CANARY_BLOB: &str = "canary_blob";
 pub const META_CANARY_DIGEST: &str = "canary_digest";
-pub const META_LAST_CREATED_BACKUP: &str = "last_created_backup_unix";
-pub const META_LAST_VERIFIED_BACKUP: &str = "last_verified_backup_unix";
+pub(crate) const META_BACKUP_STATUS: &str = "backup_status";
 pub const META_PQC_PRESET: &str = "pqc_preset";
 /// Set to `"1"` once `T_POLICIES` is authoritatively managed so emptying it fails closed.
 pub const META_POLICIES_MANAGED: &str = "policies_managed";

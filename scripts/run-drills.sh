@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 # Runs operational DR drills & crash recovery gate:
-#   Drill A: Encrypted backup (via configured backup_dir) -> blank-dir restore -> decrypt check
+#   Drill A: Encrypted backup, isolated restore and signed evidence recorded by the origin
 #   Drill B: CLI -> Daemon lifecycle, key rotation, KV v1->v2, ML-DSA-65 artifact sign/verify, exec
 #   Drill C: Compromised caller containment (403 denied, instant lease revoke < 10 ms, --expected-tip)
 #   Drill D: PQC preset cutover (audit-warn -> pq-hybrid -> pq-strict refuses legacy Ed25519)
@@ -19,11 +19,16 @@ fi
 
 WORK="$(mktemp -d /tmp/rust-kms-drills-XXXXXX)"
 DAEMON_PID=""
+ORIGIN_PID=""
+VERIFIER_PID=""
 cleanup() {
-  if [ -n "$DAEMON_PID" ] && kill -0 "$DAEMON_PID" 2>/dev/null; then
-    kill -TERM "$DAEMON_PID" 2>/dev/null || true
-    wait "$DAEMON_PID" 2>/dev/null || true
-  fi
+  local pid
+  for pid in "$DAEMON_PID" "$ORIGIN_PID" "$VERIFIER_PID"; do
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      kill -TERM "$pid" 2>/dev/null || true
+      wait "$pid" 2>/dev/null || true
+    fi
+  done
   rm -rf "$WORK"
 }
 trap cleanup EXIT
@@ -49,7 +54,19 @@ effect = "allow"
 resources = ["*"]
 actions = ["*"]
 EOF
+cat >> "$POL/admin.toml" <<'EOF'
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:GetPqcPreset"]
+[rules.conditions]
+step_up_mfa = true
+EOF
 chmod 0600 "$POL/admin.toml"
+(
+  umask 077
+  printf '%096x\n' 42 > "$WORK/step-up.key"
+)
 
 cat > "$CFG" <<EOF
 data_dir = "$DATA"
@@ -61,6 +78,7 @@ pqc_preset = "pq-hybrid"
 allow_root_cli = true
 enable_seccomp = true
 audit_rotate_daily = false
+step_up_hmac_key_file = "$WORK/step-up.key"
 backup_max_age_hours = 24
 
 [auth_bindings.unix_uids]
@@ -100,32 +118,138 @@ grep 'incomplete operation' "$WORK/pending-journal.log" >/dev/null
 rm "$DATA/.kms-operation.json"
 
 start_daemon() {
-  "$DAEMON" --config "$CFG" >"$WORK/daemon.log" 2>&1 &
+  local config="${1:-$CFG}" socket="${2:-$SOCK}" shares="${3:-$WORK/recovery.shares}"
+  local log="$config.log"
+  "$DAEMON" --config "$config" >"$log" 2>&1 &
   DAEMON_PID=$!
   local ready=0
   for _ in $(seq 1 150); do
     if ! kill -0 "$DAEMON_PID" 2>/dev/null; then
       echo "FAIL: kms-daemon exited early (pid=$DAEMON_PID):" >&2
-      cat "$WORK/daemon.log" >&2 || true
+      tail -30 "$log" >&2 || true
       exit 1
     fi
-    if [ -S "$SOCK" ] && python3 -c "import socket, sys; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(0.2); s.connect(sys.argv[1]); s.close()" "$SOCK" 2>/dev/null; then
+    if [ -S "$socket" ] && python3 -c "import socket, sys; s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM); s.settimeout(0.2); s.connect(sys.argv[1]); s.close()" "$socket" 2>/dev/null; then
       ready=1
       break
     fi
     sleep 0.1
   done
   if [ "$ready" -ne 1 ]; then
-    echo "FAIL: timed out waiting for socket $SOCK:" >&2
-    cat "$WORK/daemon.log" >&2 || true
+    echo "FAIL: timed out waiting for socket $socket:" >&2
+    tail -30 "$log" >&2 || true
     exit 1
   fi
-  "$CLI" --socket "$SOCK" unseal --shamir-shares-file "$WORK/recovery.shares" >/dev/null
+  "$CLI" --socket "$socket" unseal --shamir-shares-file "$shares" >/dev/null
 }
+
+VERIFIER_CFG="$WORK/verifier.toml"
+VERIFIER_SOCK="$WORK/verifier.sock"
+cat > "$VERIFIER_CFG" <<EOF
+data_dir = "$WORK/verifier-data"
+audit_dir = "$WORK/verifier-audit"
+socket_path = "$VERIFIER_SOCK"
+policy_dir = "$POL"
+allow_root_cli = true
+enable_seccomp = true
+[auth_bindings.unix_uids]
+"$MY_UID" = "admin:drill"
+EOF
+"$CLI" init --data-dir "$WORK/verifier-data" --audit-dir "$WORK/verifier-audit" --shares-output-file "$WORK/verifier.shares" >/dev/null
+start_daemon "$VERIFIER_CFG" "$VERIFIER_SOCK" "$WORK/verifier.shares"
+VERIFIER_PID="$DAEMON_PID"
+DAEMON_PID=""
+"$CLI" --socket "$VERIFIER_SOCK" key create dev/recovery/verifier --alg ML-DSA-65 --usage sign-verify >/dev/null
+"$CLI" --socket "$VERIFIER_SOCK" key pubkey dev/recovery/verifier --out "$WORK/verifier.pub" >/dev/null
+{
+  printf 'backup_recovery_verifier_pubkey_b64 = "%s"\n' "$(cat "$WORK/verifier.pub")"
+  cat "$CFG"
+} > "$WORK/origin.toml"
+mv "$WORK/origin.toml" "$CFG"
+sed "s|^socket_path = .*|socket_path = \"$VERIFIER_SOCK\"|" "$CFG" > "$WORK/occupied-socket.toml"
+if timeout 5s "$DAEMON" --config "$WORK/occupied-socket.toml" >"$WORK/occupied-socket.log" 2>&1; then
+  echo "FAIL: daemon started with an occupied local socket" >&2
+  exit 1
+fi
+grep 'already locked by a live daemon' "$WORK/occupied-socket.log" >/dev/null
 
 echo "=== Drill B: Full CLI -> Daemon lifecycle, rotation, KV v1->v2, ML-DSA-65 artifact sign ==="
 start_daemon
 "$CLI" --socket "$SOCK" status >/dev/null
+echo "=== Protected global step-up approval and trace reconciliation ==="
+"$CLI" --socket "$SOCK" status > "$WORK/status.json"
+python3 - "$WORK" <<'PYTHON'
+import hashlib, hmac, json, os, pathlib, struct, sys, time, uuid
+work = pathlib.Path(sys.argv[1])
+os.umask(0o077)
+health = json.loads((work / "status.json").read_text())
+context = health["step_up_approval_context"]
+assert context["version"] == 2
+key = bytes.fromhex((work / "step-up.key").read_text())
+for name in ("file", "stdin"):
+    approval = {
+        "approver_principal": "admin:synthetic-approver",
+        "approval_nonce": uuid.uuid4().hex,
+        "approval_expires_at_unix": int(time.time()) + 120,
+    }
+    fields = ["admin:drill", "kms:GetPqcPreset", "*",
+              approval["approver_principal"], approval["approval_nonce"]]
+    message = (b"rust-kms-step-up-v2\0" + uuid.UUID(health["instance_uuid"]).bytes
+               + uuid.UUID(context["generation"]).bytes)
+    for field in fields:
+        field = field.encode()
+        message += struct.pack(">I", len(field)) + field
+    message += struct.pack(">Q", approval["approval_expires_at_unix"])
+    approval["approval_mac_hex"] = hmac.new(key, message, hashlib.sha384).hexdigest()
+    (work / f"approval-{name}.json").write_text(json.dumps(approval))
+(work / "approval-invalid.json").write_text('{"bad": "synthetic-do-not-print"}')
+(work / "approval-large.json").write_text(" " * 4097)
+PYTHON
+STEP_UP=( "$CLI" --socket "$SOCK" lease issue-step-up --action kms:GetPqcPreset --resource '*' )
+expect_failure() {
+  if "$@" > "$WORK/rejected.out" 2>&1; then
+    echo "FAIL: command unexpectedly succeeded" >&2
+    exit 1
+  fi
+}
+expect_failure "${STEP_UP[@]}" --token-output-file "$WORK/rejected.token"
+expect_failure "${STEP_UP[@]}" --approval-file "$WORK/approval-file.json" --approval-stdin --token-output-file "$WORK/rejected.token"
+expect_failure "${STEP_UP[@]}" --approval-file "$WORK/approval-invalid.json" --token-output-file "$WORK/rejected.token"
+if grep -q 'synthetic-do-not-print' "$WORK/rejected.out"; then
+  echo "FAIL: approval JSON was printed in a diagnostic" >&2
+  exit 1
+fi
+expect_failure "${STEP_UP[@]}" --approval-file "$WORK/approval-large.json" --token-output-file "$WORK/rejected.token"
+chmod 0644 "$WORK/approval-file.json"
+expect_failure "${STEP_UP[@]}" --approval-file "$WORK/approval-file.json" --token-output-file "$WORK/rejected.token"
+chmod 0600 "$WORK/approval-file.json"
+expect_failure "$CLI" --socket "$SOCK" pqc-preset get
+"${STEP_UP[@]}" --approval-file "$WORK/approval-file.json" --token-output-file "$WORK/file.token" > "$WORK/issued.json"
+expect_failure "${STEP_UP[@]}" --approval-file "$WORK/approval-stdin.json" --token-output-file "$WORK/file.token"
+"${STEP_UP[@]}" --approval-stdin --token-output-file "$WORK/stdin.token" < "$WORK/approval-stdin.json" >/dev/null
+"$CLI" --socket "$SOCK" pqc-preset get --step-up-token-file "$WORK/file.token" | grep 'pq-hybrid' >/dev/null
+expect_failure "$CLI" --socket "$SOCK" pqc-preset get --step-up-token-file "$WORK/file.token"
+"$CLI" --socket "$SOCK" pqc-preset get --step-up-token-stdin < "$WORK/stdin.token" | grep 'pq-hybrid' >/dev/null
+readarray -t EVIDENCE < <(python3 - "$WORK" <<'PYTHON'
+import json, pathlib, sys
+work = pathlib.Path(sys.argv[1])
+output = (work / "issued.json").read_text()
+assert (work / "file.token").read_text() not in output
+trace = json.loads(output)["trace_id"]
+for log in sorted((work / "audit").glob("audit-*.ndjson")):
+    for line in log.read_text().splitlines():
+        event = json.loads(line)
+        if event["trace_id"] == trace and event["action"] == "kms:IssueStepUp" and event["outcome"] == "APPLIED":
+            print(trace)
+            print(event["peer"])
+            sys.exit(0)
+sys.exit(1)
+PYTHON
+)
+"$CLI" audit reconcile --dir "$AUDIT" --instance-uuid "$UUID" \
+  --trace-id "${EVIDENCE[0]}" --principal admin:drill --peer "${EVIDENCE[1]}" \
+  --action kms:IssueStepUp --resource '*' | grep '"status": "applied"' >/dev/null
+
 "$CLI" --socket "$SOCK" key create prod/app/dek --alg AES-256-GCM --usage encrypt-decrypt >/dev/null
 "$CLI" --socket "$SOCK" key create prod/rel/signer --alg ML-DSA-65 --usage sign-verify >/dev/null
 "$CLI" --socket "$SOCK" key list --search prod/ | grep "prod/app/dek" >/dev/null
@@ -137,6 +261,20 @@ ENV_V1="$("$CLI" --socket "$SOCK" key encrypt prod/app/dek --input "$WORK/plain.
 DEC_V1="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
 [ "$DEC_V1" = "hello-drill-plaintext" ] || { echo "FAIL: v1 decrypt mismatch after rotation"; exit 1; }
 "$CLI" --socket "$SOCK" key usage prod/app/dek | grep "admin:drill" >/dev/null
+
+echo "=== Typed data-key, derivation, and KEM output ==="
+"$CLI" --socket "$SOCK" key gen-dek prod/app/dek --ctx tenant=acme \
+  | grep -E '"plaintext_dek_b64": "[A-Za-z0-9+/]{43}="' >/dev/null
+"$CLI" --socket "$SOCK" key derive prod/app/dek --info-b64 ZHJpbGw= --out-len 32 \
+  | grep -E '"derived_key_b64":"[A-Za-z0-9+/]{43}="' >/dev/null
+"$CLI" --socket "$SOCK" key create prod/app/kem --alg ML-KEM-768 --usage kem >/dev/null
+ENCAP="$("$CLI" --socket "$SOCK" key encap prod/app/kem)"
+KEM_CT="$(sed -nE 's/.*"kem_ciphertext_b64":"([A-Za-z0-9+/=]+)".*/\1/p' <<< "$ENCAP")"
+KEM_SS="$(sed -nE 's/.*"shared_secret_b64":"([A-Za-z0-9+/]{43}=)".*/\1/p' <<< "$ENCAP")"
+test -n "$KEM_CT" && test -n "$KEM_SS"
+test "$("$CLI" --socket "$SOCK" key decap prod/app/kem --version 1 --ciphertext-b64 "$KEM_CT")" \
+  = "{\"shared_secret_b64\":\"$KEM_SS\"}"
+unset ENCAP KEM_CT KEM_SS
 
 printf "release-binary-bytes" > "$WORK/app.bin"
 "$CLI" --socket "$SOCK" sign-artifact --key prod/rel/signer --input "$WORK/app.bin" --output "$WORK/app.sig" >/dev/null
@@ -189,21 +327,65 @@ else:
     assert "prod/app/dek" in aliases and "prod/rel/signer" not in aliases
 PYTHON
 SOCK="$SOCK" LEASE_PATH="$WORK/recovery.lease" RECOVERY_STAGE=before python3 "$WORK/recovery-check.py"
-echo "=== Drill A: Backup -> Wipe data_dir -> Blank-directory restore ==="
+echo "=== Drill A: Backup and isolated restore with signed origin evidence ==="
 "$CLI" --socket "$SOCK" backup --output "$BAK" >/dev/null
 kill -TERM "$DAEMON_PID"
-wait "$DAEMON_PID" || true
+wait "$DAEMON_PID"
 DAEMON_PID=""
-
-mv "$DATA" "$WORK/data.old"
-"$CLI" restore --input "$BAK" --audit-dir "$AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-file "$WORK/recovery.shares" "${RESTORE_ARGS[@]}" \
-  | grep "RESTORE VERIFIED" >/dev/null
-mv "$RESTORE_DIR" "$DATA"
+DR_AUDIT="$WORK/retained-audit"
+DR_SOCK="$WORK/restored.sock"
+DR_CFG="$WORK/restored.toml"
+cp -a "$AUDIT" "$DR_AUDIT"
+mkdir -m 0700 "$WORK/restored-backups"
+sed -e "s|^data_dir = .*|data_dir = \"$RESTORE_DIR\"|" \
+    -e "s|^audit_dir = .*|audit_dir = \"$DR_AUDIT\"|" \
+    -e "s|^socket_path = .*|socket_path = \"$DR_SOCK\"|" \
+    -e "s|^backup_dir = .*|backup_dir = \"$WORK/restored-backups\"|" \
+    "$CFG" > "$DR_CFG"
 start_daemon
-SOCK="$SOCK" LEASE_PATH="$WORK/recovery.lease" RECOVERY_STAGE=after python3 "$WORK/recovery-check.py"
-DEC_POST="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
-[ "$("$CLI" --socket "$SOCK" kv get prod/app/db --version 1)" = "v1-secret" ]
+ORIGIN_PID="$DAEMON_PID"
+DAEMON_PID=""
+"$CLI" --socket "$SOCK" status | grep '"status": "unverified"' >/dev/null
+"$CLI" restore --input "$BAK" --audit-dir "$DR_AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-file "$WORK/recovery.shares" \
+  --recovery-receipt-output-file "$WORK/restore.receipt" "${RESTORE_ARGS[@]}" \
+  | grep "RESTORE VERIFIED" >/dev/null
+start_daemon "$DR_CFG" "$DR_SOCK"
+SOCK="$DR_SOCK" LEASE_PATH="$WORK/recovery.lease" RECOVERY_STAGE=after python3 "$WORK/recovery-check.py"
+DEC_POST="$("$CLI" --socket "$DR_SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
+[ "$("$CLI" --socket "$DR_SOCK" kv get prod/app/db --version 1)" = "v1-secret" ]
 [ "$DEC_POST" = "hello-drill-plaintext" ] || { echo "FAIL: post-restore decrypt mismatch"; exit 1; }
+"$CLI" --socket "$DR_SOCK" status | grep '"status": "missing"' >/dev/null
+"$CLI" --socket "$DR_SOCK" seal >/dev/null
+if "$CLI" --socket "$DR_SOCK" status > "$WORK/sealed.json" 2>"$WORK/sealed-error.log"; then
+  echo "FAIL: sealed daemon reported available" >&2
+  exit 1
+fi
+grep '"lifecycle": "sealed"' "$WORK/sealed.json" >/dev/null
+"$CLI" --socket "$DR_SOCK" unseal --shamir-shares-file "$WORK/recovery.shares" >/dev/null
+[ "$("$CLI" --socket "$DR_SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)" = "hello-drill-plaintext" ]
+
+"$CLI" backup-evidence prepare --receipt-file "$WORK/restore.receipt" \
+  --output "$WORK/recovery.evidence" --confirm-drill-passed
+"$CLI" --socket "$VERIFIER_SOCK" sign-artifact --key dev/recovery/verifier \
+  --input "$WORK/recovery.evidence" --output "$WORK/recovery.sig" >/dev/null
+"$CLI" --socket "$SOCK" backup-evidence submit --evidence-file "$WORK/recovery.evidence" \
+  --signature-file "$WORK/recovery.sig" >/dev/null
+"$CLI" --socket "$SOCK" status | grep '"status": "verified"' >/dev/null
+"$CLI" --socket "$SOCK" backup --output "$BAK_DIR/newer.rkmsbak" >/dev/null
+"$CLI" --socket "$SOCK" status | grep '"status": "unverified"' >/dev/null
+if "$CLI" --socket "$SOCK" backup-evidence submit --evidence-file "$WORK/recovery.evidence" \
+    --signature-file "$WORK/recovery.sig" >"$WORK/superseded.log" 2>&1; then
+  echo "FAIL: origin accepted superseded recovery evidence" >&2
+  exit 1
+fi
+kill -TERM "$ORIGIN_PID" "$VERIFIER_PID"
+wait "$ORIGIN_PID"
+wait "$VERIFIER_PID"
+ORIGIN_PID=""
+VERIFIER_PID=""
+CFG="$DR_CFG"
+SOCK="$DR_SOCK"
+AUDIT="$DR_AUDIT"
 
 echo "=== Drill C: Lease revocation SLA (< 10 ms) & audit --expected-tip check ==="
 SOCK="$SOCK" python3 - <<'PY'
@@ -317,7 +499,7 @@ done
 DEC_POST_CRASH="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
 [ "$DEC_POST_CRASH" = "hello-drill-plaintext" ] || { echo "FAIL: post-SIGKILL decrypt mismatch"; exit 1; }
 kill -TERM "$DAEMON_PID"
-wait "$DAEMON_PID" || true
+wait "$DAEMON_PID"
 DAEMON_PID=""
 
 TIP_OUT="$("$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID")"

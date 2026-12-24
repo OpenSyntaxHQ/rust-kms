@@ -20,6 +20,8 @@ backup_max_age_hours = 24
 # `ReadWritePaths=/var/backups/rust-kms` to rust-kms.service and uncommenting the matching
 # `/var/backups/rust-kms/` rules in deploy/linux/apparmor/usr.local.bin.kms-daemon.
 # backup_dir = "/var/backups/rust-kms"
+# Base64 raw ML-DSA-65 public key from the independent recovery verification authority.
+# backup_recovery_verifier_pubkey_b64 = "..."
 
 # Unseal mode: omit for manual `kms-cli unseal` over IPC (recommended on prod without TPM),
 # or set "tpm2" on TPM-enabled hosts (ALWAYS retain offline 3-of-5 Shamir escrow!).

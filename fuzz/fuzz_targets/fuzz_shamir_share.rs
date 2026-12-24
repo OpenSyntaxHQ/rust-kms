@@ -19,8 +19,7 @@ fuzz_target!(|data: &[u8]| {
     if let Ok(sealed_json) = serde_json::from_slice::<SealedMekFile>(body) {
         let _ = sealed_json.validate_header();
         if let Ok(prov) = ShamirSealProvider::new(threshold_m, total_n) {
-            let empty: Vec<String> = Vec::new();
-            let _ = prov.unseal_mek(&sealed_json, UnsealInput::ShamirShares(&empty));
+            let _ = prov.unseal_mek(&sealed_json, UnsealInput::ShamirShares(&[]));
         }
     }
 
@@ -33,7 +32,7 @@ fuzz_target!(|data: &[u8]| {
             threshold_m,
             total_n,
         );
-        let shares: Vec<String> = s.lines().map(ToString::to_string).collect();
+        let shares: Vec<&str> = s.lines().collect();
         if let Ok(prov) = ShamirSealProvider::new(threshold_m, total_n)
             && let Ok(meta) = serde_json::to_vec(&ShamirMetadata {
                 threshold_m,
