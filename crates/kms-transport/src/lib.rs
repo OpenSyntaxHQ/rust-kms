@@ -1556,9 +1556,7 @@ actions = ["kms:IssueStepUp", "kms:Sign"]
             msg.extend_from_slice(generation.as_bytes());
             for field in [principal, action, resource, approver, nonce] {
                 msg.extend_from_slice(
-                    &u32::try_from(field.len())
-                        .unwrap_or(u32::MAX)
-                        .to_be_bytes(),
+                    &u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes(),
                 );
                 msg.extend_from_slice(field.as_bytes());
             }
@@ -1732,8 +1730,11 @@ actions = ["kms:IssueStepUp", "kms:Sign"]
             b"rust-kms-step-up-v1\0svc:test-app\0kms:Sign\0prod/ca/root\0admin:alice\0nonce-valid-0123456789\0"
                 .to_vec();
         legacy_bytes.extend_from_slice(&exp.to_be_bytes());
-        legacy_payload["approval_mac_hex"] =
-            hex::encode(kms_core::hmac_sha384(verifier_key.as_slice(), &legacy_bytes)).into();
+        legacy_payload["approval_mac_hex"] = hex::encode(kms_core::hmac_sha384(
+            verifier_key.as_slice(),
+            &legacy_bytes,
+        ))
+        .into();
         let (st, _) = call_router(
             &app,
             peer.clone(),
@@ -1780,7 +1781,15 @@ actions = ["kms:IssueStepUp", "kms:Sign"]
         let archive = dir.path().join("fixture.rkmsbak");
         let seal = dir.path().join("sealed.mek");
         kms_os::offline::create_private(&seal, b"synthetic seal")?;
-        kms_store::create_encrypted_backup(&store, &db_path, &seal, &archive, 1, "00".repeat(48))?;
+        kms_store::create_encrypted_backup_with_options(
+            &store,
+            &db_path,
+            &seal,
+            &archive,
+            1,
+            "00".repeat(48),
+            kms_store::BackupOptions::default(),
+        )?;
         let restored = tempfile::tempdir()?;
         kms_os::set_private_path_permissions(restored.path(), 0o700)?;
         let (_, recovered) = kms_store::restore_encrypted_backup_verified(

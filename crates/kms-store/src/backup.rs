@@ -20,8 +20,6 @@ use crate::schema::{
 };
 use crate::store::{KmsStore, StoreError};
 
-/// Legacy JSON-framed backup magic retained for identification.
-pub const BACKUP_MAGIC: [u8; 8] = *b"RKMSBAK1";
 /// Binary-framed backup bundle magic exposing `sealed.mek` in the authenticated outer header
 /// (resolving Drill A chicken-and-egg recovery) and encrypting raw `db_bytes` without JSON bloat.
 pub const BACKUP_MAGIC_V2: [u8; 8] = *b"RKMSBAK2";
@@ -35,12 +33,9 @@ const MAX_WRAPPED_CEK_LEN: usize = 16 * 1024;
 const MAX_SIG_LEN: usize = 16 * 1024;
 const MAX_BACKUP_DB_BYTES: usize = 512 * 1024 * 1024;
 
-fn default_backup_mode() -> String {
-    BACKUP_MODE_MEK_SEED.to_string()
-}
-
 /// Authenticated backup manifest embedded in `.rkmsbak`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BackupManifest {
     pub instance_uuid: Uuid,
     pub schema_version: u32,
@@ -49,7 +44,6 @@ pub struct BackupManifest {
     pub audit_tip_hash: String,
     pub db_sha384: String,
     pub sealed_mek_sha384: String,
-    #[serde(default = "default_backup_mode")]
     pub backup_mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_kem_alg: Option<String>,
@@ -61,7 +55,6 @@ pub struct BackupManifest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hkdf_salt_hex: Option<String>,
     /// True when keyed HMAC-SHA-384 audit checkpoints were active at backup time.
-    #[serde(default)]
     pub audit_hmac_enabled: bool,
 }
 
@@ -216,36 +209,6 @@ fn ensure_dir_empty(dir: &Path) -> Result<(), StoreError> {
         )));
     }
     Ok(())
-}
-
-fn read_exact_capped<R: Read>(
-    reader: &mut R,
-    len: usize,
-    label: &str,
-) -> Result<Vec<u8>, StoreError> {
-    let mut buf = vec![0u8; len];
-    reader
-        .read_exact(&mut buf)
-        .map_err(|e| StoreError::MetaMacMismatch(format!("truncated {label}: {e}")))?;
-    Ok(buf)
-}
-
-fn read_stream_u32_be<R: Read>(
-    reader: &mut R,
-    max_len: usize,
-    label: &str,
-) -> Result<usize, StoreError> {
-    let mut b = [0u8; 4];
-    reader
-        .read_exact(&mut b)
-        .map_err(|e| StoreError::MetaMacMismatch(format!("truncated {label} length: {e}")))?;
-    let val = u32::from_be_bytes(b) as usize;
-    if val > max_len {
-        return Err(StoreError::MetaMacMismatch(format!(
-            "{label} exceeds cap ({max_len} bytes)"
-        )));
-    }
-    Ok(val)
 }
 
 fn read_u32_be(
@@ -421,123 +384,19 @@ fn derive_backup_enc_key(
     backup_kek_seed: &[u8; 32],
     manifest: &BackupManifest,
 ) -> Result<kms_os::LockedBuf<32>, StoreError> {
-    match &manifest.hkdf_salt_hex {
-        Some(salt_hex) => {
-            let salt = hex::decode(salt_hex)
-                .map_err(|_| StoreError::MetaMacMismatch("invalid backup hkdf_salt_hex".into()))?;
-            if salt.len() != 32 {
-                return Err(StoreError::MetaMacMismatch(
-                    "backup hkdf_salt_hex must decode to 32 bytes".into(),
-                ));
-            }
-            Ok(hkdf_sha384_locked::<32>(
-                backup_kek_seed,
-                &salt,
-                b"rust-kms-backup-v2-key",
-                true,
-            )?)
-        }
-        None => kms_os::LockedBuf::<32>::from_slice_secret_mem(backup_kek_seed)
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string()))),
-    }
-}
-
-/// Extracts `(manifest, sealed_mek_bytes)` by streaming only the `RKMSBAK2` outer header
-/// **without** loading the entire encrypted database into RAM, optionally verifying the
-/// manifest signature **before** any caller runs KDF/TPM unseal on `sealed_mek_bytes`.
-pub fn read_backup_sealed_mek_verified(
-    backup_path: &Path,
-    verify_signing_pubkey: Option<(AlgId, &[u8])>,
-) -> Result<(BackupManifest, Vec<u8>), StoreError> {
-    #[cfg(unix)]
-    let mut file = kms_os::open_file_nofollow(backup_path, std::fs::OpenOptions::new().read(true))
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-    #[cfg(not(unix))]
-    let mut file = std::fs::File::open(backup_path)?;
-
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)
-        .map_err(|_| StoreError::MetaMacMismatch("truncated backup bundle".into()))?;
-    if magic != BACKUP_MAGIC_V2 {
-        return Err(StoreError::MetaMacMismatch(
-            "unsupported backup magic (expected RKMSBAK2)".into(),
-        ));
-    }
-    let m_len = read_stream_u32_be(&mut file, MAX_MANIFEST_LEN, "manifest")?;
-    let manifest_bytes = read_exact_capped(&mut file, m_len, "manifest")?;
-    let sm_len = read_stream_u32_be(&mut file, MAX_SEALED_MEK_LEN, "sealed_mek")?;
-    let sealed_mek_bytes = read_exact_capped(&mut file, sm_len, "sealed_mek")?;
-    let wc_len = read_stream_u32_be(&mut file, MAX_WRAPPED_CEK_LEN, "wrapped_cek")?;
-    let wrapped_cek_bytes = read_exact_capped(&mut file, wc_len, "wrapped_cek")?;
-    let sig_len = read_stream_u32_be(&mut file, MAX_SIG_LEN, "signature")?;
-    let sig_bytes = read_exact_capped(&mut file, sig_len, "signature")?;
-
-    let manifest: BackupManifest = serde_json::from_slice(&manifest_bytes)?;
-    if manifest.schema_version != SCHEMA_VERSION {
-        return Err(StoreError::SchemaMismatch {
-            found: manifest.schema_version,
-            expected: SCHEMA_VERSION,
-        });
-    }
-    if !ct_eq(
-        hex::encode(sha384(&sealed_mek_bytes)).as_bytes(),
-        manifest.sealed_mek_sha384.as_bytes(),
-    ) {
-        return Err(StoreError::MetaMacMismatch(
-            "outer sealed_mek SHA-384 mismatch".into(),
-        ));
-    }
-    if verify_signing_pubkey.is_some() || manifest.manifest_sig_alg.is_some() {
-        let mut signed_prefix = Vec::with_capacity(
-            8 + 4 + manifest_bytes.len() + 4 + sealed_mek_bytes.len() + 4 + wrapped_cek_bytes.len(),
-        );
-        signed_prefix.extend_from_slice(&BACKUP_MAGIC_V2);
-        signed_prefix.extend_from_slice(&(m_len as u32).to_be_bytes());
-        signed_prefix.extend_from_slice(&manifest_bytes);
-        signed_prefix.extend_from_slice(&(sm_len as u32).to_be_bytes());
-        signed_prefix.extend_from_slice(&sealed_mek_bytes);
-        signed_prefix.extend_from_slice(&(wc_len as u32).to_be_bytes());
-        signed_prefix.extend_from_slice(&wrapped_cek_bytes);
-        let parsed = ParsedBackupV2 {
-            manifest: manifest.clone(),
-            sealed_mek_bytes: &sealed_mek_bytes,
-            wrapped_cek_bytes: &wrapped_cek_bytes,
-            signed_prefix: &signed_prefix,
-            sig_bytes: &sig_bytes,
-            aad_bytes: &[],
-            nonce: [0u8; AEAD_NONCE_LEN],
-            ct_bytes: &[],
-        };
-        verify_manifest_signature(&parsed, verify_signing_pubkey)?;
-    }
-    Ok((manifest, sealed_mek_bytes))
-}
-
-/// Backward-compatible wrapper reading `(manifest, sealed_mek_bytes)` without a signature pin.
-pub fn read_backup_sealed_mek(backup_path: &Path) -> Result<(BackupManifest, Vec<u8>), StoreError> {
-    read_backup_sealed_mek_verified(backup_path, None)
-}
-
-/// Creates an atomic, binary-framed, AES-256-GCM-encrypted `RKMSBAK2` backup bundle using
-/// `backup_kek_seed` (backward-compatible entry point).
-#[allow(clippy::too_many_arguments)]
-pub fn create_encrypted_backup(
-    store: &KmsStore,
-    db_path: &Path,
-    sealed_mek_path: &Path,
-    output_path: &Path,
-    audit_seq: u64,
-    audit_tip_hash: String,
-) -> Result<BackupManifest, StoreError> {
-    create_encrypted_backup_with_options(
-        store,
-        db_path,
-        sealed_mek_path,
-        output_path,
-        audit_seq,
-        audit_tip_hash,
-        BackupOptions::default(),
-    )
+    let salt_hex = manifest
+        .hkdf_salt_hex
+        .as_deref()
+        .ok_or_else(|| StoreError::MetaMacMismatch("seed backup requires an HKDF salt".into()))?;
+    let mut salt = [0; 32];
+    hex::decode_to_slice(salt_hex, &mut salt)
+        .map_err(|_| StoreError::MetaMacMismatch("invalid backup HKDF salt".into()))?;
+    Ok(hkdf_sha384_locked::<32>(
+        backup_kek_seed,
+        &salt,
+        b"rust-kms-backup-v2-key",
+        true,
+    )?)
 }
 
 struct TempSnapGuard(std::path::PathBuf);
@@ -880,7 +739,15 @@ impl BackupReader {
         }
         match m.backup_mode.as_str() {
             BACKUP_MODE_MEK_SEED
-                if m.recipient_kem_alg.is_none() && parsed.wrapped_cek_bytes.is_empty() => {}
+                if m.recipient_kem_alg.is_none() && parsed.wrapped_cek_bytes.is_empty() =>
+            {
+                let salt = m.hkdf_salt_hex.as_deref().unwrap_or_default();
+                if salt.len() != 64 || !salt.bytes().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(StoreError::MetaMacMismatch(
+                        "invalid backup HKDF salt".into(),
+                    ));
+                }
+            }
             BACKUP_MODE_PQ_HPKE if m.hkdf_salt_hex.is_none() => {
                 let env = KmsEnvelopeV1::decode(parsed.wrapped_cek_bytes)?;
                 if env.key_uuid != m.instance_uuid

@@ -43,33 +43,53 @@ fn ok(output: Output) -> Result<Output, Box<dyn Error>> {
 }
 
 #[test]
-#[cfg(target_os = "linux")]
-fn initialization_atomicity_failed_share_handoff() -> Result<(), Box<dyn Error>> {
+fn initialization_requires_protected_share_output() -> Result<(), Box<dyn Error>> {
     let work = Scratch::new()?;
     let data = work.join("data");
     let audit = work.join("audit");
-    let init = || {
+    let shares_path = work.join("shares");
+    let init = |shares_path: &Path| {
         let mut cmd = cli();
         cmd.arg("init")
             .arg("--data-dir")
             .arg(&data)
             .arg("--audit-dir")
             .arg(&audit)
+            .arg("--shares-output-file")
+            .arg(shares_path)
             .args(["--threshold", "2", "--shares", "3"]);
         cmd
     };
-    let fail = fs::OpenOptions::new().write(true).open("/dev/full")?;
-    assert!(
-        !init()
-            .stdout(Stdio::from(fail))
-            .stderr(Stdio::null())
-            .status()?
-            .success()
-    );
+    let occupied = work.join("existing");
+    create_private(&occupied, b"retain existing file")?;
+    assert!(!init(&occupied).output()?.status.success());
+    assert_eq!(fs::read(&occupied)?, b"retain existing file");
+    assert!(!init(&data.join("shares")).output()?.status.success());
     assert!(!data.join("sealed.mek").exists());
     assert!(!data.join("state.redb").exists());
     assert!(!data.join(kms_os::offline::JOURNAL).exists());
-    ok(init().output()?)?;
+
+    let output = ok(init(&shares_path).output()?)?;
+    let shares = zeroize::Zeroizing::new(fs::read_to_string(&shares_path)?);
+    kms_os::open_verified_private_file(&shares_path)?;
+    assert_eq!(shares.lines().count(), 3);
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.starts_with("Initialized instance_uuid="));
+    assert!(shares.lines().all(|share| !stdout.contains(share)));
+    Ok(())
+}
+
+#[test]
+fn removed_secret_arguments_are_rejected() -> Result<(), Box<dyn Error>> {
+    for args in [
+        ["unseal", "--shamir-shares", "synthetic-argv"],
+        ["sign-artifact", "--step-up-token", "synthetic-argv"],
+        ["exec", "--clean-env", "synthetic-argv"],
+    ] {
+        let output = cli().args(args).output()?;
+        assert_eq!(output.status.code(), Some(2));
+        assert!(output.stdout.is_empty());
+    }
     Ok(())
 }
 
@@ -80,6 +100,7 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
     let audit = work.join("audit");
     let pass = work.join("pass");
     let audit_key = work.join("audit-key");
+    let shares_output = work.join("initial-shares");
     create_private(&pass, b"synthetic offline recipient passphrase")?;
     let key = [37; 48];
     create_private(&audit_key, hex::encode(key).as_bytes())?;
@@ -91,6 +112,8 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         .arg(&audit)
         .arg("--audit-hmac-key-file")
         .arg(&audit_key)
+        .arg("--shares-output-file")
+        .arg(&shares_output)
         .args(["--threshold", "2", "--shares", "3"]);
     #[cfg(all(target_os = "linux", feature = "tpm2"))]
     let simulator = std::env::var("KMS_TEST_RECOVERY_SWTPM").ok();
@@ -102,17 +125,10 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
     } else {
         init.arg("--passphrase-file").arg(&pass);
     }
-    let output = ok(init.output()?)?;
-    let text = zeroize::Zeroizing::new(String::from_utf8(output.stdout)?);
-    let shares: Vec<String> = text
-        .lines()
-        .filter_map(|line| {
-            line.split_once(": ")
-                .filter(|(prefix, _)| prefix.starts_with("SHARE_"))
-                .map(|(_, value)| value.to_owned())
-        })
-        .take(2)
-        .collect();
+    ok(init.output()?)?;
+    let text = zeroize::Zeroizing::new(fs::read_to_string(&shares_output)?);
+    let shares =
+        zeroize::Zeroizing::new(text.lines().take(2).map(str::to_owned).collect::<Vec<_>>());
     assert_eq!(shares.len(), 2);
     let escrow = source.join("sealed.mek.shamir-escrow");
     let sealed: SealedMekFile = serde_json::from_slice(&fs::read(&escrow)?)?;

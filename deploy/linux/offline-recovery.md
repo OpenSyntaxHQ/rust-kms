@@ -2,6 +2,14 @@
 
 The service writes RKMSBAK2 backups. Seed-mode backups require the instance MEK recovery inputs. Recipient-mode backups also require the offline recipient private key and its protection passphrase. Restore requires a retained audit directory containing the archive checkpoint and any audit HMAC key. A signed archive requires an independently retained signing public key. Preserve signing pins for historical signing-key versions.
 
+## Initialize and deliver credentials
+
+Use `kms-cli init --data-dir data --audit-dir audit --shares-output-file custody/recovery.shares` with an existing private `custody` directory. The CLI writes one share per line to a new private file outside the data and audit directories and flushes it before publishing the instance. Deliver the shares to their designated custodians over protected channels. Remove the combined file after confirming custody. If initialization fails after creating the file, reconcile the installation journal before treating those shares as valid.
+
+Read shares, passphrases, and step-up tokens from private files or a protected stdin stream using the corresponding `--*-file` or `--*-stdin` flag. The daemon supports unattended `unseal_mode = "tpm2"` on Linux with TPM support. For passphrase and Shamir unseal, use the CLI over local IPC.
+
+`kms-cli exec --secret DB_PASSWORD=prod/app/db -- /path/to/consumer` sends one UTF-8 JSON object to the consumer's stdin and then closes the pipe. The consumer must read the object from stdin. The CLI starts the consumer with only the inherited path, locale, timezone, and system-root variables available from its environment.
+
 ## Configure a recipient
 
 Generate a key on the offline recovery host. Supply the passphrase in a private file.
@@ -28,7 +36,7 @@ Choose one MEK recovery method. With a Shamir primary seal, omit `--shamir-escro
 
 Restore invalidates all session leases, step-up tokens, and signed step-up approvals from before the restore. Clients must log in again and request new approvals. Restoring the same archive again invalidates credentials from the preceding restore. An ordinary daemon restart preserves unexpired credentials and the approval generation.
 
-Opening a legacy store upgrades its integrity root in place after verification and clears the legacy approval nonce history. Already issued, unexpired leases and step-up tokens stay valid during this upgrade. The upgraded image requires a daemon that understands the new root. Restoring an older RKMSBAK2 archive remains supported. Retained usage rows keep their history. After either migration or restore, ordinary deletion scheduling and automatic purge wait for the full usage cooldown, seven days by default, because usage history can be incomplete.
+Starting an instance or verifying a restore requires the current authenticated store root. Seed archives require the current manifest and its HKDF salt. Restore retains persisted usage and starts the full usage cooldown, seven days by default, before ordinary deletion scheduling and automatic purge resume.
 
 Library restores must use `restore_encrypted_backup_verified` or `restore_encrypted_backup_pq_hpke_verified` with MEK-derived subkeys. The backup excludes the separately retained Shamir escrow file and audit directory.
 

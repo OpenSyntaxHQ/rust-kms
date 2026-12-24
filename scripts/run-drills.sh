@@ -84,11 +84,10 @@ fi
 chmod 0600 "$CFG"
 
 echo "=== Init cluster (3-of-5 Shamir) ==="
-"$CLI" init --data-dir "$DATA" --audit-dir "$AUDIT" --threshold 3 --shares 5 --pqc-preset pq-hybrid > "$WORK/init.out"
+"$CLI" init --data-dir "$DATA" --audit-dir "$AUDIT" --threshold 3 --shares 5 --pqc-preset pq-hybrid \
+  --shares-output-file "$WORK/recovery.shares" > "$WORK/init.out"
 UUID="$(sed -n 's/.*instance_uuid=\([^ ]*\).*/\1/p' "$WORK/init.out" | head -n1)"
-S1="$(sed -n 's/^SHARE_1: //p' "$WORK/init.out")"
-S2="$(sed -n 's/^SHARE_2: //p' "$WORK/init.out")"
-S3="$(sed -n 's/^SHARE_3: //p' "$WORK/init.out")"
+
 
 # A previous CLI process may have died and released its lock during installation.
 # Startup must reject the marker before relying on the instance state.
@@ -121,8 +120,7 @@ start_daemon() {
     cat "$WORK/daemon.log" >&2 || true
     exit 1
   fi
-  printf '%s\n%s\n%s\n' "$S1" "$S2" "$S3" \
-    | "$CLI" --socket "$SOCK" unseal --shamir-shares-stdin >/dev/null
+  "$CLI" --socket "$SOCK" unseal --shamir-shares-file "$WORK/recovery.shares" >/dev/null
 }
 
 echo "=== Drill B: Full CLI -> Daemon lifecycle, rotation, KV v1->v2, ML-DSA-65 artifact sign ==="
@@ -149,7 +147,8 @@ printf "v2-secret" | "$CLI" --socket "$SOCK" kv put prod/app/db --value-stdin | 
 [ "$("$CLI" --socket "$SOCK" kv get prod/app/db --version 1)" = "v1-secret" ]
 [ "$("$CLI" --socket "$SOCK" kv get prod/app/db)" = "v2-secret" ]
 # shellcheck disable=SC2016
-"$CLI" --socket "$SOCK" exec --clean-env --secret MY_DB=prod/app/db -- /bin/sh -c 'test "$MY_DB" = "v2-secret"'
+"$CLI" --socket "$SOCK" exec --secret MY_DB=prod/app/db -- python3 -c \
+  'import json, os, sys; assert "MY_DB" not in os.environ; assert json.load(sys.stdin)["MY_DB"] == "v2-secret"'
 
 # Persist a narrower list deny to exercise F01 after restoring managed policies.
 cat >> "$POL/admin.toml" <<'EOF'
@@ -177,6 +176,14 @@ else:
     with open(os.environ["LEASE_PATH"], encoding="utf-8") as token:
         conn.request("GET", "/v1/keys", headers={"x-kms-lease-token": token.read()})
     response = conn.getresponse()
+    assert response.status == 401
+    response.read()
+    conn.request("POST", "/v1/auth/ipc-login", json.dumps({"scope": "recovery-drill"}), {"Content-Type": "application/json"})
+    response = conn.getresponse()
+    assert response.status == 200
+    new_token = json.load(response)["lease_token"]
+    conn.request("GET", "/v1/keys", headers={"x-kms-lease-token": new_token})
+    response = conn.getresponse()
     assert response.status == 200
     aliases = {item["alias"] for item in json.load(response)["keys"]}
     assert "prod/app/dek" in aliases and "prod/rel/signer" not in aliases
@@ -189,8 +196,7 @@ wait "$DAEMON_PID" || true
 DAEMON_PID=""
 
 mv "$DATA" "$WORK/data.old"
-printf '%s\n%s\n%s\n' "$S1" "$S2" "$S3" \
-  | "$CLI" restore --input "$BAK" --audit-dir "$AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-stdin "${RESTORE_ARGS[@]}" \
+"$CLI" restore --input "$BAK" --audit-dir "$AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-file "$WORK/recovery.shares" "${RESTORE_ARGS[@]}" \
   | grep "RESTORE VERIFIED" >/dev/null
 mv "$RESTORE_DIR" "$DATA"
 start_daemon

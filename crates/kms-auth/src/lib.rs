@@ -1007,12 +1007,16 @@ mod tests {
     }
 
     #[test]
-    fn expired_nonce_pruning_preserves_authenticated_history() -> Result<(), Box<dyn std::error::Error>> {
+    fn expired_nonce_pruning_preserves_authenticated_history()
+    -> Result<(), Box<dyn std::error::Error>> {
         let (path, store) = temp_store()?;
         let expired = sha384(b"expired-nonce-test");
         let txn = store.db().begin_write()?;
         txn.open_table(T_USED_NONCES)?.insert(&expired, 1)?;
-        store.commit_write_txn(txn, Some(store.row_mac("used_nonces", &expired, &1u64.to_be_bytes())))?;
+        store.commit_write_txn(
+            txn,
+            Some(store.row_mac("used_nonces", &expired, &1u64.to_be_bytes())),
+        )?;
         let manager = LeaseManager::load(store.clone())?;
         let expires = kms_os::unix_now_secs() + STEP_UP_TTL_SECS;
         assert!(manager.consume_step_up_nonce("fresh-nonce-test", expires)?);
@@ -1023,7 +1027,9 @@ mod tests {
         }
         let instance = store.instance_uuid();
         drop(manager);
-        let keys = Arc::try_unwrap(store).map_err(|_| "shared fixture store")?.into_subkeys();
+        let keys = Arc::try_unwrap(store)
+            .map_err(|_| "shared fixture store")?
+            .into_subkeys();
         let store = KmsStore::open(&path.join("state.redb"), keys)?;
         assert_eq!(store.instance_uuid(), instance);
         let manager = LeaseManager::load(Arc::new(store))?;
@@ -1065,7 +1071,15 @@ mod tests {
         let expires = kms_os::unix_now_secs() + STEP_UP_TTL_SECS;
         assert!(leases.consume_step_up_nonce("before-backup-test", expires)?);
         let generation = store.approval_generation();
-        kms_store::create_encrypted_backup(&store, &db, &sealed, &archive, 1, "00".repeat(48))?;
+        kms_store::create_encrypted_backup_with_options(
+            &store,
+            &db,
+            &sealed,
+            &archive,
+            1,
+            "00".repeat(48),
+            kms_store::BackupOptions::default(),
+        )?;
         leases.revoke_by_hash(&sha384(lease.token.as_bytes()))?;
         leases.consume_step_up(&active.token, principal, action, resource, peer)?;
         assert!(leases.consume_step_up_nonce("after-backup-test", expires)?);

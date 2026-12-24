@@ -11,6 +11,7 @@ use kms_store::{
 };
 use std::io;
 use std::path::Path;
+use std::path::PathBuf;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -41,6 +42,27 @@ pub(super) fn lock_target(path: &Path) -> Result<InstanceLock> {
         Err(error) => return Err(error.into()),
     }
     Ok(InstanceLock::acquire(path)?)
+}
+
+pub(super) fn shares_output_path(path: &Path, target: &Path, audit: &Path) -> Result<PathBuf> {
+    let Some(std::path::Component::Normal(name)) = path.components().next_back() else {
+        return Err("shares output must name a new file".into());
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    kms_os::verify_private_directory(parent)?;
+    let parent = parent.canonicalize()?;
+    if parent.starts_with(target) || parent.starts_with(audit.canonicalize()?) {
+        return Err("store recovery shares outside the data and audit directories".into());
+    }
+    let output = parent.join(name);
+    match std::fs::symlink_metadata(&output) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(output),
+        Err(e) => Err(e.into()),
+        Ok(_) => Err("shares output file already exists".into()),
+    }
 }
 
 pub(super) fn verify_target(

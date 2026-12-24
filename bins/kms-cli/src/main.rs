@@ -3,7 +3,7 @@ mod recovery;
 
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
@@ -29,6 +29,7 @@ use zeroize::Zeroizing;
 
 const MAX_SECRET_INPUT_BYTES: u64 = 64 * 1024;
 const MAX_KEY_FILE_BYTES: u64 = 256;
+const MAX_STEP_UP_TOKEN_BYTES: u64 = 256;
 #[cfg(all(target_os = "linux", feature = "tpm2"))]
 const MAX_SEALED_MEK_BYTES: u64 = 1024 * 1024;
 
@@ -64,6 +65,9 @@ enum Commands {
         threshold: u8,
         #[arg(long, default_value_t = 5)]
         shares: u8,
+        /// New private file receiving one recovery share per line.
+        #[arg(long)]
+        shares_output_file: PathBuf,
         #[arg(long, default_value = "pq-hybrid")]
         pqc_preset: String,
         /// Seal with Argon2id/PBKDF2 passphrase read from stdin (never argv!).
@@ -83,8 +87,6 @@ enum Commands {
     },
     /// Unseal a sealed running daemon over local IPC (`POST /v1/unseal`).
     Unseal {
-        #[arg(long)]
-        shamir_shares: Option<String>,
         /// Read comma- or newline-separated Shamir shares from stdin (avoids argv exposure).
         #[arg(long, default_value_t = false)]
         shamir_shares_stdin: bool,
@@ -138,8 +140,6 @@ enum Commands {
         audit_dir: PathBuf,
         #[arg(long)]
         target_dir: PathBuf,
-        #[arg(long)]
-        shamir_shares: Option<String>,
         /// Read comma- or newline-separated Shamir shares from stdin (avoids argv exposure).
         #[arg(long, default_value_t = false)]
         shamir_shares_stdin: bool,
@@ -199,8 +199,12 @@ enum Commands {
         input: PathBuf,
         #[arg(long)]
         output: PathBuf,
+        /// Read the step-up token from a private file.
         #[arg(long)]
-        step_up_token: Option<String>,
+        step_up_token_file: Option<PathBuf>,
+        /// Read the step-up token from stdin.
+        #[arg(long, conflicts_with = "step_up_token_file")]
+        step_up_token_stdin: bool,
     },
     /// Offline verification of a signed artifact using only an exported public key.
     VerifyArtifact {
@@ -212,17 +216,11 @@ enum Commands {
         input: PathBuf,
         #[arg(long)]
         signature: PathBuf,
-        /// Verify legacy un-prefixed raw SHA-384 artifact signatures.
-        #[arg(long, default_value_t = false)]
-        legacy_raw_digest: bool,
     },
-    /// Fetch scoped KV secrets into memory and exec a child process (zero `.env` files on disk).
+    /// Run a child with a JSON object of scoped KV secrets on its stdin.
     Exec {
         #[arg(long = "secret")]
         secrets: Vec<String>,
-        /// Clear inherited parent environment (retaining only `PATH`, `LANG`, `LC_ALL`, `TZ`).
-        #[arg(long, default_value_t = false)]
-        clean_env: bool,
         #[arg(last = true, required = true)]
         command: Vec<String>,
     },
@@ -352,8 +350,12 @@ enum KeyCmd {
         version: u32,
         #[arg(long, default_value_t = false)]
         allow_active: bool,
+        /// Read the step-up token from a private file.
         #[arg(long)]
-        step_up_token: Option<String>,
+        step_up_token_file: Option<PathBuf>,
+        /// Read the step-up token from stdin.
+        #[arg(long, conflicts_with = "step_up_token_file")]
+        step_up_token_stdin: bool,
     },
     Delete {
         alias: String,
@@ -365,8 +367,12 @@ enum KeyCmd {
         force_with_approval: bool,
         #[arg(long, default_value_t = false)]
         allow_active: bool,
+        /// Read the step-up token from a private file.
         #[arg(long)]
-        step_up_token: Option<String>,
+        step_up_token_file: Option<PathBuf>,
+        /// Read the step-up token from stdin.
+        #[arg(long, conflicts_with = "step_up_token_file")]
+        step_up_token_stdin: bool,
     },
     Destroy {
         alias: String,
@@ -374,8 +380,12 @@ enum KeyCmd {
         version: u32,
         #[arg(long, default_value_t = false)]
         emergency_destroy: bool,
+        /// Read the step-up token from a private file.
         #[arg(long)]
-        step_up_token: Option<String>,
+        step_up_token_file: Option<PathBuf>,
+        /// Read the step-up token from stdin.
+        #[arg(long, conflicts_with = "step_up_token_file")]
+        step_up_token_stdin: bool,
     },
     Encrypt {
         alias: String,
@@ -409,8 +419,12 @@ enum KeyCmd {
         alias: String,
         #[arg(long)]
         message_b64: String,
+        /// Read the step-up token from a private file.
         #[arg(long)]
-        step_up_token: Option<String>,
+        step_up_token_file: Option<PathBuf>,
+        /// Read the step-up token from stdin.
+        #[arg(long, conflicts_with = "step_up_token_file")]
+        step_up_token_stdin: bool,
     },
     Verify {
         alias: String,
@@ -533,33 +547,56 @@ fn load_audit_hmac_key(
     Ok(Some(key))
 }
 
+fn read_secret_text(
+    from_stdin: bool,
+    from_file: Option<&Path>,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Option<Zeroizing<String>>, Box<dyn std::error::Error>> {
+    let mut value = match (from_stdin, from_file) {
+        (true, Some(_)) => return Err(format!("choose one source for {label}").into()),
+        (true, None) => read_capped_string(std::io::stdin().lock(), max_bytes, label)?,
+        (false, Some(path)) => {
+            read_capped_string(open_verified_private_file(path)?, max_bytes, label)?
+        }
+        (false, None) => return Ok(None),
+    };
+    while value.ends_with(['\r', '\n']) {
+        value.pop();
+    }
+    if value.is_empty() {
+        return Err(format!("{label} is empty").into());
+    }
+    Ok(Some(value))
+}
+
 fn read_passphrase(
     from_stdin: bool,
     from_file: Option<&Path>,
 ) -> Result<Option<Zeroizing<String>>, Box<dyn std::error::Error>> {
-    if from_stdin {
-        let mut s =
-            read_capped_string(std::io::stdin(), MAX_SECRET_INPUT_BYTES, "stdin passphrase")?;
-        while s.ends_with(['\r', '\n']) {
-            s.pop();
-        }
-        if s.is_empty() {
-            return Err("empty passphrase read from stdin".into());
-        }
-        return Ok(Some(s));
+    read_secret_text(from_stdin, from_file, MAX_SECRET_INPUT_BYTES, "passphrase")
+}
+
+fn read_step_up_token(
+    from_stdin: bool,
+    from_file: Option<&Path>,
+) -> Result<Option<Zeroizing<String>>, Box<dyn std::error::Error>> {
+    if from_stdin || from_file.is_some() {
+        harden_process_memory_and_dumps()?;
     }
-    if let Some(p) = from_file {
-        let file = open_verified_private_file(p)?;
-        let mut s = read_capped_string(file, MAX_SECRET_INPUT_BYTES, &p.display().to_string())?;
-        while s.ends_with(['\r', '\n']) {
-            s.pop();
-        }
-        if s.is_empty() {
-            return Err("empty passphrase read from file".into());
-        }
-        return Ok(Some(s));
+    let value = read_secret_text(
+        from_stdin,
+        from_file,
+        MAX_STEP_UP_TOKEN_BYTES,
+        "step-up token",
+    )?;
+    if value
+        .as_ref()
+        .is_some_and(|s| !s.bytes().all(|b| b.is_ascii_graphic()))
+    {
+        return Err("invalid step-up token characters".into());
     }
-    Ok(None)
+    Ok(value)
 }
 
 fn normalize_shamir_lines(
@@ -584,30 +621,50 @@ fn normalize_shamir_lines(
 }
 
 fn read_shamir_shares(
-    argv: Option<&str>,
     from_stdin: bool,
     from_file: Option<&Path>,
 ) -> Result<Option<Zeroizing<String>>, Box<dyn std::error::Error>> {
-    if let Some(raw) = argv {
-        if (raw.len() as u64) > MAX_SECRET_INPUT_BYTES {
-            return Err("Shamir shares input exceeds 64 KiB cap".into());
+    read_secret_text(
+        from_stdin,
+        from_file,
+        MAX_SECRET_INPUT_BYTES,
+        "Shamir shares",
+    )?
+    .map(|shares| normalize_shamir_lines(&shares, "protected input"))
+    .transpose()
+}
+
+fn run_with_secrets(
+    program: &str,
+    args: &[String],
+    values: std::collections::BTreeMap<&str, Zeroizing<Vec<u8>>>,
+) -> Result<std::process::ExitStatus, Box<dyn std::error::Error>> {
+    let text = values
+        .iter()
+        .map(|(&name, value)| Ok((name, std::str::from_utf8(value)?)))
+        .collect::<Result<std::collections::BTreeMap<_, _>, std::str::Utf8Error>>()?;
+
+    let mut command = Command::new(program);
+    command.args(args).env_clear().stdin(Stdio::piped());
+    for name in ["PATH", "LANG", "LC_ALL", "TZ", "SystemRoot"] {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
         }
-        return Ok(Some(Zeroizing::new(raw.to_string())));
     }
-    if from_stdin {
-        let s = read_capped_string(
-            std::io::stdin(),
-            MAX_SECRET_INPUT_BYTES,
-            "stdin Shamir shares",
-        )?;
-        return Ok(Some(normalize_shamir_lines(&s, "stdin")?));
+    let mut child = command.spawn()?;
+    let delivery = child
+        .stdin
+        .take()
+        .ok_or_else(|| std::io::Error::other("child stdin pipe unavailable"))
+        .and_then(|input| serde_json::to_writer(input, &text).map_err(std::io::Error::other));
+    drop(text);
+    drop(values);
+    if let Err(err) = delivery {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(err.into());
     }
-    if let Some(p) = from_file {
-        let file = open_verified_private_file(p)?;
-        let s = read_capped_string(file, MAX_SECRET_INPUT_BYTES, &p.display().to_string())?;
-        return Ok(Some(normalize_shamir_lines(&s, "file")?));
-    }
-    Ok(None)
+    Ok(child.wait()?)
 }
 
 fn ensure_non_symlink_dir(dir: &Path, mode: u32) -> Result<(), Box<dyn std::error::Error>> {
@@ -754,7 +811,7 @@ fn unseal_sealed_file(
             return Err("TPM 2.0 support not compiled into this binary".into());
         }
     }
-    Err("provide --shamir-shares, --passphrase-stdin/--passphrase-file, or --tpm".into())
+    Err("provide --shamir-shares-stdin/--shamir-shares-file, --passphrase-stdin/--passphrase-file, or --tpm".into())
 }
 
 #[derive(Debug, Subcommand)]
@@ -844,6 +901,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             audit_dir,
             threshold,
             shares,
+            shares_output_file,
             pqc_preset,
             passphrase_stdin,
             passphrase_file,
@@ -875,6 +933,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 Err(e) => return Err(e.into()),
             }
 
+            let shares_output =
+                recovery::shares_output_path(&shares_output_file, lock.dir(), &audit_dir)?;
             let uuid = Uuid::new_v4();
             let mek = random_locked::<32>(true)?;
             let shamir = ShamirSealProvider::new(threshold, shares)?;
@@ -922,11 +982,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 recovery::stage_init(&op, &mek, &primary_sealed, &shamir_sealed, &pqc_preset)?;
                 let audit = recovery::open_audit(&audit_dir, uuid, audit_hmac_key.as_deref())?;
                 op.prepare()?;
-                let mut output = std::io::stdout().lock();
-                for (i, share) in envelopes.iter().enumerate() {
-                    writeln!(output, "SHARE_{}: {}", i + 1, share.as_str())?;
+                let mut output = Zeroizing::new(Vec::new());
+                for share in &envelopes {
+                    writeln!(output, "{}", share.as_str())?;
                 }
-                output.flush()?;
+                kms_os::offline::create_private(&shares_output, output.as_slice())?;
                 Ok(audit)
             })();
             let audit = match ready {
@@ -951,7 +1011,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             })?;
         }
         Commands::Unseal {
-            shamir_shares,
             shamir_shares_stdin,
             shamir_shares_file,
             passphrase_stdin,
@@ -959,16 +1018,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             hardware,
         } => {
             harden_process_memory_and_dumps()?;
-            if shamir_shares.is_some() {
-                eprintln!(
-                    "WARN: --shamir-shares exposes secrets in process argv; prefer --shamir-shares-stdin or --shamir-shares-file"
-                );
+            if usize::from(shamir_shares_stdin)
+                + usize::from(shamir_shares_file.is_some())
+                + usize::from(passphrase_stdin)
+                + usize::from(passphrase_file.is_some())
+                + usize::from(hardware)
+                != 1
+            {
+                return Err("choose one unseal credential source".into());
             }
-            let raw_shares = read_shamir_shares(
-                shamir_shares.as_deref(),
-                shamir_shares_stdin,
-                shamir_shares_file.as_deref(),
-            )?;
+            let raw_shares =
+                read_shamir_shares(shamir_shares_stdin, shamir_shares_file.as_deref())?;
             let shares = raw_shares.map(|s| {
                 s.split(',')
                     .map(|p| p.trim().to_string())
@@ -1137,8 +1197,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     alias,
                     version,
                     allow_active,
-                    step_up_token,
+                    step_up_token_file,
+                    step_up_token_stdin,
                 } => {
+                    let step_up_token =
+                        read_step_up_token(step_up_token_stdin, step_up_token_file.as_deref())?;
                     let res = client
                         .update_key_state(
                             &serde_json::json!({
@@ -1147,7 +1210,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "state": "Disabled",
                                 "allow_active": allow_active,
                             }),
-                            step_up_token.as_deref(),
+                            step_up_token.as_ref().map(|token| token.as_str()),
                         )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1158,8 +1221,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     window_secs,
                     force_with_approval,
                     allow_active,
-                    step_up_token,
+                    step_up_token_file,
+                    step_up_token_stdin,
                 } => {
+                    let step_up_token =
+                        read_step_up_token(step_up_token_stdin, step_up_token_file.as_deref())?;
                     let res = client
                         .update_key_state(
                             &serde_json::json!({
@@ -1170,7 +1236,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "force_with_approval": force_with_approval,
                                 "allow_active": allow_active,
                             }),
-                            step_up_token.as_deref(),
+                            step_up_token.as_ref().map(|token| token.as_str()),
                         )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1179,8 +1245,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     alias,
                     version,
                     emergency_destroy,
-                    step_up_token,
+                    step_up_token_file,
+                    step_up_token_stdin,
                 } => {
+                    let step_up_token =
+                        read_step_up_token(step_up_token_stdin, step_up_token_file.as_deref())?;
                     let res = client
                         .update_key_state(
                             &serde_json::json!({
@@ -1189,7 +1258,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                                 "state": "Destroyed",
                                 "emergency_destroy": emergency_destroy,
                             }),
-                            step_up_token.as_deref(),
+                            step_up_token.as_ref().map(|token| token.as_str()),
                         )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1238,10 +1307,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 KeyCmd::Sign {
                     alias,
                     message_b64,
-                    step_up_token,
+                    step_up_token_file,
+                    step_up_token_stdin,
                 } => {
+                    let step_up_token =
+                        read_step_up_token(step_up_token_stdin, step_up_token_file.as_deref())?;
                     let msg = B64.decode(message_b64.trim())?;
-                    let (sig, ver) = client.sign(&alias, &msg, step_up_token.as_deref()).await?;
+                    let (sig, ver) = client
+                        .sign(
+                            &alias,
+                            &msg,
+                            step_up_token.as_ref().map(|token| token.as_str()),
+                        )
+                        .await?;
                     println!(
                         "{}",
                         serde_json::to_string_pretty(&serde_json::json!({
@@ -1375,7 +1453,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             input,
             audit_dir,
             target_dir,
-            shamir_shares,
             shamir_shares_stdin,
             shamir_shares_file,
             passphrase_stdin,
@@ -1405,9 +1482,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             {
                 return Err("only one credential source can use stdin".into());
             }
-            let shamir_count = usize::from(shamir_shares.is_some())
-                + usize::from(shamir_shares_stdin)
-                + usize::from(shamir_shares_file.is_some());
+            let shamir_count =
+                usize::from(shamir_shares_stdin) + usize::from(shamir_shares_file.is_some());
             if shamir_count
                 + usize::from(passphrase_stdin)
                 + usize::from(passphrase_file.is_some())
@@ -1417,9 +1493,6 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 || (tpm_tcti.is_some() && !tpm)
             {
                 return Err("choose one MEK recovery method and one input source".into());
-            }
-            if shamir_shares.is_some() {
-                eprintln!("WARN: --shamir-shares exposes secrets in process argv");
             }
             let audit_key = load_audit_hmac_key(audit_hmac_key_file.as_deref())?;
             let pin = verify_signing_pubkey
@@ -1461,11 +1534,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             {
                 return Err("escrow instance or provider mismatch".into());
             }
-            let shares = read_shamir_shares(
-                shamir_shares.as_deref(),
-                shamir_shares_stdin,
-                shamir_shares_file.as_deref(),
-            )?;
+            let shares = read_shamir_shares(shamir_shares_stdin, shamir_shares_file.as_deref())?;
             let pass = read_passphrase(passphrase_stdin, passphrase_file.as_deref())?;
             let mek = unseal_sealed_file(
                 escrow.as_ref().unwrap_or(&sealed),
@@ -1616,7 +1685,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         return Err("operation requires its audit HMAC key".into());
                     }
                     let sealed = recovery::read_seal(&op.target().join("sealed.mek"))?;
-                    let shares = read_shamir_shares(None, false, shamir_shares_file.as_deref())?;
+                    let shares = read_shamir_shares(false, shamir_shares_file.as_deref())?;
                     let pass = read_passphrase(false, passphrase_file.as_deref())?;
                     let mek = unseal_sealed_file(
                         &sealed,
@@ -1690,12 +1759,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     )?;
                     let sealed: SealedMekFile = serde_json::from_slice(&src_bytes)?;
                     sealed.validate_header()?;
-                    let raw = read_shamir_shares(
-                        None,
-                        shamir_shares_stdin,
-                        shamir_shares_file.as_deref(),
-                    )?
-                    .ok_or("provide --shamir-shares-stdin or --shamir-shares-file")?;
+                    let raw =
+                        read_shamir_shares(shamir_shares_stdin, shamir_shares_file.as_deref())?
+                            .ok_or("provide --shamir-shares-stdin or --shamir-shares-file")?;
                     let shares: Zeroizing<Vec<String>> = Zeroizing::new(
                         raw.split(',')
                             .map(|s| s.trim().to_string())
@@ -1755,8 +1821,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             key,
             input,
             output,
-            step_up_token,
+            step_up_token_file,
+            step_up_token_stdin,
         } => {
+            let step_up_token =
+                read_step_up_token(step_up_token_stdin, step_up_token_file.as_deref())?;
             harden_process_memory_and_dumps()?;
             let file_digest = sha384_file(&input)?;
             // SEC-22: domain-separate release artifact signatures inside message bytes (FIPS v4
@@ -1766,7 +1835,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             domain_buf.extend_from_slice(&file_digest);
             let digest = sha384(&domain_buf);
             let client = client_for(cli.socket);
-            let (sig, ver) = client.sign(&key, &digest, step_up_token.as_deref()).await?;
+            let (sig, ver) = client
+                .sign(
+                    &key,
+                    &digest,
+                    step_up_token.as_ref().map(|token| token.as_str()),
+                )
+                .await?;
             write_file_0600_atomic(&output, B64.encode(&sig).as_bytes())?;
             println!(
                 "Signed {} (SHA-384={}) under {key}:v{ver}",
@@ -1779,19 +1854,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             pubkey,
             input,
             signature,
-            legacy_raw_digest,
         } => {
             let alg_id = AlgId::parse_name(&alg).ok_or("unknown algorithm")?;
             let pk = B64.decode(std::fs::read_to_string(&pubkey)?.trim())?;
             let file_digest = sha384_file(&input)?;
-            let digest = if legacy_raw_digest {
-                file_digest
-            } else {
-                let mut domain_buf = Vec::with_capacity(21 + file_digest.len());
-                domain_buf.extend_from_slice(b"rust-kms-artifact-v1\0");
-                domain_buf.extend_from_slice(&file_digest);
-                sha384(&domain_buf)
-            };
+            let mut domain_buf = Vec::with_capacity(21 + file_digest.len());
+            domain_buf.extend_from_slice(b"rust-kms-artifact-v1\0");
+            domain_buf.extend_from_slice(&file_digest);
+            let digest = sha384(&domain_buf);
             let sig = B64.decode(std::fs::read_to_string(&signature)?.trim())?;
             let ok = verify_signature(alg_id, &pk, &digest, &sig)?;
             println!(
@@ -1804,109 +1874,33 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 std::process::exit(1);
             }
         }
-        Commands::Exec {
-            secrets,
-            clean_env,
-            command,
-        } => {
+        Commands::Exec { secrets, command } => {
             harden_process_memory_and_dumps()?;
-            let client = client_for(cli.socket);
-            let mut env_pairs = Vec::with_capacity(secrets.len());
-            const BLOCKED_VARS: &[&str] = &[
-                "LD_PRELOAD",
-                "LD_LIBRARY_PATH",
-                "LD_AUDIT",
-                "LD_CONFIG",
-                "LD_PROFILE",
-                "LD_DEBUG_OUTPUT",
-                "LD_ORIGIN_PATH",
-                "DYLD_INSERT_LIBRARIES",
-                "DYLD_LIBRARY_PATH",
-                "GCONV_PATH",
-                "LOCPATH",
-                "NLSPATH",
-                "HOSTALIASES",
-                "PYTHONPATH",
-                "NODE_OPTIONS",
-                "PERL5OPT",
-                "RUBYOPT",
-                "BASH_ENV",
-                "ENV",
-                "PROMPT_COMMAND",
-                "IFS",
-                "PATH",
-                "OPENSSL_CONF",
-                "SHELLOPTS",
-                "KMS_UNSEAL_PASSPHRASE",
-                "KMS_UNSEAL_SHAMIR_SHARES",
-            ];
+            let mut selectors = std::collections::BTreeMap::new();
             for spec in &secrets {
-                let (env_var, path) = spec
+                let (name, path) = spec
                     .split_once('=')
-                    .ok_or("expected --secret ENV_VAR=prod/svc/name")?;
-                let valid_name = env_var
+                    .ok_or("expected --secret NAME=prod/svc/name")?;
+                let valid = name
                     .bytes()
                     .next()
                     .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-                    && env_var
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_');
-                let upper = env_var.to_ascii_uppercase();
-                if !valid_name
-                    || upper.starts_with("KMS_UNSEAL_")
-                    || BLOCKED_VARS.iter().any(|&b| b == upper)
-                {
-                    return Err(
-                        format!("refusing unsafe or invalid env var name `{env_var}`").into(),
-                    );
-                }
-                let val = client.kv_get(path).await?;
-                std::str::from_utf8(val.as_slice())?;
-                env_pairs.push((env_var.to_string(), val));
-            }
-            let (prog, args) = command.split_first().ok_or("missing command after --")?;
-            let mut child = Command::new(prog);
-            child.args(args);
-            // SEC-08: never leak KMS unseal env vars into child processes.
-            if clean_env {
-                child.env_clear();
-                for keep in ["PATH", "LANG", "LC_ALL", "TZ"] {
-                    if let Ok(v) = std::env::var(keep) {
-                        child.env(keep, v);
-                    }
-                }
-            } else {
-                for (k, _) in std::env::vars_os() {
-                    if let Some(s) = k.to_str()
-                        && s.to_ascii_uppercase().starts_with("KMS_UNSEAL_")
-                    {
-                        child.env_remove(k);
-                    }
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+                if !valid || selectors.insert(name, path).is_some() {
+                    return Err("invalid or duplicate secret name".into());
                 }
             }
-            #[cfg(unix)]
-            {
-                use std::os::unix::ffi::OsStrExt;
-                use std::os::unix::process::CommandExt;
-                for (k, v) in &env_pairs {
-                    child.env(k, std::ffi::OsStr::from_bytes(v.as_slice()));
-                }
-                let err = child.exec();
-                drop(env_pairs);
-                return Err(err.into());
+            let client = client_for(cli.socket);
+            let mut values = std::collections::BTreeMap::new();
+            for (name, path) in selectors {
+                let value = client.kv_get(path).await?;
+                std::str::from_utf8(value.as_slice())?;
+                values.insert(name, value);
             }
-            #[cfg(not(unix))]
-            {
-                for (k, v) in &env_pairs {
-                    if let Ok(s) = std::str::from_utf8(v.as_slice()) {
-                        child.env(k, s);
-                    }
-                }
-                let status = child.status()?;
-                drop(env_pairs);
-                if !status.success() {
-                    std::process::exit(status.code().unwrap_or(1));
-                }
+            let (program, args) = command.split_first().ok_or("missing command after --")?;
+            let status = run_with_secrets(program, args, values)?;
+            if !status.success() {
+                std::process::exit(status.code().unwrap_or(1));
             }
         }
     }

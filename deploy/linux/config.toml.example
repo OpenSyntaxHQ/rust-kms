@@ -49,5 +49,4 @@ backup_max_age_hours = 24
 
 [auth_bindings.mtls_spkis]
 # Map verified X.509 client certificate SPKI SHA-384 (full 96 lowercase hex chars) -> principal.
-# CN-only `mtls_cns` is deprecated and never authorizes mTLS without a pinned SPKI digest.
 # "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" = "svc:ci-signer"

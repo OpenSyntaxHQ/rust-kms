@@ -106,7 +106,8 @@ cleanup_created() {
 }
 
 TMPDIR_ISO="$(mktemp -d /tmp/rust-kms-iso-XXXXXX)"
-trap 'RC=$?; if [ "$RC" -ne 0 ]; then echo "=== DIAGNOSTICS (rc=$RC) ==="; journalctl -u rust-kms.service -u rust-kms.socket --no-pager -n 40 2>/dev/null || true; dmesg | grep -i apparmor | tail -n 20 2>/dev/null || true; fi; rm -rf "$TMPDIR_ISO"; if [ "$CLEANUP" = "1" ]; then cleanup_created; fi' EXIT
+SHARES_DIR=""
+trap 'RC=$?; if [ "$RC" -ne 0 ]; then echo "=== DIAGNOSTICS (rc=$RC) ==="; journalctl -u rust-kms.service -u rust-kms.socket --no-pager -n 40 2>/dev/null || true; dmesg | grep -i apparmor | tail -n 20 2>/dev/null || true; fi; rm -rf "$TMPDIR_ISO"; if [ -n "$SHARES_DIR" ]; then rm -rf "$SHARES_DIR"; fi; if [ "$CLEANUP" = "1" ]; then cleanup_created; fi' EXIT
 
 echo "=== Step 1: Provision dedicated OS users & groups ==="
 for g in kms kms-clients kms-audit; do
@@ -160,15 +161,14 @@ chown root:kms /etc/rust-kms/policies/default.toml
 chmod 0640 /etc/rust-kms/policies/default.toml
 
 INIT_OUT="$TMPDIR_ISO/init.out"
+SHARES_DIR="$(sudo -u kms mktemp -d /tmp/rust-kms-iso-shares-XXXXXX)"
 # Script runs as root; redirect intentionally writes to root-owned $INIT_OUT (0700 tmpdir), not as `kms`.
 # shellcheck disable=SC2024
 sudo -u kms /usr/local/bin/kms-cli init \
   --data-dir /var/lib/rust-kms \
   --audit-dir /var/log/rust-kms \
-  --threshold 2 --shares 3 --pqc-preset pq-hybrid > "$INIT_OUT"
+  --threshold 2 --shares 3 --pqc-preset pq-hybrid --shares-output-file "$SHARES_DIR/recovery.shares" > "$INIT_OUT"
 INSTANCE_UUID="$(sed -n 's/.*instance_uuid=\([^ ]*\).*/\1/p' "$INIT_OUT" | head -n1)"
-SHARE1="$(sed -n 's/^SHARE_1: //p' "$INIT_OUT" | head -n1)"
-SHARE2="$(sed -n 's/^SHARE_2: //p' "$INIT_OUT" | head -n1)"
 APP_UID="$(id -u kms-probe-app)"
 
 record_file_if_new /etc/rust-kms/config.toml
@@ -244,9 +244,8 @@ if /usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock status >/dev/null 2>&1
 fi
 echo "Confirmed sealed health returns 503."
 
-echo "=== Step 5: Unseal over IPC via kms-cli unseal --shamir-shares-stdin ==="
-printf '%s\n%s\n' "$SHARE1" "$SHARE2" \
-  | /usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock unseal --shamir-shares-stdin
+echo "=== Step 5: Unseal over IPC with protected recovery shares ==="
+/usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock unseal --shamir-shares-stdin < "$SHARES_DIR/recovery.shares"
 /usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock status
 
 echo "=== Step 6: Verify OS user EACCES & RBAC 403 isolation ==="
@@ -357,8 +356,7 @@ NEW_PID="$(systemctl show -p MainPID --value rust-kms.service)"
 [ -n "$NEW_PID" ] && [ "$NEW_PID" != "0" ] && [ "$NEW_PID" != "$OLD_PID" ] \
   || { echo "FAIL: service did not restart after SIGKILL (old=$OLD_PID new=$NEW_PID)" >&2; exit 1; }
 systemctl is-active --quiet rust-kms.service
-printf '%s\n%s\n' "$SHARE1" "$SHARE2" \
-  | /usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock unseal --shamir-shares-stdin
+/usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock unseal --shamir-shares-stdin < "$SHARES_DIR/recovery.shares"
 /usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock status >/dev/null
 echo "PASS: recovered and re-unsealed after SIGKILL (old=$OLD_PID new=$NEW_PID)"
 

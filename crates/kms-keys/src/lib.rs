@@ -2344,7 +2344,15 @@ mod tests {
         let archive = path.join("fixture.rkmsbak");
         let target = path.join("restored");
         kms_os::offline::private_dir(&target)?;
-        kms_store::create_encrypted_backup(&store, &db_path, &seal, &archive, 1, "00".repeat(48))?;
+        kms_store::create_encrypted_backup_with_options(
+            &store,
+            &db_path,
+            &seal,
+            &archive,
+            1,
+            "00".repeat(48),
+            kms_store::BackupOptions::default(),
+        )?;
         let (_, restored) =
             kms_store::restore_encrypted_backup_verified(&archive, derive()?, &target, None)?;
         let restored = KeyManager::new(Arc::new(restored), PqcPreset::PqHybrid);

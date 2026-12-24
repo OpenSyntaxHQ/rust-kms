@@ -36,6 +36,7 @@ pub const MAX_TRACE_ID_LEN: usize = 128;
 
 /// Principal binding entry mapping OS peer identity or pinned mTLS SPKI SHA-384 to a principal.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuthBindings {
     /// Linux UID -> principal name (e.g., `1001 -> "svc:app-backend"`).
     #[serde(default)]
@@ -46,8 +47,6 @@ pub struct AuthBindings {
     /// Pinned mTLS leaf SubjectPublicKeyInfo SHA-384 (full 96 lowercase hex chars) -> principal.
     #[serde(default)]
     pub mtls_spkis: HashMap<String, String>,
-    /// Deprecated CN map retained for config readability; never authorizes mTLS without an SPKI pin.
-    #[serde(default)]
     pub mtls_cns: HashMap<String, String>,
 }
 

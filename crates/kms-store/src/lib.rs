@@ -11,9 +11,8 @@ pub use aead::{
     encode_uuid_version_key, open_record, seal_record,
 };
 pub use backup::{
-    BACKUP_MAGIC, BACKUP_MAGIC_V2, BACKUP_MODE_MEK_SEED, BACKUP_MODE_PQ_HPKE, BackupHeaderSigner,
-    BackupManifest, BackupOptions, create_encrypted_backup, create_encrypted_backup_with_options,
-    read_backup_sealed_mek, read_backup_sealed_mek_verified,
+    BACKUP_MAGIC_V2, BACKUP_MODE_MEK_SEED, BACKUP_MODE_PQ_HPKE, BackupHeaderSigner, BackupManifest,
+    BackupOptions, BackupReader, create_encrypted_backup_with_options,
     restore_encrypted_backup_pq_hpke_verified, restore_encrypted_backup_verified,
 };
 pub use schema::{
@@ -253,17 +252,24 @@ mod tests {
             "pq-hybrid",
         )?;
         store.put_str_encrypted(T_POLICIES, "policies", "ops", b"allow-sign")?;
-        let manifest =
-            create_encrypted_backup(&store, &db_path, &mek_path, &bak_path, 42, "aa".repeat(48))?;
+        let manifest = create_encrypted_backup_with_options(
+            &store,
+            &db_path,
+            &mek_path,
+            &bak_path,
+            42,
+            "aa".repeat(48),
+            BackupOptions::default(),
+        )?;
         assert_eq!(manifest.backup_mode, BACKUP_MODE_MEK_SEED);
         drop(store);
 
         // Simulate Drill A: wipe source directory completely, extract sealed.mek from backup first
         std::fs::remove_file(&db_path)?;
         std::fs::remove_file(&mek_path)?;
-        let (hdr, extracted_mek) = read_backup_sealed_mek(&bak_path)?;
-        assert_eq!(extracted_mek, fake_sealed_mek);
-        assert_eq!(hdr.instance_uuid, uuid);
+        let reader = BackupReader::open(&bak_path, None)?;
+        assert_eq!(reader.sealed_mek(), fake_sealed_mek);
+        assert_eq!(reader.manifest().instance_uuid, uuid);
 
         // Restore into blank 0700 dir, verify canary + integrity + META_LAST_VERIFIED_BACKUP
         let (_, reopened) = restore_encrypted_backup_verified(
@@ -334,23 +340,31 @@ mod tests {
         }
 
         // Schema mismatch rejection (rewrite manifest schema_version to 99)
-        let mut raw = std::fs::read(&bak_path)?;
+        let raw = std::fs::read(&bak_path)?;
         let m_len = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
+        let replace_manifest = |path: &std::path::Path, bytes: &[u8]| -> std::io::Result<()> {
+            let mut rebuilt = BACKUP_MAGIC_V2.to_vec();
+            rebuilt.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+            rebuilt.extend_from_slice(bytes);
+            rebuilt.extend_from_slice(&raw[12 + m_len..]);
+            std::fs::write(path, rebuilt)
+        };
         let mut bad_manifest: BackupManifest = serde_json::from_slice(&raw[12..12 + m_len])?;
         bad_manifest.schema_version = 99;
-        let bad_m_bytes = serde_json::to_vec(&bad_manifest)?;
-        let mut rebuilt = Vec::new();
-        rebuilt.extend_from_slice(&BACKUP_MAGIC_V2);
-        rebuilt.extend_from_slice(&(bad_m_bytes.len() as u32).to_be_bytes());
-        rebuilt.extend_from_slice(&bad_m_bytes);
-        rebuilt.extend_from_slice(&raw[12 + m_len..]);
         let schema_bad = bak_dir.path().join("schema_bad.rkmsbak");
-        std::fs::write(&schema_bad, &rebuilt)?;
+        replace_manifest(&schema_bad, &serde_json::to_vec(&bad_manifest)?)?;
         assert!(matches!(
-            read_backup_sealed_mek(&schema_bad),
+            BackupReader::open(&schema_bad, None),
             Err(StoreError::SchemaMismatch { found: 99, .. })
         ));
-        raw.clear();
+        let seed = serde_json::to_value(&manifest)?;
+        for field in ["backup_mode", "hkdf_salt_hex", "audit_hmac_enabled"] {
+            let mut incomplete = seed.clone();
+            incomplete.as_object_mut().ok_or("expected manifest object")?.remove(field);
+            let path = bak_dir.path().join(field);
+            replace_manifest(&path, &serde_json::to_vec(&incomplete)?)?;
+            assert!(BackupReader::open(&path, None).is_err(), "accepted manifest without {field}");
+        }
 
         // PQ-HPKE + ML-DSA-65 signed backup/restore roundtrip
         let kem_sk = generate_kem_keypair(AlgId::MlKem768)?;
@@ -456,7 +470,10 @@ mod tests {
                 KmsStore::verify_restored_offline(&path, &keys, store.approval_generation()),
                 Err(StoreError::RestoreAuthenticationState)
             ));
-            assert_eq!(KmsStore::verify_restored_offline(&path, &keys, generation)?, uuid);
+            assert_eq!(
+                KmsStore::verify_restored_offline(&path, &keys, generation)?,
+                uuid
+            );
         }
         Ok(())
     }

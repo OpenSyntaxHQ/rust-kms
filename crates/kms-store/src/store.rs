@@ -23,7 +23,6 @@ use crate::schema::{
 const CANARY_KEY_NAME: &[u8] = b"__meta_canary__";
 const META_MAC_DOMAIN_V2: &[u8] = b"rust-kms-meta-v2\0";
 const ROW_MAC_DOMAIN_V1: &[u8] = b"rust-kms-row-v1\0";
-const STATE_ROOT_DOMAIN_V1: &[u8] = b"rust-kms-state-root-v1\0";
 const STATE_ROOT_DOMAIN_V2: &[u8] = b"rust-kms-state-root-v2\0";
 
 #[derive(Clone, Copy)]
@@ -61,7 +60,7 @@ struct RootInputs {
     epoch: u64,
     preset: Vec<u8>,
     managed: bool,
-    history: Option<SecurityHistory>,
+    history: SecurityHistory,
 }
 
 fn read_root_inputs(
@@ -78,10 +77,7 @@ fn read_root_inputs(
         ),
         preset: required(META_PQC_PRESET)?,
         managed: required(META_POLICIES_MANAGED)? == b"1",
-        history: verified(META_SECURITY_HISTORY)?
-            .as_deref()
-            .map(SecurityHistory::decode)
-            .transpose()?,
+        history: SecurityHistory::decode(&required(META_SECURITY_HISTORY)?)?,
     })
 }
 
@@ -233,28 +229,21 @@ fn compute_final_state_root(
 ) -> [u8; 48] {
     let pqc_preset = &inputs.preset;
     let plen = u32::try_from(pqc_preset.len()).unwrap_or(u32::MAX);
-    let mut buf = Vec::with_capacity(
-        STATE_ROOT_DOMAIN_V2.len() + 48 + 8 + 4 + pqc_preset.len() + 1 + 24,
-    );
-    buf.extend_from_slice(if inputs.history.is_some() {
-        STATE_ROOT_DOMAIN_V2
-    } else {
-        STATE_ROOT_DOMAIN_V1
-    });
+    let mut buf =
+        Vec::with_capacity(STATE_ROOT_DOMAIN_V2.len() + 48 + 8 + 4 + pqc_preset.len() + 1 + 24);
+    buf.extend_from_slice(STATE_ROOT_DOMAIN_V2);
     buf.extend_from_slice(tables_xor);
     buf.extend_from_slice(&inputs.epoch.to_be_bytes());
     buf.extend_from_slice(&plen.to_be_bytes());
     buf.extend_from_slice(pqc_preset);
     buf.push(u8::from(inputs.managed));
-    if let Some(history) = inputs.history {
-        buf.extend_from_slice(&history.encode());
-    }
+    buf.extend_from_slice(&inputs.history.encode());
     mac.sign(&buf)
 }
 
 // Read and restored write transactions expose different concrete table types.
 macro_rules! scan_tables_xor {
-    ($mac:expr, $txn:expr, $include_history:expr) => {{
+    ($mac:expr, $txn:expr) => {{
         let mac = $mac;
         let rtxn = $txn;
         let mut acc = [0u8; 48];
@@ -304,23 +293,21 @@ macro_rules! scan_tables_xor {
                 &compute_row_mac(mac, "kv_secrets", &ek, v.value()),
             );
         }
-        if $include_history {
-            for item in rtxn.open_table(T_USAGE_INDEX)?.iter()? {
-                let (k, v) = item?;
-                let (uuid, version, principal) = k.value();
-                let key = crate::aead::encode_usage_key(uuid, version, principal);
-                xor_digest_into(
-                    &mut acc,
-                    &compute_row_mac(mac, "usage_index", &key, v.value()),
-                );
-            }
-            for item in rtxn.open_table(T_USED_NONCES)?.iter()? {
-                let (k, v) = item?;
-                xor_digest_into(
-                    &mut acc,
-                    &compute_row_mac(mac, "used_nonces", k.value(), &v.value().to_be_bytes()),
-                );
-            }
+        for item in rtxn.open_table(T_USAGE_INDEX)?.iter()? {
+            let (k, v) = item?;
+            let (uuid, version, principal) = k.value();
+            let key = crate::aead::encode_usage_key(uuid, version, principal);
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "usage_index", &key, v.value()),
+            );
+        }
+        for item in rtxn.open_table(T_USED_NONCES)?.iter()? {
+            let (k, v) = item?;
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "used_nonces", k.value(), &v.value().to_be_bytes()),
+            );
         }
         acc
     }};
@@ -388,7 +375,7 @@ fn verify_read_transaction(
         return Err(StoreError::CanaryMismatch);
     }
 
-    let tables_xor = scan_tables_xor!(meta_mac, rtxn, inputs.history.is_some());
+    let tables_xor = scan_tables_xor!(meta_mac, rtxn);
     let stored_root = read_m(META_STATE_ROOT)?;
     let computed_root = compute_final_state_root(meta_mac, &tables_xor, &inputs);
     if !kms_core::ct_eq(&stored_root, &computed_root) {
@@ -402,19 +389,15 @@ fn renew_security_history(
     mac: &HmacSha384Key,
     inputs: &mut RootInputs,
     generation: Uuid,
-    clear_leases: bool,
 ) -> Result<[u8; 48], StoreError> {
-    if clear_leases {
-        let mut table = txn.open_table(T_LEASES)?;
-        table.retain(|_, _| false)?;
-    }
+    txn.open_table(T_LEASES)?.retain(|_, _| false)?;
     txn.open_table(T_USED_NONCES)?.retain(|_, _| false)?;
     let history = SecurityHistory {
         approval_generation: generation,
         usage_since_unix: kms_os::unix_now_secs().max(1),
     };
-    inputs.history = Some(history);
-    let tables_xor = scan_tables_xor!(mac, txn, true);
+    inputs.history = history;
+    let tables_xor = scan_tables_xor!(mac, txn);
     let root = compute_final_state_root(mac, &tables_xor, inputs);
     let mut meta = txn.open_table(T_META)?;
     let entry = meta_mac_encode(mac, META_SECURITY_HISTORY, &history.encode());
@@ -525,7 +508,7 @@ impl KmsStore {
                     epoch: 1,
                     preset: initial_pqc_preset.as_bytes().to_vec(),
                     managed: false,
-                    history: Some(history),
+                    history,
                 },
             );
             put_m(&mut meta, META_STATE_ROOT, &root)?;
@@ -549,7 +532,7 @@ impl KmsStore {
     }
 
     /// Opens an existing database, verifying file/dir permissions, schema version, `T_META` HMACs,
-    /// canary decryption, and table-state integrity root. Upgrades a verified legacy root.
+    /// canary decryption, and the current table-state integrity root.
     pub fn open(path: &Path, subkeys: DerivedSubkeys) -> Result<Self, StoreError> {
         Self::open_image(path, subkeys, None)
     }
@@ -575,38 +558,13 @@ impl KmsStore {
         let (instance_uuid, mut inputs, mut tables_xor) =
             verify_read_transaction(&db.begin_read()?, &aead_key, &meta_mac)?;
 
-        if let Some((instance, _)) = restore
-            && (instance_uuid != instance || !db.check_integrity()?)
-        {
-            return Err(StoreError::StateRootMismatch);
-        }
-        if inputs.history.is_none() || restore.is_some() {
+        if let Some((instance, generation)) = restore {
+            if instance_uuid != instance || !db.check_integrity()? {
+                return Err(StoreError::StateRootMismatch);
+            }
             let mut txn = db.begin_write()?;
             txn.set_durability(Durability::Immediate)?;
-            if inputs.history.is_none() {
-                // Legacy usage rows had AAD integrity but no completeness guarantee.
-                for item in txn.open_table(T_USAGE_INDEX)?.iter()? {
-                    let (key, blob) = item?;
-                    let (uuid, version, principal) = key.value();
-                    let encoded = crate::aead::encode_usage_key(uuid, version, principal);
-                    open_record_with_key(
-                        &aead_key,
-                        instance_uuid.as_bytes(),
-                        "usage_index",
-                        &encoded,
-                        blob.value(),
-                        Some(inputs.epoch),
-                    )?;
-                }
-            }
-            let generation = restore.map_or_else(Uuid::new_v4, |(_, generation)| generation);
-            tables_xor = renew_security_history(
-                &txn,
-                &meta_mac,
-                &mut inputs,
-                generation,
-                restore.is_some(),
-            )?;
+            tables_xor = renew_security_history(&txn, &meta_mac, &mut inputs, generation)?;
             txn.commit()?;
         }
 
@@ -617,7 +575,7 @@ impl KmsStore {
             aead_key,
             meta_mac,
             epoch: AtomicU64::new(inputs.epoch),
-            history: inputs.history.ok_or(StoreError::StateRootMismatch)?,
+            history: inputs.history,
             needs_reopen: AtomicBool::new(false),
             tables_xor: Mutex::new(tables_xor),
         })
@@ -652,7 +610,7 @@ impl KmsStore {
             let txn = db.begin_read()?;
             let (instance_uuid, inputs, _) = verify_read_transaction(&txn, &aead_key, &meta_mac)?;
             if let Some(generation) = generation
-                && (inputs.history.map(|h| h.approval_generation) != Some(generation)
+                && (inputs.history.approval_generation != generation
                     || !txn.open_table(T_LEASES)?.is_empty()?
                     || !txn.open_table(T_USED_NONCES)?.is_empty()?)
             {
@@ -672,7 +630,7 @@ impl KmsStore {
         self.history.approval_generation
     }
 
-    /// Start of root-protected usage history after migration or restore, or zero for a new store.
+    /// Start of root-protected usage history after restore, or zero for a new store.
     pub fn usage_history_since_unix(&self) -> u64 {
         self.history.usage_since_unix
     }
@@ -780,9 +738,6 @@ impl KmsStore {
             xor_digest_into(&mut next, &d);
         }
         let mut inputs = self.root_inputs(&txn)?;
-        if inputs.history.is_none() {
-            return Err(StoreError::StateRootMismatch);
-        }
         {
             let mut meta = txn.open_table(T_META)?;
             if advance_epoch {
@@ -882,10 +837,7 @@ impl KmsStore {
         let sp = wtxn.get_persistent_savepoint(id)?;
         wtxn.restore_savepoint(&sp)?;
         let mut inputs = self.root_inputs(&wtxn)?;
-        if inputs.history.is_none() {
-            return Err(StoreError::StateRootMismatch);
-        }
-        let restored = scan_tables_xor!(&self.meta_mac, &wtxn, true);
+        let restored = scan_tables_xor!(&self.meta_mac, &wtxn);
         let root = compute_final_state_root(&self.meta_mac, &restored, &inputs);
         {
             let meta = wtxn.open_table(T_META)?;
@@ -897,8 +849,7 @@ impl KmsStore {
                 return Err(StoreError::StateRootMismatch);
             }
         }
-        let restored =
-            renew_security_history(&wtxn, &self.meta_mac, &mut inputs, Uuid::new_v4(), true)?;
+        let restored = renew_security_history(&wtxn, &self.meta_mac, &mut inputs, Uuid::new_v4())?;
         let mut guard = self
             .tables_xor
             .lock()
@@ -906,7 +857,7 @@ impl KmsStore {
         self.commit(wtxn)?;
         *guard = restored;
         self.epoch.store(inputs.epoch, Ordering::Release);
-        self.history = inputs.history.ok_or(StoreError::StateRootMismatch)?;
+        self.history = inputs.history;
         Ok(())
     }
 
@@ -1055,7 +1006,7 @@ mod integrity_tests {
     }
 
     #[test]
-    fn legacy_upgrade_retains_usage_and_clears_nonces() -> Result<(), Box<dyn std::error::Error>> {
+    fn store_without_current_history_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
         kms_os::set_private_path_permissions(dir.path(), 0o700)?;
         let path = dir.path().join("legacy.redb");
@@ -1063,60 +1014,21 @@ mod integrity_tests {
         let uuid = Uuid::new_v4();
         let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
         let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
-        let key = (uuid.as_bytes(), 1, "svc:test");
-        let encoded = crate::aead::encode_usage_key(key.0, key.1, key.2);
-        let usage = store.seal_value("usage_index", &encoded, b"legacy usage")?;
-        store.put_str_encrypted(T_POLICIES, "policies", "fixture", b"policy")?;
         let txn = store.db.begin_write()?;
-        txn.open_table(T_USAGE_INDEX)?
-            .insert(key, usage.as_slice())?;
-        txn.open_table(T_USED_NONCES)?.insert(&[8; 48], 1000)?;
-        {
-            let mut meta = txn.open_table(T_META)?;
-            meta.remove(META_SECURITY_HISTORY)?;
-        }
-        let inputs = store.root_inputs(&txn)?;
-        let tables = scan_tables_xor!(&store.meta_mac, &txn, false);
-        let root = compute_final_state_root(&store.meta_mac, &tables, &inputs);
-        let root = meta_mac_encode(&store.meta_mac, META_STATE_ROOT, &root);
-        txn.open_table(T_META)?
-            .insert(META_STATE_ROOT, root.as_slice())?;
-        txn.commit()?;
-        drop(store);
-        let before = std::fs::read(&path)?;
-        assert_eq!(KmsStore::verify_offline(&path, &derive()?)?, uuid);
-        assert_eq!(std::fs::read(&path)?, before);
-        let store = KmsStore::open(&path, derive()?)?;
-        let generation = store.approval_generation();
-        assert_ne!(store.usage_history_since_unix(), 0);
-        {
-            let txn = store.db.begin_read()?;
-            assert!(txn.open_table(T_USED_NONCES)?.is_empty()?);
-            let table = txn.open_table(T_USAGE_INDEX)?;
-            let row = table.get(key)?.ok_or("missing retained legacy usage")?;
-            assert_eq!(
-                store
-                    .open_value("usage_index", &encoded, row.value())?
-                    .as_slice(),
-                b"legacy usage"
-            );
-        }
-        drop(store);
-        assert_eq!(
-            KmsStore::open(&path, derive()?)?.approval_generation(),
-            generation
-        );
-
-        // The legacy authorization rules are never a fallback for an otherwise v2 image.
-        let db = Database::open(&path)?;
-        let txn = db.begin_write()?;
         txn.open_table(T_META)?.remove(META_SECURITY_HISTORY)?;
         txn.commit()?;
-        db.close()?;
+        drop(store);
+        let original = std::fs::read(&path)?;
+        assert!(matches!(
+            KmsStore::verify_offline(&path, &derive()?),
+            Err(StoreError::MetaMacMismatch(_))
+        ));
+        assert_eq!(std::fs::read(&path)?, original);
         assert!(matches!(
             KmsStore::open(&path, derive()?),
-            Err(StoreError::StateRootMismatch)
+            Err(StoreError::MetaMacMismatch(_))
         ));
+
         Ok(())
     }
 
