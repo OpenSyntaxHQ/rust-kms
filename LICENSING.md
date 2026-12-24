@@ -27,9 +27,9 @@ relicense contributed changes under both licenses.
 A Developer Certificate of Origin (`Signed-off-by`) alone does **not** grant
 commercial relicensing rights.
 
-> **Note:** Configure an automated CLA workflow (such as CLA Assistant or a
-> reviewed Individual/Corporate CLA based on Harmony or the Apache ICLA/CCLA)
-> and have legal counsel review your CLA and commercial license template before
+> **Note:** External PR checks are enforced via CLA Assistant Lite
+> (`.github/workflows/cla.yml`) linking to [CLA.md](CLA.md). Have legal counsel
+> review `CLA.md` and your commercial license / Corporate CLA templates before
 > merging external contributions or executing commercial agreements.
 
 ## Third-Party Dependencies
