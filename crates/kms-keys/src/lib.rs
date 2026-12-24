@@ -1554,7 +1554,9 @@ impl KeyManager {
         }
 
         // The pre-scan is only a hint. Recheck eligibility in the write transaction.
-        let _lifecycle = self.lifecycle_write()?;
+        let lifecycle = self.lifecycle_write()?;
+        #[cfg(test)]
+        let lock_started = Instant::now();
         let mut wtxn = self
             .store
             .db()
@@ -1631,6 +1633,9 @@ impl KeyManager {
             }
         }
         self.store.commit_write_txn(wtxn, Some(delta))?;
+        drop(lifecycle);
+        #[cfg(test)]
+        purge_scale::LOCK_HELD.set(lock_started.elapsed());
         Ok(purged)
     }
 
@@ -2148,6 +2153,9 @@ impl KeyManager {
         Ok((out, rec.active_version, warn))
     }
 }
+
+#[cfg(test)]
+mod purge_scale;
 
 #[cfg(test)]
 mod tests {
