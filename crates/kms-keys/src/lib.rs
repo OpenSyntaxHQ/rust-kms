@@ -12,15 +12,15 @@ use kms_core::{
     hmac_sha384, hmac_sha384_verify, hmac_sha512, hmac_sha512_verify, hpke_open_secret,
     kem_decapsulate_secret, kem_encapsulate_public, open_aes128_legacy_envelope,
     open_direct_envelope, seal_aes128_legacy_envelope, seal_direct_envelope, sha384, sign_message,
-    sp800_108_counter_kdf_sha384, spki_sha384_hex, verify_signature,
+    sp800_108_counter_kdf_sha384, verify_signature,
 };
 use kms_policy::{AlgCheck, CryptoOpKind, PqcPreset, evaluate_algorithm, validate_resource_path};
 use kms_store::store::xor_digest_into;
 use kms_store::{
-    KmsStore, StoreError, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_USAGE_INDEX, encode_usage_key,
-    encode_uuid_version_key,
+    KmsStore, StoreError, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_PUBLIC_KEYS, T_USAGE_INDEX,
+    encode_usage_key, encode_uuid_version_key,
 };
-use redb::{Durability, ReadTransaction, ReadableDatabase, ReadableTable};
+use redb::{Durability, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -145,7 +145,7 @@ pub struct KeyVersionMeta {
     pub state: KeyVersionState,
     pub created_at_unix: u64,
     pub deletion_deadline_unix: Option<u64>,
-    pub public_key_spki_sha384: Option<String>,
+    pub raw_public_key_sha384: Option<String>,
 }
 
 /// Secret material persisted encrypted inside `T_KEY_VERSIONS`.
@@ -167,13 +167,18 @@ impl std::fmt::Debug for KeyMaterialPayload {
 struct KeyVersionRecord {
     alg_id: AlgId,
     material: KeyMaterialPayload,
-    /// Stored historical canary blob (for `rotate --verify-roundtrip`).
-    canary_blob: Vec<u8>,
-    /// SHA-384 digest of canary plaintext.
-    #[serde(with = "kms_core::serde_zeroizing::bytes48")]
-    canary_digest: [u8; 48],
-    public_key: Option<Vec<u8>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    canary: Option<VersionCanary>,
 }
+
+#[derive(Serialize, Deserialize)]
+struct VersionCanary {
+    blob: Vec<u8>,
+    #[serde(with = "kms_core::serde_zeroizing::bytes48")]
+    digest: [u8; 48],
+}
+
+type VersionTable<'txn> = redb::Table<'txn, (&'static [u8; 16], u32), &'static [u8]>;
 
 /// Reverse usage index record (`T_USAGE_INDEX`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -199,7 +204,7 @@ pub struct PublicKeyInfo {
     pub version: u32,
     pub alg_id: AlgId,
     pub public_key: Vec<u8>,
-    pub spki_sha384: String,
+    pub raw_public_key_sha384: String,
 }
 
 /// Outcome tuple aliases for concise clippy-clean signatures.
@@ -580,17 +585,29 @@ impl KeyManager {
         Ok(snapshot.len())
     }
 
-    /// Generates a new versioned key material record + synthetic canary bound to `(key_uuid, version)`.
+    /// Generates private material and, for asymmetric keys, the authenticated public row.
     fn generate_version_record(
         alg_id: AlgId,
         key_uuid: Uuid,
         version: u32,
-    ) -> Result<(KeyVersionRecord, Option<String>), KeyError> {
+    ) -> Result<(KeyVersionRecord, Option<Vec<u8>>), KeyError> {
+        if alg_id.is_signature() {
+            let signing = generate_signing_keypair(alg_id)?;
+            let public = signing.public_key.clone();
+            return Ok((
+                KeyVersionRecord {
+                    alg_id,
+                    material: KeyMaterialPayload::Signing(signing),
+                    canary: None,
+                },
+                Some(public),
+            ));
+        }
         let mut canary = Zeroizing::new([0u8; 32]);
         fill_random(canary.as_mut())?;
         let canary_digest = sha384(canary.as_slice());
 
-        let (material, canary_blob, public_key, fp) = match alg_id {
+        let (material, canary_blob, public_key) = match alg_id {
             AlgId::Aes256Gcm => {
                 let mut raw = Zeroizing::new([0u8; 32]);
                 fill_random(raw.as_mut())?;
@@ -604,7 +621,6 @@ impl KeyManager {
                 (
                     KeyMaterialPayload::Symmetric(Zeroizing::new(raw.to_vec())),
                     env.encode()?,
-                    None,
                     None,
                 )
             }
@@ -622,13 +638,11 @@ impl KeyManager {
                     KeyMaterialPayload::Symmetric(Zeroizing::new(raw.to_vec())),
                     env.encode()?,
                     None,
-                    None,
                 )
             }
             a if a.is_kem() => {
                 let kem_sk = generate_kem_keypair(a)?;
                 let pk = kem_sk.public_key_bytes();
-                let fp = spki_sha384_hex(&pk);
                 let env = kms_core::hpke_seal_to_public(
                     a,
                     &pk,
@@ -638,28 +652,7 @@ impl KeyManager {
                     &EncryptionContext::new().insert("__canary__", "1"),
                     None,
                 )?;
-                (
-                    KeyMaterialPayload::Kem(kem_sk),
-                    env.encode()?,
-                    Some(pk),
-                    Some(fp),
-                )
-            }
-            a if a.is_signature() => {
-                let sig_sk = generate_signing_keypair(a)?;
-                let pk = sig_sk.public_key.clone();
-                let fp = spki_sha384_hex(&pk);
-                let bound = canary_bound_message(key_uuid, version, canary.as_slice());
-                let sig = sign_message(&sig_sk, &bound)?;
-                let mut bundle = Vec::with_capacity(32 + sig.len());
-                bundle.extend_from_slice(canary.as_slice());
-                bundle.extend_from_slice(&sig);
-                (
-                    KeyMaterialPayload::Signing(sig_sk),
-                    bundle,
-                    Some(pk),
-                    Some(fp),
-                )
+                (KeyMaterialPayload::Kem(kem_sk), env.encode()?, Some(pk))
             }
             AlgId::HmacSha384 | AlgId::HmacSha512 => {
                 let mut raw = Zeroizing::new([0u8; 48]);
@@ -677,7 +670,6 @@ impl KeyManager {
                     KeyMaterialPayload::Mac(Zeroizing::new(raw.to_vec())),
                     bundle,
                     None,
-                    None,
                 )
             }
             other => {
@@ -691,23 +683,62 @@ impl KeyManager {
             KeyVersionRecord {
                 alg_id,
                 material,
-                canary_blob,
-                canary_digest,
-                public_key,
+                canary: Some(VersionCanary {
+                    blob: canary_blob,
+                    digest: canary_digest,
+                }),
             },
-            fp,
+            public_key,
         ))
     }
 
-    fn verify_version_canary(
+    fn verify_version_material(
         ver: &KeyVersionRecord,
+        alg_id: AlgId,
         key_uuid: Uuid,
         version: u32,
+        public_key: Option<&[u8]>,
     ) -> Result<(), KeyError> {
+        if ver.alg_id != alg_id
+            || matches!(&ver.material, KeyMaterialPayload::Signing(_)) != alg_id.is_signature()
+        {
+            return Err(KeyError::RotationVerifyFailed(
+                "version algorithm mismatch".into(),
+            ));
+        }
+        if let KeyMaterialPayload::Signing(secret) = &ver.material {
+            let public_key = public_key.ok_or_else(|| {
+                KeyError::RotationVerifyFailed("missing signing public key".into())
+            })?;
+            if secret.alg_id != alg_id || ver.canary.is_some() {
+                return Err(KeyError::RotationVerifyFailed(
+                    "invalid signing version metadata".into(),
+                ));
+            }
+            const DOMAIN: &[u8] = b"rust-kms-signing-key-check-v1\0";
+            let mut nonce = [0; 32];
+            fill_random(&mut nonce)?;
+            let mut challenge = Vec::with_capacity(DOMAIN.len() + 16 + 4 + nonce.len());
+            challenge.extend_from_slice(DOMAIN);
+            challenge.extend_from_slice(key_uuid.as_bytes());
+            challenge.extend_from_slice(&version.to_be_bytes());
+            challenge.extend_from_slice(&nonce);
+            let signature = sign_message(secret, &challenge)?;
+            if !verify_signature(alg_id, public_key, &challenge, &signature)? {
+                return Err(KeyError::RotationVerifyFailed(
+                    "signing challenge mismatch".into(),
+                ));
+            }
+            return Ok(());
+        }
+        let canary = ver
+            .canary
+            .as_ref()
+            .ok_or_else(|| KeyError::RotationVerifyFailed("missing version canary".into()))?;
         match &ver.material {
             KeyMaterialPayload::Symmetric(raw) if ver.alg_id == AlgId::Aes256Gcm => {
                 let key = checked_key_32(raw.as_slice())?;
-                let env = KmsEnvelopeV1::decode(&ver.canary_blob)?;
+                let env = KmsEnvelopeV1::decode(&canary.blob)?;
                 if env.key_uuid != key_uuid || env.key_version != version {
                     return Err(KeyError::RotationVerifyFailed(
                         "symmetric canary identity mismatch".into(),
@@ -718,7 +749,7 @@ impl KeyManager {
                     &env,
                     &EncryptionContext::new().insert("__canary__", "1"),
                 )?;
-                if !ct_eq(&sha384(pt.as_slice()), &ver.canary_digest) {
+                if !ct_eq(&sha384(pt.as_slice()), &canary.digest) {
                     return Err(KeyError::RotationVerifyFailed(
                         "symmetric canary mismatch".into(),
                     ));
@@ -726,7 +757,7 @@ impl KeyManager {
                 Ok(())
             }
             KeyMaterialPayload::Kem(kem_sk) => {
-                let env = KmsEnvelopeV1::decode(&ver.canary_blob)?;
+                let env = KmsEnvelopeV1::decode(&canary.blob)?;
                 if env.key_uuid != key_uuid || env.key_version != version {
                     return Err(KeyError::RotationVerifyFailed(
                         "KEM canary identity mismatch".into(),
@@ -738,37 +769,20 @@ impl KeyManager {
                     &EncryptionContext::new().insert("__canary__", "1"),
                     None,
                 )?;
-                if !ct_eq(&sha384(pt.as_slice()), &ver.canary_digest) {
+                if !ct_eq(&sha384(pt.as_slice()), &canary.digest) {
                     return Err(KeyError::RotationVerifyFailed("KEM canary mismatch".into()));
                 }
                 Ok(())
             }
-            KeyMaterialPayload::Signing(sig_sk) => {
-                if ver.canary_blob.len() < 32 {
-                    return Err(KeyError::RotationVerifyFailed(
-                        "truncated sig canary".into(),
-                    ));
-                }
-                let (msg, sig) = ver.canary_blob.split_at(32);
-                let bound = canary_bound_message(key_uuid, version, msg);
-                if !ct_eq(&sha384(msg), &ver.canary_digest)
-                    || !verify_signature(ver.alg_id, &sig_sk.public_key, &bound, sig)?
-                {
-                    return Err(KeyError::RotationVerifyFailed(
-                        "signing canary mismatch".into(),
-                    ));
-                }
-                Ok(())
-            }
             KeyMaterialPayload::Mac(raw) => {
-                if ver.canary_blob.len() < 32 {
+                if canary.blob.len() < 32 {
                     return Err(KeyError::RotationVerifyFailed(
                         "truncated mac canary".into(),
                     ));
                 }
-                let (msg, tag) = ver.canary_blob.split_at(32);
+                let (msg, tag) = canary.blob.split_at(32);
                 let bound = canary_bound_message(key_uuid, version, msg);
-                if !ct_eq(&sha384(msg), &ver.canary_digest) {
+                if !ct_eq(&sha384(msg), &canary.digest) {
                     return Err(KeyError::RotationVerifyFailed(
                         "mac canary digest mismatch".into(),
                     ));
@@ -782,7 +796,7 @@ impl KeyManager {
             }
             KeyMaterialPayload::Symmetric(raw) if ver.alg_id == AlgId::Aes128GcmLegacy => {
                 let key = checked_key_16(raw.as_slice())?;
-                let env = KmsEnvelopeV1::decode(&ver.canary_blob)?;
+                let env = KmsEnvelopeV1::decode(&canary.blob)?;
                 if env.key_uuid != key_uuid || env.key_version != version {
                     return Err(KeyError::RotationVerifyFailed(
                         "legacy symmetric canary identity mismatch".into(),
@@ -793,17 +807,19 @@ impl KeyManager {
                     &env,
                     &EncryptionContext::new().insert("__canary__", "1"),
                 )?;
-                if !ct_eq(&sha384(pt.as_slice()), &ver.canary_digest) {
+                if !ct_eq(&sha384(pt.as_slice()), &canary.digest) {
                     return Err(KeyError::RotationVerifyFailed(
                         "legacy symmetric canary mismatch".into(),
                     ));
                 }
                 Ok(())
             }
-            KeyMaterialPayload::Symmetric(_) => Err(KeyError::UsageMismatch(format!(
-                "unsupported symmetric algorithm {:?}",
-                ver.alg_id
-            ))),
+            KeyMaterialPayload::Symmetric(_) | KeyMaterialPayload::Signing(_) => {
+                Err(KeyError::UsageMismatch(format!(
+                    "unsupported canary for algorithm {:?}",
+                    ver.alg_id
+                )))
+            }
         }
     }
 
@@ -863,8 +879,8 @@ impl KeyManager {
         }
 
         let uuid = Uuid::new_v4();
-        let (ver_rec, fp) = Self::generate_version_record(alg_id, uuid, 1)?;
-        Self::verify_version_canary(&ver_rec, uuid, 1)?;
+        let (ver_rec, public_key) = Self::generate_version_record(alg_id, uuid, 1)?;
+        Self::verify_version_material(&ver_rec, alg_id, uuid, 1, public_key.as_deref())?;
 
         let now = kms_os::unix_now_secs();
         let key_rec = KeyRecord {
@@ -880,7 +896,7 @@ impl KeyManager {
                 state: KeyVersionState::Enabled,
                 created_at_unix: now,
                 deletion_deadline_unix: None,
-                public_key_spki_sha384: fp,
+                raw_public_key_sha384: public_key.as_deref().map(|pk| hex::encode(sha384(pk))),
             }],
         };
 
@@ -941,6 +957,9 @@ impl KeyManager {
                 &mut delta,
                 &self.store.row_mac("aliases", alias.as_bytes(), &alias_blob),
             );
+        }
+        if let Some(public_key) = public_key {
+            self.insert_public_key(&wtxn, uuid, 1, &public_key, &mut delta)?;
         }
         self.store.commit_write_txn(wtxn, Some(delta))?;
         Ok((key_rec, warn))
@@ -1165,11 +1184,23 @@ impl KeyManager {
             });
         }
 
-        // 1. Verify historical canary (and optional caller sample ciphertext) for old active version.
+        // Verify outgoing private material before generating a replacement.
         let old_ver_rec = self.load_version(rec.key_uuid, expected_old_ver)?;
-        Self::verify_version_canary(&old_ver_rec, rec.key_uuid, expected_old_ver).map_err(|e| {
+        let outgoing_public = if rec.alg_id.is_signature() {
+            Some(self.load_public_key(&rec, expected_old_ver)?.0)
+        } else {
+            None
+        };
+        Self::verify_version_material(
+            &old_ver_rec,
+            rec.alg_id,
+            rec.key_uuid,
+            expected_old_ver,
+            outgoing_public.as_deref(),
+        )
+        .map_err(|e| {
             KeyError::RotationVerifyFailed(format!(
-                "historical v{expected_old_ver} canary failed: {e}"
+                "outgoing v{expected_old_ver} verification failed: {e}"
             ))
         })?;
         if let Some(sample_bytes) = sample_ciphertext {
@@ -1220,9 +1251,17 @@ impl KeyManager {
         let new_ver = expected_old_ver
             .checked_add(1)
             .ok_or_else(|| KeyError::RotationVerifyFailed("key version overflow".into()))?;
-        let (new_ver_rec, fp) = Self::generate_version_record(rec.alg_id, rec.key_uuid, new_ver)?;
-        Self::verify_version_canary(&new_ver_rec, rec.key_uuid, new_ver).map_err(|e| {
-            KeyError::RotationVerifyFailed(format!("new v{new_ver} canary failed: {e}"))
+        let (new_ver_rec, public_key) =
+            Self::generate_version_record(rec.alg_id, rec.key_uuid, new_ver)?;
+        Self::verify_version_material(
+            &new_ver_rec,
+            rec.alg_id,
+            rec.key_uuid,
+            new_ver,
+            public_key.as_deref(),
+        )
+        .map_err(|e| {
+            KeyError::RotationVerifyFailed(format!("candidate v{new_ver} verification failed: {e}"))
         })?;
 
         let ver_pt = Zeroizing::new(serde_json::to_vec(&new_ver_rec)?);
@@ -1281,7 +1320,7 @@ impl KeyManager {
                 state: KeyVersionState::Enabled,
                 created_at_unix: kms_os::unix_now_secs(),
                 deletion_deadline_unix: None,
-                public_key_spki_sha384: fp,
+                raw_public_key_sha384: public_key.as_deref().map(|pk| hex::encode(sha384(pk))),
             });
             let key_pt = serde_json::to_vec(&live_rec)?;
             let key_blob = self
@@ -1309,6 +1348,9 @@ impl KeyManager {
             );
             live_rec
         };
+        if let Some(public_key) = public_key {
+            self.insert_public_key(&wtxn, rec.key_uuid, new_ver, &public_key, &mut delta)?;
+        }
         self.store.commit_write_txn(wtxn, Some(delta))?;
         Ok((updated_rec, expected_old_ver, new_ver, warn))
     }
@@ -1486,19 +1528,13 @@ impl KeyManager {
                     .row_mac("keys", rec.key_uuid.as_bytes(), &key_blob),
             );
             if target == KeyVersionState::Destroyed {
-                let mut t_vers = wtxn
-                    .open_table(T_KEY_VERSIONS)
-                    .map_err(|e| KeyError::Redb(e.to_string()))?;
-                if let Some(prev_v) = t_vers
-                    .remove((rec.key_uuid.as_bytes(), version))
-                    .map_err(|e| KeyError::Redb(e.to_string()))?
-                {
-                    let ek = encode_uuid_version_key(rec.key_uuid.as_bytes(), version);
-                    xor_digest_into(
-                        &mut delta,
-                        &self.store.row_mac("key_versions", &ek, prev_v.value()),
-                    );
-                }
+                let mut versions = Self::open_version_material(&wtxn)?;
+                self.remove_version_material(
+                    &mut versions,
+                    rec.key_uuid.as_bytes(),
+                    version,
+                    &mut delta,
+                )?;
             }
             rec
         };
@@ -1606,9 +1642,7 @@ impl KeyManager {
             let mut t_keys = wtxn
                 .open_table(T_KEYS)
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
-            let mut t_vers = wtxn
-                .open_table(T_KEY_VERSIONS)
-                .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let mut versions = Self::open_version_material(&wtxn)?;
             for (uuid_bytes, old_mac, key_blob, wiped_vers) in &updates {
                 t_keys
                     .insert(uuid_bytes, key_blob.as_slice())
@@ -1619,16 +1653,7 @@ impl KeyManager {
                     &self.store.row_mac("keys", uuid_bytes, key_blob),
                 );
                 for ver in wiped_vers {
-                    if let Some(prev_v) = t_vers
-                        .remove((uuid_bytes, *ver))
-                        .map_err(|e| KeyError::Redb(e.to_string()))?
-                    {
-                        let ek = encode_uuid_version_key(uuid_bytes, *ver);
-                        xor_digest_into(
-                            &mut delta,
-                            &self.store.row_mac("key_versions", &ek, prev_v.value()),
-                        );
-                    }
+                    self.remove_version_material(&mut versions, uuid_bytes, *ver, &mut delta)?;
                 }
             }
         }
@@ -1639,6 +1664,50 @@ impl KeyManager {
         Ok(purged)
     }
 
+    fn insert_public_key(
+        &self,
+        txn: &WriteTransaction,
+        uuid: Uuid,
+        version: u32,
+        public_key: &[u8],
+        delta: &mut [u8; 48],
+    ) -> Result<(), KeyError> {
+        let mut table = txn.open_table(T_PUBLIC_KEYS).map_err(StoreError::from)?;
+        if table
+            .insert((uuid.as_bytes(), version), public_key)
+            .map_err(StoreError::from)?
+            .is_some()
+        {
+            return Err(StoreError::StateRootMismatch.into());
+        }
+        let key = encode_uuid_version_key(uuid.as_bytes(), version);
+        xor_digest_into(delta, &self.store.row_mac("public_keys", &key, public_key));
+        Ok(())
+    }
+
+    fn open_version_material(txn: &WriteTransaction) -> Result<[VersionTable<'_>; 2], KeyError> {
+        Ok([
+            txn.open_table(T_KEY_VERSIONS).map_err(StoreError::from)?,
+            txn.open_table(T_PUBLIC_KEYS).map_err(StoreError::from)?,
+        ])
+    }
+
+    fn remove_version_material(
+        &self,
+        tables: &mut [VersionTable<'_>; 2],
+        uuid: &[u8; 16],
+        version: u32,
+        delta: &mut [u8; 48],
+    ) -> Result<(), KeyError> {
+        let encoded = encode_uuid_version_key(uuid, version);
+        for (table, domain) in tables.iter_mut().zip(["key_versions", "public_keys"]) {
+            if let Some(old) = table.remove((uuid, version)).map_err(StoreError::from)? {
+                xor_digest_into(delta, &self.store.row_mac(domain, &encoded, old.value()));
+            }
+        }
+        Ok(())
+    }
+
     pub fn get_public_key(
         &self,
         key_ref: &str,
@@ -1647,22 +1716,47 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let ver = version.unwrap_or(rec.active_version);
-        let pk = self.load_public_key(rec.key_uuid, ver)?;
-        let spki = spki_sha384_hex(&pk);
+        let (public_key, raw_public_key_sha384) = self.load_public_key(&rec, ver)?;
         Ok(PublicKeyInfo {
             key_uuid: rec.key_uuid,
             alias: rec.alias,
             version: ver,
             alg_id: rec.alg_id,
-            public_key: pk,
-            spki_sha384: spki,
+            public_key,
+            raw_public_key_sha384,
         })
     }
 
-    fn load_public_key(&self, uuid: Uuid, version: u32) -> Result<Vec<u8>, KeyError> {
-        self.load_version(uuid, version)?
-            .public_key
-            .ok_or_else(|| KeyError::UsageMismatch("symmetric key has no public key".into()))
+    fn load_public_key(
+        &self,
+        rec: &KeyRecord,
+        version: u32,
+    ) -> Result<(Vec<u8>, String), KeyError> {
+        let meta = rec
+            .versions
+            .iter()
+            .find(|meta| meta.version == version)
+            .filter(|meta| meta.state != KeyVersionState::Destroyed)
+            .ok_or_else(|| KeyError::NotFound(format!("{}:v{version}", rec.alias)))?;
+        if !rec.alg_id.is_kem() && !rec.alg_id.is_signature() {
+            return Err(KeyError::UsageMismatch("key has no public key".into()));
+        }
+        let expected = meta
+            .raw_public_key_sha384
+            .as_ref()
+            .ok_or(StoreError::StateRootMismatch)?;
+        let txn = self.store.db().begin_read().map_err(StoreError::from)?;
+        let table = txn.open_table(T_PUBLIC_KEYS).map_err(StoreError::from)?;
+        let row = table
+            .get((rec.key_uuid.as_bytes(), version))
+            .map_err(StoreError::from)?
+            .ok_or(StoreError::StateRootMismatch)?;
+        let bytes = row.value();
+        let digest = hex::encode(sha384(bytes));
+        if !ct_eq(digest.as_bytes(), expected.as_bytes()) {
+            return Err(StoreError::StateRootMismatch.into());
+        }
+        Ok((bytes.to_vec(), digest))
     }
 
     pub fn encrypt(
@@ -1874,7 +1968,7 @@ impl KeyManager {
                 op: "encapsulate",
             });
         }
-        let public_key = self.load_public_key(rec.key_uuid, rec.active_version)?;
+        let (public_key, _) = self.load_public_key(&rec, rec.active_version)?;
         let (ct, ss) = kem_encapsulate_public(rec.alg_id, &public_key)?;
         self.record_usage(rec.key_uuid, rec.active_version, principal);
         Ok((ct, ss, rec.active_version, warn))
@@ -2009,7 +2103,7 @@ impl KeyManager {
                 op: "verify",
             });
         }
-        let public_key = self.load_public_key(rec.key_uuid, version)?;
+        let (public_key, _) = self.load_public_key(&rec, version)?;
         let valid = verify_signature(rec.alg_id, &public_key, message, signature)?;
         self.record_usage(rec.key_uuid, version, principal);
         Ok((valid, warn))
@@ -2156,6 +2250,9 @@ impl KeyManager {
 
 #[cfg(test)]
 mod purge_scale;
+
+#[cfg(test)]
+mod public_key_tests;
 
 #[cfg(test)]
 mod tests {

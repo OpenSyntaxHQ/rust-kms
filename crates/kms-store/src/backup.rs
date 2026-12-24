@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::BackupIdentity;
 use crate::schema::{
     SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES,
-    T_USAGE_INDEX, T_USED_NONCES,
+    T_PUBLIC_KEYS, T_USAGE_INDEX, T_USED_NONCES,
 };
 use crate::store::{KmsStore, StoreError};
 
@@ -457,6 +457,7 @@ fn snapshot_db_bytes(store: &KmsStore, snap_parent: &Path) -> Result<Vec<u8>, St
         copy_table(&rtxn, &wtxn, T_META)?;
         copy_table(&rtxn, &wtxn, T_KEYS)?;
         copy_table(&rtxn, &wtxn, T_KEY_VERSIONS)?;
+        copy_table(&rtxn, &wtxn, T_PUBLIC_KEYS)?;
         copy_table(&rtxn, &wtxn, T_ALIASES)?;
         copy_table(&rtxn, &wtxn, T_USAGE_INDEX)?;
         copy_table(&rtxn, &wtxn, T_POLICIES)?;
@@ -614,6 +615,11 @@ pub fn create_encrypted_backup_with_options(
             return Err(StoreError::Io(std::io::Error::other(
                 "signature exceeds cap",
             )));
+        }
+        if !verify_signature(signer.alg_id, &signer.public_key, &header, &sig)? {
+            return Err(StoreError::MetaMacMismatch(
+                "backup signing key does not match its pin".into(),
+            ));
         }
         sig
     } else if let Some(sk) = options.signing_key {
@@ -914,6 +920,7 @@ impl BackupReader {
         let mut op = self.begin(dir)?;
         let staged = match self.stage_verified(&op, keys, recipient) {
             Ok(store) => store,
+            Err(error @ StoreError::SchemaMismatch { .. }) => return Err(error),
             Err(error) => {
                 op.rollback()?;
                 return Err(error);

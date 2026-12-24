@@ -1,7 +1,7 @@
 use redb::TableDefinition;
 
 /// On-disk schema version bound into every record's AEAD AAD.
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// Plaintext structural metadata authenticated with HMAC-SHA-384 under `meta_mac_key`.
 pub const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -12,6 +12,10 @@ pub const T_KEYS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("keys
 /// Versioned key material: `(key_uuid, version_u32) -> EncryptedRecordBlob`.
 pub const T_KEY_VERSIONS: TableDefinition<(&[u8; 16], u32), &[u8]> =
     TableDefinition::new("key_versions");
+
+/// Raw public key bytes authenticated by the state root and the version metadata digest.
+pub const T_PUBLIC_KEYS: TableDefinition<(&[u8; 16], u32), &[u8]> =
+    TableDefinition::new("public_keys");
 
 /// Atomic human-friendly aliases: `"prod/payments/db-kek" -> EncryptedRecordBlob(key_uuid)`.
 pub const T_ALIASES: TableDefinition<&str, &[u8]> = TableDefinition::new("aliases");

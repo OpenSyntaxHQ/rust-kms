@@ -2268,7 +2268,7 @@ principals = ["svc:mtls-bot"]
 [[rules]]
 effect = "allow"
 resources = ["*"]
-actions = ["kms:Metrics"]
+actions = ["kms:Metrics", "kms:GetPublicKey"]
 [rules.conditions]
 transport = "mtls-only"
 "#,
@@ -2280,6 +2280,9 @@ transport = "mtls-only"
                 .mtls_spkis
                 .insert(spki_hex.clone(), "svc:mtls-bot".into());
             svc.auth_bindings = Arc::new(spki_bindings);
+            let signing =
+                svc.keys
+                    .create_key("dev/mtls/signer", AlgId::MlDsa65, KeyUsage::SignVerify)?;
             let app = build_router(AppState::new_unsealed(svc));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
@@ -2341,6 +2344,29 @@ transport = "mtls-only"
             let body = resp.into_body().collect().await?.to_bytes();
             let val: serde_json::Value = serde_json::from_slice(&body)?;
             assert_eq!(val["principal"], "svc:mtls-bot");
+            let lease = val["lease_token"].as_str().ok_or("missing mTLS lease")?;
+            let req = hyper::Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/v1/keys/{}/public-key?version=1",
+                    signing.key_uuid
+                ))
+                .header("host", "localhost")
+                .header("x-kms-lease-token", lease)
+                .body(Full::new(bytes::Bytes::new()))?;
+            let resp = sender.send_request(req).await?;
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await?.to_bytes();
+            let exported: serde_json::Value = serde_json::from_slice(&body)?;
+            let raw = B64.decode(
+                exported["public_key_b64"]
+                    .as_str()
+                    .ok_or("missing public key")?,
+            )?;
+            let digest = hex::encode(kms_core::sha384(&raw));
+            assert_eq!(exported["raw_public_key_sha384"], digest);
+            assert_ne!(digest, spki_hex);
+            assert!(exported.get("spki_sha384").is_none());
 
             // In TLS 1.3, server validates the client cert after ServerFinished; the rejection
             // arrives as a TLS alert on the first application read/request.

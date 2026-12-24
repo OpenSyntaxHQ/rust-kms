@@ -26,6 +26,18 @@ pub const SDK_API_VERSION: &str = "v1";
 pub const DEFAULT_UNIX_SOCKET: &str = "/run/rust-kms/kms.sock";
 pub const DEFAULT_WINDOWS_PIPE: &str = r"\\.\pipe\rust-kms";
 
+/// Managed public key and fingerprint over its raw algorithm-specific bytes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PublicKeyResponse {
+    pub trace_id: Uuid,
+    pub key_uuid: Uuid,
+    pub alias: String,
+    pub version: u32,
+    pub alg_id: String,
+    pub public_key_b64: String,
+    pub raw_public_key_sha384: String,
+}
+
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const DEK_CACHE_TTL: Duration = Duration::from_secs(300);
@@ -618,7 +630,7 @@ impl KmsClient {
         &self,
         key_ref: &str,
         version: Option<u32>,
-    ) -> Result<serde_json::Value, SdkError> {
+    ) -> Result<PublicKeyResponse, SdkError> {
         let p = Self::encode_segment_path(key_ref)?;
         let path = match version {
             Some(v) => format!("/v1/keys/{p}/public-key?version={v}"),
@@ -1215,7 +1227,7 @@ impl KmsClient {
         self.delete_json(&format!("/v1/kv/{p}")).await
     }
 
-    async fn get_json(&self, path: &str) -> Result<serde_json::Value, SdkError> {
+    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, SdkError> {
         self.authed_request("GET", path, None, None)
             .await
             .and_then(|r| r.read())

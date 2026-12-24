@@ -20,7 +20,7 @@ use crate::schema::{
     META_BACKUP_STATUS, META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID,
     META_POLICIES_MANAGED, META_PQC_PRESET, META_RECORD_EPOCH, META_SCHEMA_VERSION,
     META_SECURITY_HISTORY, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS,
-    T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_USAGE_INDEX, T_USED_NONCES,
+    T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_PUBLIC_KEYS, T_USAGE_INDEX, T_USED_NONCES,
 };
 
 const CANARY_KEY_NAME: &[u8] = b"__meta_canary__";
@@ -293,6 +293,15 @@ macro_rules! scan_tables_xor {
                 &compute_row_mac(mac, "key_versions", &ek, v.value()),
             );
         }
+        for item in rtxn.open_table(T_PUBLIC_KEYS)?.iter()? {
+            let (k, v) = item?;
+            let (uuid, version) = k.value();
+            let key = crate::aead::encode_uuid_version_key(uuid, version);
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "public_keys", &key, v.value()),
+            );
+        }
         for item in rtxn.open_table(T_ALIASES)?.iter()? {
             let (k, v) = item?;
             xor_digest_into(
@@ -359,6 +368,67 @@ fn verify_store_path(path: &Path) -> Result<(), StoreError> {
     Ok(())
 }
 
+fn verify_schema(raw: &[u8]) -> Result<(), StoreError> {
+    let bytes = raw
+        .try_into()
+        .map_err(|_| StoreError::MetaMacMismatch("invalid schema_version".into()))?;
+    let found = u32::from_be_bytes(bytes);
+    if found != SCHEMA_VERSION {
+        return Err(StoreError::SchemaMismatch {
+            found,
+            expected: SCHEMA_VERSION,
+        });
+    }
+    Ok(())
+}
+
+fn verify_schema_in(
+    db: &impl ReadableDatabase,
+    meta_mac: &HmacSha384Key,
+) -> Result<(), StoreError> {
+    let txn = db.begin_read()?;
+    let meta = txn.open_table(T_META)?;
+    let raw = meta
+        .get(META_SCHEMA_VERSION)?
+        .ok_or_else(|| StoreError::MetaMacMismatch("missing schema_version".into()))?;
+    verify_schema(&meta_mac_verify(
+        meta_mac,
+        META_SCHEMA_VERSION,
+        raw.value(),
+    )?)
+}
+
+fn preflight_schema(path: &Path, meta_mac: &HmacSha384Key) -> Result<(), StoreError> {
+    match Database::builder()
+        .set_check_integrity_on_open(true)
+        .open_read_only(path)
+    {
+        Ok(db) => {
+            verify_schema_in(&db, meta_mac)?;
+            db.close()?;
+            Ok(())
+        }
+        Err(redb::DatabaseError::RepairAborted) => {
+            // After an interrupted writer, redb may have to repair before it can read metadata.
+            // Repair a private copy first so an obsolete schema is rejected byte-for-byte intact.
+            struct Probe(std::path::PathBuf);
+            impl Drop for Probe {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let dir = path.with_file_name(format!(".schema-probe-{}", Uuid::new_v4()));
+            kms_os::offline::private_dir(&dir)?;
+            let probe = Probe(dir);
+            let image = probe.0.join("state.redb");
+            std::fs::copy(path, &image)?;
+            let db = Database::open(&image)?;
+            verify_schema_in(&db, meta_mac)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn verify_read_transaction(
     rtxn: &redb::ReadTransaction,
     aead_key: &Aes256GcmKey,
@@ -380,17 +450,7 @@ fn verify_read_transaction(
         .map_err(|_| StoreError::MetaMacMismatch("invalid instance_uuid length".into()))?;
     let instance_uuid = Uuid::from_bytes(uuid_bytes);
 
-    let ver_raw = read_m(META_SCHEMA_VERSION)?;
-    let ver_bytes: [u8; 4] = ver_raw
-        .try_into()
-        .map_err(|_| StoreError::MetaMacMismatch("invalid schema_version".into()))?;
-    let found_ver = u32::from_be_bytes(ver_bytes);
-    if found_ver != SCHEMA_VERSION {
-        return Err(StoreError::SchemaMismatch {
-            found: found_ver,
-            expected: SCHEMA_VERSION,
-        });
-    }
+    verify_schema(&read_m(META_SCHEMA_VERSION)?)?;
 
     let inputs = read_root_inputs(read_verified)?;
 
@@ -494,6 +554,7 @@ impl KmsStore {
         {
             let _ = wtxn.open_table(T_KEYS)?;
             let _ = wtxn.open_table(T_KEY_VERSIONS)?;
+            let _ = wtxn.open_table(T_PUBLIC_KEYS)?;
             let _ = wtxn.open_table(T_ALIASES)?;
             let _ = wtxn.open_table(T_USAGE_INDEX)?;
             let _ = wtxn.open_table(T_POLICIES)?;
@@ -592,6 +653,7 @@ impl KmsStore {
         verify_store_path(path)?;
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
         let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
+        preflight_schema(path, &meta_mac)?;
         let mut db = Database::open(path)?;
         let (instance_uuid, mut inputs, mut tables_xor) =
             verify_read_transaction(&db.begin_read()?, &aead_key, &meta_mac)?;
@@ -1025,6 +1087,17 @@ impl KmsStore {
         wtxn.set_durability(Durability::Immediate)?;
         let sp = wtxn.get_persistent_savepoint(id)?;
         wtxn.restore_savepoint(&sp)?;
+        {
+            let meta = wtxn.open_table(T_META)?;
+            let raw = meta
+                .get(META_SCHEMA_VERSION)?
+                .ok_or_else(|| StoreError::MetaMacMismatch("missing schema_version".into()))?;
+            verify_schema(&meta_mac_verify(
+                &self.meta_mac,
+                META_SCHEMA_VERSION,
+                raw.value(),
+            )?)?;
+        }
         let mut inputs = self.root_inputs(&wtxn)?;
         let restored = scan_tables_xor!(&self.meta_mac, &wtxn);
         let root = compute_final_state_root(&self.meta_mac, &restored, &inputs);
@@ -1134,6 +1207,163 @@ pub type DecryptedRow = (String, Zeroizing<Vec<u8>>);
 #[cfg(test)]
 mod integrity_tests {
     use super::*;
+
+    #[test]
+    fn public_row_tampering_fails_verified_reopen() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let uuid = Uuid::new_v4();
+        let key = (uuid.as_bytes(), 1);
+        let encoded = crate::aead::encode_uuid_version_key(key.0, key.1);
+        let mek = kms_core::random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
+        for modification in ["remove", "substitute", "add"] {
+            let path = dir.path().join(modification);
+            let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+            let txn = store.db().begin_write()?;
+            txn.open_table(T_PUBLIC_KEYS)?
+                .insert(key, b"public".as_slice())?;
+            store.commit_write_txn(txn, Some(store.row_mac("public_keys", &encoded, b"public")))?;
+            drop(store);
+            drop(KmsStore::open(&path, derive()?)?);
+            let db = Database::open(&path)?;
+            let txn = db.begin_write()?;
+            {
+                let mut public = txn.open_table(T_PUBLIC_KEYS)?;
+                match modification {
+                    "remove" => {
+                        public.remove(key)?;
+                    }
+                    "substitute" => {
+                        public.insert(key, b"unrelated".as_slice())?;
+                    }
+                    _ => {
+                        public.insert((uuid.as_bytes(), 2), b"injected".as_slice())?;
+                    }
+                }
+            }
+            txn.commit()?;
+            drop(db);
+            assert!(matches!(
+                KmsStore::open(&path, derive()?),
+                Err(StoreError::StateRootMismatch)
+            ));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn obsolete_schema_leaves_store_savepoint_and_staging_intact()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CHILD_PATH: &str = "KMS_TEST_DIRTY_SCHEMA_FIXTURE";
+        if let Some(path) = std::env::var_os(CHILD_PATH) {
+            let db = Database::open(path)?;
+            db.begin_write()?.commit()?;
+            // Leave redb's recovery flag in place as an interrupted daemon would.
+            std::process::exit(0);
+        }
+        use crate::backup::{
+            BackupOptions, create_encrypted_backup_with_options, restore_encrypted_backup_verified,
+        };
+        use crate::install::{Install, Phase};
+        use kms_os::offline::InstanceLock;
+
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let path = dir.path().join("state.redb");
+        let sealed = dir.path().join("sealed.mek");
+        let archive = dir.path().join("obsolete-state.rkmsbak");
+        let target = dir.path().join("target");
+        kms_os::offline::create_private(&sealed, b"synthetic seal")?;
+        kms_os::offline::private_dir(&target)?;
+        let uuid = Uuid::new_v4();
+        let mek = kms_core::random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
+        let mut store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let write_version = |store: &KmsStore, version: u32| -> Result<(), StoreError> {
+            let txn = store.db().begin_write()?;
+            let value =
+                meta_mac_encode(&store.meta_mac, META_SCHEMA_VERSION, &version.to_be_bytes());
+            txn.open_table(T_META)?
+                .insert(META_SCHEMA_VERSION, value.as_slice())?;
+            txn.commit()?;
+            Ok(())
+        };
+        let obsolete = |error| {
+            matches!(
+                error,
+                StoreError::SchemaMismatch {
+                    found: 1,
+                    expected: SCHEMA_VERSION
+                }
+            )
+        };
+        write_version(&store, 1)?;
+        let savepoint = store.create_migration_savepoint()?;
+        // Form an authenticated test archive whose outer schema is current but whose image is old.
+        create_encrypted_backup_with_options(
+            &store,
+            &path,
+            &sealed,
+            &archive,
+            1,
+            "00".repeat(48),
+            BackupOptions::default(),
+        )?;
+        write_version(&store, SCHEMA_VERSION)?;
+        let generation = store.approval_generation();
+        for _ in 0..2 {
+            assert!(
+                store
+                    .restore_persistent_savepoint(savepoint)
+                    .is_err_and(obsolete)
+            );
+            assert_eq!(store.approval_generation(), generation);
+            verify_schema_in(store.db(), &store.meta_mac)?;
+        }
+        let archived = std::fs::read(&archive)?;
+        assert!(
+            restore_encrypted_backup_verified(&archive, derive()?, &target, None)
+                .is_err_and(obsolete)
+        );
+        assert_eq!(std::fs::read(&archive)?, archived);
+        let op = Install::load(InstanceLock::acquire(&target)?)?;
+        assert_eq!(op.journal().phase, Phase::Preparing);
+        assert!(!target.join("state.redb").exists());
+        assert!(
+            KmsStore::verify_offline(&op.stage().join("state.redb"), &derive()?)
+                .is_err_and(obsolete)
+        );
+        assert_eq!(
+            std::fs::read(op.stage().join("sealed.mek"))?,
+            b"synthetic seal"
+        );
+        drop(op);
+
+        write_version(&store, 1)?;
+        drop(store);
+        let assert_untouched = || -> Result<(), Box<dyn std::error::Error>> {
+            let bytes = std::fs::read(&path)?;
+            assert!(KmsStore::open(&path, derive()?).is_err_and(obsolete));
+            assert_eq!(std::fs::read(&path)?, bytes);
+            Ok(())
+        };
+        assert_untouched()?;
+        let status = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "--exact",
+                "store::integrity_tests::obsolete_schema_leaves_store_savepoint_and_staging_intact",
+            ])
+            .env(CHILD_PATH, &path)
+            .output()?;
+        assert!(status.status.success(), "{:?}", status);
+        assert!(matches!(
+            Database::builder().open_read_only(&path),
+            Err(redb::DatabaseError::RepairAborted)
+        ));
+        assert_untouched()?;
+        Ok(())
+    }
 
     #[test]
     fn commit_with_lost_ack_requires_verified_reopen() -> Result<(), Box<dyn std::error::Error>> {

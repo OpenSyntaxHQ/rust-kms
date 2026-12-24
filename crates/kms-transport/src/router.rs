@@ -2350,7 +2350,7 @@ async fn handle_get_key_wildcard(
             "version": pk.version,
             "alg_id": pk.alg_id.as_str(),
             "public_key_b64": B64.encode(&pk.public_key),
-            "spki_sha384": pk.spki_sha384,
+            "raw_public_key_sha384": pk.raw_public_key_sha384,
         })));
     }
     if let Some(raw_ref) = rest.strip_suffix("/usage") {

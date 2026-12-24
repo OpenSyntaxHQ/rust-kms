@@ -13,8 +13,8 @@ use kms_core::serde_zeroizing::{
     Base64Ref, MAX_RPC_REQUEST_BYTES, SecretBuffer, SecretText, b64_decode_zeroizing,
 };
 use kms_core::{
-    AlgId, EncryptionContext, artifact_signing_digest, derive_mek_subkeys, random_locked,
-    sha384_reader, spki_sha384_hex, verify_signature,
+    AlgId, EncryptionContext, artifact_signing_digest, derive_mek_subkeys, random_locked, sha384,
+    sha384_reader, verify_signature,
 };
 use kms_os::{
     harden_process_memory_and_dumps, open_verified_private_file, verify_private_dir_mode,
@@ -27,7 +27,7 @@ use kms_seal::{
 };
 use kms_store::backup::{BACKUP_MODE_PQ_HPKE, BackupReader};
 use kms_store::install::{Install, Kind};
-use kms_store::{MAX_RECOVERY_EVIDENCE_BYTES, RecoveryEvidence, RecoveryReceipt};
+use kms_store::{MAX_RECOVERY_EVIDENCE_BYTES, RecoveryEvidence, RecoveryReceipt, StoreError};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -1400,10 +1400,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     let res = client.get_public_key(&alias, version).await?;
                     if let Some(path) = out {
-                        let pk_b64 = res["public_key_b64"]
-                            .as_str()
-                            .ok_or("missing public_key_b64")?;
-                        write_file_0600_atomic(&path, format!("{pk_b64}\n").as_bytes())?;
+                        write_file_0600_atomic(
+                            &path,
+                            format!("{}\n", res.public_key_b64).as_bytes(),
+                        )?;
                     }
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
@@ -1938,6 +1938,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             })();
             let audit = match ready {
                 Ok(audit) => audit,
+                Err(err)
+                    if matches!(
+                        err.downcast_ref::<StoreError>(),
+                        Some(StoreError::SchemaMismatch { .. })
+                    ) =>
+                {
+                    return Err(err);
+                }
                 Err(err) => return Err(recovery::rollback_error(op, err)),
             };
             let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
@@ -2218,10 +2226,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let sig = B64.decode(std::fs::read_to_string(&signature)?.trim())?;
             let ok = verify_signature(alg_id, &pk, &digest, &sig)?;
             println!(
-                "VERIFY={} alg={} spki_sha384={}",
+                "VERIFY={} alg={} raw_public_key_sha384={}",
                 if ok { "PASS" } else { "FAIL" },
                 alg_id.as_str(),
-                &spki_sha384_hex(&pk)[..16]
+                hex::encode(sha384(&pk))
             );
             if !ok {
                 std::process::exit(1);

@@ -76,9 +76,9 @@ pub fn sha3_256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-/// Computes a SHA-384 public-key fingerprint hex string.
-pub fn spki_sha384_hex(pubkey_bytes: &[u8]) -> String {
-    hex::encode(sha384(pubkey_bytes))
+/// Computes the lowercase SHA-384 hex fingerprint of a DER SubjectPublicKeyInfo.
+pub fn spki_sha384_hex(spki_der: &[u8]) -> String {
+    hex::encode(sha384(spki_der))
 }
 
 /// Fills `dest` with cryptographically secure random bytes from `aws_lc_rs::rand`.

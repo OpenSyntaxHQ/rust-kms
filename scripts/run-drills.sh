@@ -253,7 +253,9 @@ PYTHON
 "$CLI" --socket "$SOCK" key create prod/app/dek --alg AES-256-GCM --usage encrypt-decrypt >/dev/null
 "$CLI" --socket "$SOCK" key create prod/rel/signer --alg ML-DSA-65 --usage sign-verify >/dev/null
 "$CLI" --socket "$SOCK" key list --search prod/ | grep "prod/app/dek" >/dev/null
-"$CLI" --socket "$SOCK" key pubkey prod/rel/signer --out "$WORK/signer.pub" >/dev/null
+"$CLI" --socket "$SOCK" key pubkey prod/rel/signer --out "$WORK/signer.pub" > "$WORK/signer.json"
+SIGNER_FINGERPRINT="$(sed -n 's/^ *"raw_public_key_sha384": "\([0-9a-f]*\)".*$/\1/p' "$WORK/signer.json")"
+[[ "$SIGNER_FINGERPRINT" =~ ^[0-9a-f]{96}$ ]]
 
 printf "hello-drill-plaintext" > "$WORK/plain.bin"
 ENV_V1="$("$CLI" --socket "$SOCK" key encrypt prod/app/dek --input "$WORK/plain.bin" --ctx tenant=acme)"
@@ -363,6 +365,17 @@ fi
 grep '"lifecycle": "sealed"' "$WORK/sealed.json" >/dev/null
 "$CLI" --socket "$DR_SOCK" unseal --shamir-shares-file "$WORK/recovery.shares" >/dev/null
 [ "$("$CLI" --socket "$DR_SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)" = "hello-drill-plaintext" ]
+
+# Verify a fresh private-key operation on the restored instance against the pre-backup pin.
+{
+  printf 'rust-kms recovery signing drill v1\ninstance_uuid=%s\n' "$UUID"
+  head -c 32 /dev/urandom
+} > "$WORK/restored-signing-challenge"
+"$CLI" --socket "$DR_SOCK" sign-artifact --key prod/rel/signer \
+  --input "$WORK/restored-signing-challenge" --output "$WORK/restored-signing.sig" >/dev/null
+"$CLI" verify-artifact --alg ML-DSA-65 --pubkey "$WORK/signer.pub" \
+  --input "$WORK/restored-signing-challenge" --signature "$WORK/restored-signing.sig" \
+  | grep -Fx "VERIFY=PASS alg=ML-DSA-65 raw_public_key_sha384=$SIGNER_FINGERPRINT"
 
 "$CLI" backup-evidence prepare --receipt-file "$WORK/restore.receipt" \
   --output "$WORK/recovery.evidence" --confirm-drill-passed
