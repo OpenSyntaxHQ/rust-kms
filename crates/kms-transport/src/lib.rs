@@ -322,19 +322,15 @@ pub async fn serve_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
     use base64::Engine;
-    #[cfg(unix)]
     use base64::engine::general_purpose::STANDARD as B64;
     use http::StatusCode;
     use http_body_util::{BodyExt, Full};
     use kms_audit::AuditWriter;
     use kms_auth::LeaseManager;
-    #[cfg(unix)]
     use kms_core::AlgId;
     use kms_core::{derive_mek_subkeys, random_locked};
     use kms_keys::KeyManager;
-    #[cfg(unix)]
     use kms_keys::KeyUsage;
     use kms_policy::{PolicyDoc, PqcPreset};
     use kms_store::KmsStore;
