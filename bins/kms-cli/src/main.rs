@@ -738,6 +738,20 @@ fn unseal_sealed_file(
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    run().await.map_err(|err| {
+        if let Some(sdk) = err.downcast_ref::<kms_sdk::SdkError>() {
+            return match sdk {
+                kms_sdk::SdkError::OutcomeUnknown { .. } => format!("{sdk}. Reconcile the key or KV version, lease, policy or backup destination before resubmitting.").into(),
+                kms_sdk::SdkError::Remote { .. } => format!("request rejected: {sdk}").into(),
+                kms_sdk::SdkError::Io(_) | kms_sdk::SdkError::Timeout => format!("request unsent: {sdk}").into(),
+                _ => err,
+            };
+        }
+        err
+    })
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     let Some(cmd) = cli.cmd else {
         println!(

@@ -28,9 +28,47 @@ const DEK_CACHE_TTL: Duration = Duration::from_secs(300);
 const DEK_CACHE_MAX_OPS: u64 = 10_000;
 const DEK_CACHE_MAX_ENTRIES: usize = 64;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestPhase {
+    Dispatch,
+    Body,
+    Decode,
+    Server,
+}
+
+type Sender = hyper::client::conn::http1::SendRequest<Full<Bytes>>;
+
+struct Reply {
+    trace_id: Uuid,
+    status: u16,
+    value: serde_json::Value,
+}
+
+impl Reply {
+    fn decode<T>(
+        self,
+        parse: impl FnOnce(serde_json::Value) -> Result<T, SdkError>,
+    ) -> Result<T, SdkError> {
+        parse(self.value).map_err(|_| SdkError::OutcomeUnknown {
+            trace_id: self.trace_id,
+            phase: RequestPhase::Decode,
+            status: Some(self.status),
+        })
+    }
+}
+
 /// Errors returned by [`KmsClient`].
 #[derive(Debug, Error)]
 pub enum SdkError {
+    /// The daemon may have applied the operation. Reconcile before resubmitting.
+    #[error(
+        "operation outcome unknown (trace {trace_id}, {phase:?}, status {status:?}). Check audit and resource state before retrying"
+    )]
+    OutcomeUnknown {
+        trace_id: Uuid,
+        phase: RequestPhase,
+        status: Option<u16>,
+    },
     #[error("IPC connection failed: {0}")]
     Io(#[from] std::io::Error),
 
@@ -92,7 +130,7 @@ pub struct KmsClient {
     login_lock: tokio::sync::Mutex<()>,
     dek_cache: Mutex<HashMap<[u8; 48], CachedDek>>,
     #[cfg(unix)]
-    unix_pool: tokio::sync::Mutex<Vec<hyper::client::conn::http1::SendRequest<Full<Bytes>>>>,
+    unix_pool: tokio::sync::Mutex<Vec<Sender>>,
 }
 
 impl std::fmt::Debug for KmsClient {
@@ -143,25 +181,27 @@ impl KmsClient {
                 Some(&serde_json::json!({})),
             )
             .await?;
-        let tok = val["lease_token"]
-            .as_str()
-            .ok_or_else(|| SdkError::Http("missing lease_token in login response".into()))?;
-        // PERF-06: fail closed if server omits expiry instead of treating 0 as immortal.
-        let exp = val["expires_at_unix"]
-            .as_u64()
-            .filter(|&e| e > 0)
-            .ok_or_else(|| {
-                SdkError::Http("missing or zero expires_at_unix in login response".into())
-            })?;
-        let mut guard = self
-            .lease
-            .lock()
-            .map_err(|_| SdkError::Http("lease cache lock poisoned".into()))?;
-        *guard = Some(CachedLease {
-            token: Zeroizing::new(tok.to_string()),
-            expires_at_unix: exp,
-        });
-        Ok(())
+        val.decode(|val| {
+            let tok = val["lease_token"]
+                .as_str()
+                .ok_or_else(|| SdkError::Http("missing lease_token in login response".into()))?;
+            // PERF-06: fail closed if server omits expiry instead of treating 0 as immortal.
+            let exp = val["expires_at_unix"]
+                .as_u64()
+                .filter(|&e| e > 0)
+                .ok_or_else(|| {
+                    SdkError::Http("missing or zero expires_at_unix in login response".into())
+                })?;
+            let mut guard = self
+                .lease
+                .lock()
+                .map_err(|_| SdkError::Http("lease cache lock poisoned".into()))?;
+            *guard = Some(CachedLease {
+                token: Zeroizing::new(tok.to_string()),
+                expires_at_unix: exp,
+            });
+            Ok(())
+        })
     }
 
     fn current_valid_token(&self) -> Result<Option<Zeroizing<String>>, SdkError> {
@@ -194,8 +234,10 @@ impl KmsClient {
             .ok_or_else(|| SdkError::Http("failed to acquire lease token".into()))
     }
 
-    fn clear_cached_token(&self) {
-        if let Ok(mut guard) = self.lease.lock() {
+    fn invalidate_token(&self, rejected: &str) {
+        if let Ok(mut guard) = self.lease.lock()
+            && guard.as_ref().is_some_and(|l| l.token.as_str() == rejected)
+        {
             *guard = None;
         }
     }
@@ -245,8 +287,6 @@ impl KmsClient {
         Ok(out)
     }
 
-    /// Executes an authenticated JSON request with automatic lease acquisition and single `401`
-    /// re-login retry (when caller did not explicitly supply an override token).
     async fn authed_request(
         &self,
         method: &str,
@@ -254,37 +294,87 @@ impl KmsClient {
         override_lease: Option<&str>,
         step_up: Option<&str>,
         payload: Option<&serde_json::Value>,
-    ) -> Result<serde_json::Value, SdkError> {
+    ) -> Result<Reply, SdkError> {
+        let bytes = payload
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        self.authenticated(
+            method,
+            path,
+            override_lease,
+            step_up,
+            bytes.into(),
+            "application/json",
+        )
+        .await
+    }
+
+    async fn authenticated(
+        &self,
+        method: &str,
+        path: &str,
+        override_lease: Option<&str>,
+        step_up: Option<&str>,
+        bytes: Bytes,
+        content_type: &'static str,
+    ) -> Result<Reply, SdkError> {
         let validated = Self::validate_uri_path(path)?;
-        if override_lease.is_some()
-            || matches!(
-                validated.as_str(),
-                "/v1/health" | "/v1/auth/ipc-login" | "/v1/unseal"
-            )
-        {
-            return self
-                .send_raw(method, &validated, override_lease, step_up, payload)
+        let route = validated.split('?').next().unwrap_or_default();
+        let automatic = override_lease.is_none()
+            && !matches!(route, "/v1/health" | "/v1/auth/ipc-login" | "/v1/unseal");
+        let mut token = if automatic {
+            Some(self.ensure_token().await?)
+        } else {
+            None
+        };
+        let trace_id = Uuid::new_v4();
+        let mut refresh = automatic
+            && step_up.is_none()
+            // Only handlers whose sole 401 is authenticate_lease before work.
+            && (matches!(route, "/v1/keys"|"/v1/kv"|"/v1/rotate"|"/v1/key-state"|"/v1/seal"|"/v1/encrypt"|"/v1/decrypt"|"/v1/generate-data-key"|"/v1/re-encrypt"|"/v1/sign"|"/v1/verify"|"/v1/encapsulate"|"/v1/decapsulate"|"/v1/hpke-open"|"/v1/mac"|"/v1/mac/verify"|"/v1/derive-key"|"/v1/leases"|"/v1/lease/revoke"|"/v1/lease/revoke-hash"|"/v1/backup"|"/v1/policy"|"/v1/policy/apply"|"/v1/pqc-preset") || route.starts_with("/v1/keys/") || route.starts_with("/v1/kv/"));
+        loop {
+            let lease = token.as_ref().map(|t| t.as_str()).or(override_lease);
+            let result = self
+                .dispatch(
+                    method,
+                    &validated,
+                    lease,
+                    step_up,
+                    bytes.clone(),
+                    content_type,
+                    trace_id,
+                )
                 .await;
-        }
-        let tok = self.ensure_token().await?;
-        match self
-            .send_raw(method, &validated, Some(&tok), step_up, payload)
-            .await
-        {
-            Err(SdkError::Remote { status: 401, .. }) => {
-                self.clear_cached_token();
-                self.login().await?;
-                let retry_tok = self.ensure_token().await?;
-                self.send_raw(method, &validated, Some(&retry_tok), step_up, payload)
-                    .await
+            if refresh
+                && matches!(&result,Err(SdkError::Remote{status:401,body}) if body=="Unauthorized")
+            {
+                refresh = false;
+                if let Some(rejected) = lease {
+                    self.invalidate_token(rejected);
+                }
+                token = Some(self.ensure_token().await?);
+            } else {
+                return result;
             }
-            other => other,
         }
+    }
+
+    async fn typed_post(
+        &self,
+        path: &str,
+        step_up: Option<&str>,
+        payload: &serde_json::Value,
+    ) -> Result<Reply, SdkError> {
+        self.authed_request("POST", path, None, step_up, Some(payload))
+            .await
     }
 
     /// Checks daemon liveness & backup staleness (`GET /v1/health`).
     pub async fn health(&self) -> Result<serde_json::Value, SdkError> {
-        self.send_raw("GET", "/v1/health", None, None, None).await
+        self.send_raw("GET", "/v1/health", None, None, None)
+            .await
+            .map(|r| r.value)
     }
 
     /// Requests daemon unseal over local IPC (`POST /v1/unseal`).
@@ -301,6 +391,7 @@ impl KmsClient {
         });
         self.send_raw("POST", "/v1/unseal", None, None, Some(&body))
             .await
+            .map(|r| r.value)
     }
 
     /// Seals the running daemon in memory (`POST /v1/seal`).
@@ -321,7 +412,7 @@ impl KmsClient {
         approval_mac_hex: &str,
     ) -> Result<Zeroizing<String>, SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/auth/step-up",
                 None,
                 &serde_json::json!({
@@ -334,10 +425,12 @@ impl KmsClient {
                 }),
             )
             .await?;
-        let tok = val["step_up_token"]
-            .as_str()
-            .ok_or_else(|| SdkError::Http("missing step_up_token".into()))?;
-        Ok(Zeroizing::new(tok.to_string()))
+        val.decode(|val| {
+            let tok = val["step_up_token"]
+                .as_str()
+                .ok_or_else(|| SdkError::Http("missing step_up_token".into()))?;
+            Ok(Zeroizing::new(tok.to_string()))
+        })
     }
 
     /// Calls `POST /v1/auth/step-up` without an approval attestation (fails closed on hardened
@@ -348,16 +441,18 @@ impl KmsClient {
         resource: &str,
     ) -> Result<Zeroizing<String>, SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/auth/step-up",
                 None,
                 &serde_json::json!({ "action": action, "resource": resource }),
             )
             .await?;
-        let tok = val["step_up_token"]
-            .as_str()
-            .ok_or_else(|| SdkError::Http("missing step_up_token".into()))?;
-        Ok(Zeroizing::new(tok.to_string()))
+        val.decode(|val| {
+            let tok = val["step_up_token"]
+                .as_str()
+                .ok_or_else(|| SdkError::Http("missing step_up_token".into()))?;
+            Ok(Zeroizing::new(tok.to_string()))
+        })
     }
 
     pub async fn create_key(
@@ -417,11 +512,13 @@ impl KmsClient {
             "plaintext_b64": B64.encode(plaintext),
             "encryption_context": ctx.0,
         });
-        let val = self.post_json("/v1/encrypt", None, &payload).await?;
-        let env_b64 = val["envelope_b64"]
-            .as_str()
-            .ok_or_else(|| SdkError::Http("missing envelope_b64".into()))?;
-        Ok(B64.decode(env_b64)?)
+        let val = self.typed_post("/v1/encrypt", None, &payload).await?;
+        val.decode(|val| {
+            let env_b64 = val["envelope_b64"]
+                .as_str()
+                .ok_or_else(|| SdkError::Http("missing envelope_b64".into()))?;
+            Ok(B64.decode(env_b64)?)
+        })
     }
 
     /// Decrypts a `KmsEnvelopeV1` blob via KMS (`POST /v1/decrypt`).
@@ -434,11 +531,13 @@ impl KmsClient {
             "envelope_b64": B64.encode(envelope),
             "encryption_context": ctx.0,
         });
-        let val = self.post_json("/v1/decrypt", None, &payload).await?;
-        let pt_b64 = val["plaintext_b64"]
-            .as_str()
-            .ok_or_else(|| SdkError::Http("missing plaintext_b64".into()))?;
-        Ok(Zeroizing::new(B64.decode(pt_b64)?))
+        let val = self.typed_post("/v1/decrypt", None, &payload).await?;
+        val.decode(|val| {
+            let pt_b64 = val["plaintext_b64"]
+                .as_str()
+                .ok_or_else(|| SdkError::Http("missing plaintext_b64".into()))?;
+            Ok(Zeroizing::new(B64.decode(pt_b64)?))
+        })
     }
 
     /// Re-encrypts an envelope from source key/context to destination key/context (`POST /v1/re-encrypt`).
@@ -450,7 +549,7 @@ impl KmsClient {
         dest_ctx: &EncryptionContext,
     ) -> Result<Vec<u8>, SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/re-encrypt",
                 None,
                 &serde_json::json!({
@@ -461,10 +560,12 @@ impl KmsClient {
                 }),
             )
             .await?;
-        let env_b64 = val["envelope_b64"]
-            .as_str()
-            .ok_or_else(|| SdkError::Http("missing envelope_b64".into()))?;
-        Ok(B64.decode(env_b64)?)
+        val.decode(|val| {
+            let env_b64 = val["envelope_b64"]
+                .as_str()
+                .ok_or_else(|| SdkError::Http("missing envelope_b64".into()))?;
+            Ok(B64.decode(env_b64)?)
+        })
     }
 
     /// Requests a 256-bit ephemeral data encryption key (`POST /v1/generate-data-key`).
@@ -478,26 +579,28 @@ impl KmsClient {
             "encryption_context": ctx.0,
         });
         let val = self
-            .post_json("/v1/generate-data-key", None, &payload)
+            .typed_post("/v1/generate-data-key", None, &payload)
             .await?;
-        let dek_vec = Zeroizing::new(
-            B64.decode(
-                val["plaintext_dek_b64"]
+        val.decode(|val| {
+            let dek_vec = Zeroizing::new(
+                B64.decode(
+                    val["plaintext_dek_b64"]
+                        .as_str()
+                        .ok_or_else(|| SdkError::Http("missing plaintext_dek_b64".into()))?,
+                )?,
+            );
+            let mut dek = Zeroizing::new([0u8; 32]);
+            if dek_vec.len() != 32 {
+                return Err(SdkError::Http("DEK length != 32".into()));
+            }
+            dek.copy_from_slice(dek_vec.as_slice());
+            let wrapped = B64.decode(
+                val["wrapped_dek_b64"]
                     .as_str()
-                    .ok_or_else(|| SdkError::Http("missing plaintext_dek_b64".into()))?,
-            )?,
-        );
-        let mut dek = Zeroizing::new([0u8; 32]);
-        if dek_vec.len() != 32 {
-            return Err(SdkError::Http("DEK length != 32".into()));
-        }
-        dek.copy_from_slice(dek_vec.as_slice());
-        let wrapped = B64.decode(
-            val["wrapped_dek_b64"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing wrapped_dek_b64".into()))?,
-        )?;
-        Ok((dek, wrapped))
+                    .ok_or_else(|| SdkError::Http("missing wrapped_dek_b64".into()))?,
+            )?;
+            Ok((dek, wrapped))
+        })
     }
 
     /// Encrypts `plaintext` locally using a cached `LockedBuf<32>` DEK (5-min TTL / 10k-op cap)
@@ -604,19 +707,19 @@ impl KmsClient {
             "key_ref": key_ref,
             "message_b64": B64.encode(message),
         });
-        let val = self
-            .post_json_with_stepup("/v1/sign", None, step_up_token, &payload)
-            .await?;
-        let sig = B64.decode(
-            val["signature_b64"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing signature_b64".into()))?,
-        )?;
-        let ver = val["key_version"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| SdkError::Http("missing or invalid key_version".into()))?;
-        Ok((sig, ver))
+        let val = self.typed_post("/v1/sign", step_up_token, &payload).await?;
+        val.decode(|val| {
+            let sig = B64.decode(
+                val["signature_b64"]
+                    .as_str()
+                    .ok_or_else(|| SdkError::Http("missing signature_b64".into()))?,
+            )?;
+            let ver = val["key_version"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| SdkError::Http("missing or invalid key_version".into()))?;
+            Ok((sig, ver))
+        })
     }
 
     pub async fn verify(
@@ -627,7 +730,7 @@ impl KmsClient {
         signature: &[u8],
     ) -> Result<bool, SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/verify",
                 None,
                 &serde_json::json!({
@@ -638,9 +741,11 @@ impl KmsClient {
                 }),
             )
             .await?;
-        val["valid"]
-            .as_bool()
-            .ok_or_else(|| SdkError::Http("missing valid field".into()))
+        val.decode(|val| {
+            val["valid"]
+                .as_bool()
+                .ok_or_else(|| SdkError::Http("missing valid field".into()))
+        })
     }
 
     pub async fn encapsulate(
@@ -648,34 +753,36 @@ impl KmsClient {
         key_ref: &str,
     ) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>, u32), SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/encapsulate",
                 None,
                 &serde_json::json!({ "key_ref": key_ref }),
             )
             .await?;
-        let ct = B64.decode(
-            val["kem_ciphertext_b64"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing kem_ciphertext_b64".into()))?,
-        )?;
-        let ss_vec = Zeroizing::new(
-            B64.decode(
-                val["shared_secret_b64"]
+        val.decode(|val| {
+            let ct = B64.decode(
+                val["kem_ciphertext_b64"]
                     .as_str()
-                    .ok_or_else(|| SdkError::Http("missing shared_secret_b64".into()))?,
-            )?,
-        );
-        if ss_vec.len() != 32 {
-            return Err(SdkError::Http("shared secret length != 32".into()));
-        }
-        let mut ss = Zeroizing::new([0u8; 32]);
-        ss.copy_from_slice(ss_vec.as_slice());
-        let ver = val["key_version"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| SdkError::Http("missing key_version".into()))?;
-        Ok((ct, ss, ver))
+                    .ok_or_else(|| SdkError::Http("missing kem_ciphertext_b64".into()))?,
+            )?;
+            let ss_vec = Zeroizing::new(
+                B64.decode(
+                    val["shared_secret_b64"]
+                        .as_str()
+                        .ok_or_else(|| SdkError::Http("missing shared_secret_b64".into()))?,
+                )?,
+            );
+            if ss_vec.len() != 32 {
+                return Err(SdkError::Http("shared secret length != 32".into()));
+            }
+            let mut ss = Zeroizing::new([0u8; 32]);
+            ss.copy_from_slice(ss_vec.as_slice());
+            let ver = val["key_version"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| SdkError::Http("missing key_version".into()))?;
+            Ok((ct, ss, ver))
+        })
     }
 
     pub async fn decapsulate(
@@ -685,7 +792,7 @@ impl KmsClient {
         kem_ciphertext: &[u8],
     ) -> Result<Zeroizing<[u8; 32]>, SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/decapsulate",
                 None,
                 &serde_json::json!({
@@ -695,19 +802,21 @@ impl KmsClient {
                 }),
             )
             .await?;
-        let ss_vec = Zeroizing::new(
-            B64.decode(
-                val["shared_secret_b64"]
-                    .as_str()
-                    .ok_or_else(|| SdkError::Http("missing shared_secret_b64".into()))?,
-            )?,
-        );
-        if ss_vec.len() != 32 {
-            return Err(SdkError::Http("shared secret length != 32".into()));
-        }
-        let mut ss = Zeroizing::new([0u8; 32]);
-        ss.copy_from_slice(ss_vec.as_slice());
-        Ok(ss)
+        val.decode(|val| {
+            let ss_vec = Zeroizing::new(
+                B64.decode(
+                    val["shared_secret_b64"]
+                        .as_str()
+                        .ok_or_else(|| SdkError::Http("missing shared_secret_b64".into()))?,
+                )?,
+            );
+            if ss_vec.len() != 32 {
+                return Err(SdkError::Http("shared secret length != 32".into()));
+            }
+            let mut ss = Zeroizing::new([0u8; 32]);
+            ss.copy_from_slice(ss_vec.as_slice());
+            Ok(ss)
+        })
     }
 
     pub async fn hpke_open(
@@ -717,7 +826,7 @@ impl KmsClient {
         psk: Option<(&[u8], &[u8])>,
     ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/hpke-open",
                 None,
                 &serde_json::json!({
@@ -728,10 +837,12 @@ impl KmsClient {
                 }),
             )
             .await?;
-        let pt_b64 = val["plaintext_b64"]
-            .as_str()
-            .ok_or_else(|| SdkError::Http("missing plaintext_b64".into()))?;
-        Ok(Zeroizing::new(B64.decode(pt_b64)?))
+        val.decode(|val| {
+            let pt_b64 = val["plaintext_b64"]
+                .as_str()
+                .ok_or_else(|| SdkError::Http("missing plaintext_b64".into()))?;
+            Ok(Zeroizing::new(B64.decode(pt_b64)?))
+        })
     }
 
     pub async fn mac_generate(
@@ -740,7 +851,7 @@ impl KmsClient {
         message: &[u8],
     ) -> Result<(Vec<u8>, u32), SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/mac",
                 None,
                 &serde_json::json!({
@@ -749,16 +860,18 @@ impl KmsClient {
                 }),
             )
             .await?;
-        let tag = B64.decode(
-            val["mac_b64"]
-                .as_str()
-                .ok_or_else(|| SdkError::Http("missing mac_b64".into()))?,
-        )?;
-        let ver = val["key_version"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| SdkError::Http("missing key_version".into()))?;
-        Ok((tag, ver))
+        val.decode(|val| {
+            let tag = B64.decode(
+                val["mac_b64"]
+                    .as_str()
+                    .ok_or_else(|| SdkError::Http("missing mac_b64".into()))?,
+            )?;
+            let ver = val["key_version"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| SdkError::Http("missing key_version".into()))?;
+            Ok((tag, ver))
+        })
     }
 
     pub async fn mac_verify(
@@ -769,7 +882,7 @@ impl KmsClient {
         mac: &[u8],
     ) -> Result<bool, SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/mac/verify",
                 None,
                 &serde_json::json!({
@@ -780,9 +893,11 @@ impl KmsClient {
                 }),
             )
             .await?;
-        val["valid"]
-            .as_bool()
-            .ok_or_else(|| SdkError::Http("missing valid field".into()))
+        val.decode(|val| {
+            val["valid"]
+                .as_bool()
+                .ok_or_else(|| SdkError::Http("missing valid field".into()))
+        })
     }
 
     pub async fn derive_key(
@@ -792,7 +907,7 @@ impl KmsClient {
         out_len: usize,
     ) -> Result<(Zeroizing<Vec<u8>>, u32), SdkError> {
         let val = self
-            .post_json(
+            .typed_post(
                 "/v1/derive-key",
                 None,
                 &serde_json::json!({
@@ -802,18 +917,20 @@ impl KmsClient {
                 }),
             )
             .await?;
-        let out = Zeroizing::new(
-            B64.decode(
-                val["derived_key_b64"]
-                    .as_str()
-                    .ok_or_else(|| SdkError::Http("missing derived_key_b64".into()))?,
-            )?,
-        );
-        let ver = val["key_version"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .ok_or_else(|| SdkError::Http("missing key_version".into()))?;
-        Ok((out, ver))
+        val.decode(|val| {
+            let out = Zeroizing::new(
+                B64.decode(
+                    val["derived_key_b64"]
+                        .as_str()
+                        .ok_or_else(|| SdkError::Http("missing derived_key_b64".into()))?,
+                )?,
+            );
+            let ver = val["key_version"]
+                .as_u64()
+                .and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| SdkError::Http("missing key_version".into()))?;
+            Ok((out, ver))
+        })
     }
 
     pub async fn rotate_key(
@@ -919,45 +1036,29 @@ impl KmsClient {
             Some(v) => format!("/v1/kv/{p}?version={v}"),
             None => format!("/v1/kv/{p}"),
         };
-        let val = self.get_json(&uri, None).await?;
-        let b64 = val["value_b64"]
-            .as_str()
-            .ok_or_else(|| SdkError::Http("missing value_b64".into()))?;
-        Ok(Zeroizing::new(B64.decode(b64)?))
+        let val = self.authed_request("GET", &uri, None, None, None).await?;
+        val.decode(|val| {
+            let b64 = val["value_b64"]
+                .as_str()
+                .ok_or_else(|| SdkError::Http("missing value_b64".into()))?;
+            Ok(Zeroizing::new(B64.decode(b64)?))
+        })
     }
 
     pub async fn kv_put(&self, path: &str, value: &[u8]) -> Result<serde_json::Value, SdkError> {
         let p = Self::encode_segment_path(path)?;
         let uri = Self::validate_uri_path(&format!("/v1/kv/{p}"))?;
-        let body = Bytes::copy_from_slice(value);
-        let tok = self.ensure_token().await?;
-        match self
-            .send_raw_bytes(
+        Ok(self
+            .authenticated(
                 "POST",
                 &uri,
-                Some(&tok),
                 None,
-                body.clone(),
+                None,
+                Bytes::copy_from_slice(value),
                 "application/octet-stream",
             )
-            .await
-        {
-            Err(SdkError::Remote { status: 401, .. }) => {
-                self.clear_cached_token();
-                self.login().await?;
-                let retry_tok = self.ensure_token().await?;
-                self.send_raw_bytes(
-                    "POST",
-                    &uri,
-                    Some(&retry_tok),
-                    None,
-                    body,
-                    "application/octet-stream",
-                )
-                .await
-            }
-            other => other,
-        }
+            .await?
+            .value)
     }
 
     pub async fn kv_list(&self) -> Result<serde_json::Value, SdkError> {
@@ -976,6 +1077,7 @@ impl KmsClient {
     ) -> Result<serde_json::Value, SdkError> {
         self.authed_request("GET", path, lease_token, None, None)
             .await
+            .map(|r| r.value)
     }
 
     pub async fn delete_json(
@@ -985,6 +1087,7 @@ impl KmsClient {
     ) -> Result<serde_json::Value, SdkError> {
         self.authed_request("DELETE", path, lease_token, None, None)
             .await
+            .map(|r| r.value)
     }
 
     pub async fn put_json(
@@ -995,6 +1098,7 @@ impl KmsClient {
     ) -> Result<serde_json::Value, SdkError> {
         self.authed_request("PUT", path, lease_token, None, Some(payload))
             .await
+            .map(|r| r.value)
     }
 
     pub async fn post_json(
@@ -1016,139 +1120,180 @@ impl KmsClient {
     ) -> Result<serde_json::Value, SdkError> {
         self.authed_request("POST", path, lease_token, step_up, Some(payload))
             .await
+            .map(|r| r.value)
     }
 
     async fn send_raw(
         &self,
         method: &str,
         path: &str,
-        lease_token: Option<&str>,
+        lease: Option<&str>,
         step_up: Option<&str>,
         payload: Option<&serde_json::Value>,
-    ) -> Result<serde_json::Value, SdkError> {
-        let body_bytes = match payload {
-            Some(v) => Bytes::from(serde_json::to_vec(v)?),
-            None => Bytes::new(),
-        };
-        self.send_raw_bytes(
+    ) -> Result<Reply, SdkError> {
+        let bytes = payload
+            .map(serde_json::to_vec)
+            .transpose()?
+            .unwrap_or_default();
+        self.dispatch(
             method,
             path,
-            lease_token,
+            lease,
             step_up,
-            body_bytes,
+            bytes.into(),
             "application/json",
+            Uuid::new_v4(),
         )
         .await
     }
 
-    #[cfg(unix)]
-    #[cfg(unix)]
-    async fn send_raw_bytes(
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
         &self,
         method: &str,
         path: &str,
-        lease_token: Option<&str>,
+        lease: Option<&str>,
         step_up: Option<&str>,
-        body_bytes: Bytes,
+        bytes: Bytes,
         content_type: &'static str,
-    ) -> Result<serde_json::Value, SdkError> {
-        // PERF-06: reuse pooled keep-alive HTTP/1.1 connection if still ready.
-        let reused_sender = {
+        trace_id: Uuid,
+    ) -> Result<Reply, SdkError> {
+        let mut builder = hyper::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "localhost")
+            .header("content-type", content_type)
+            .header("x-kms-trace-id", trace_id.to_string());
+        if let Some(tok) = lease {
+            builder = builder.header("x-kms-lease-token", tok);
+        }
+        if let Some(su) = step_up {
+            builder = builder.header("x-kms-stepup-token", su);
+        }
+        let mut req = builder
+            .body(Full::new(bytes))
+            .map_err(|_| SdkError::InvalidInput("invalid IPC request".into()))?;
+        let deadline = tokio::time::Instant::now() + self.request_timeout;
+        #[cfg(unix)]
+        let pooled = {
             let mut pool = self.unix_pool.lock().await;
-            let mut picked = None;
-            while let Some(cand) = pool.pop() {
-                if !cand.is_closed() {
-                    picked = Some(cand);
-                    break;
+            pool.retain(|s| !s.is_closed());
+            pool.pop()
+        };
+        #[cfg(not(unix))]
+        let pooled: Option<Sender> = None;
+        let mut reused = pooled.is_some();
+        let connect = || async {
+            tokio::time::timeout_at(deadline, self.connect_sender())
+                .await
+                .map_err(|_| SdkError::Timeout)?
+        };
+        let mut sender = match pooled {
+            Some(s) => s,
+            None => connect().await?,
+        };
+        let unknown = |phase, status| SdkError::OutcomeUnknown {
+            trace_id,
+            phase,
+            status,
+        };
+        let resp = loop {
+            let sent = tokio::time::timeout_at(deadline, sender.try_send_request(req))
+                .await
+                .map_err(|_| unknown(RequestPhase::Dispatch, None))?;
+            match sent {
+                Ok(r) => break r,
+                Err(mut err) => {
+                    // Hyper returns the request only before serialization was attempted.
+                    req = err
+                        .take_message()
+                        .ok_or_else(|| unknown(RequestPhase::Dispatch, None))?;
+                    if !reused {
+                        return Err(SdkError::Http("request was not dispatched".into()));
+                    }
+                    reused = false;
+                    sender = connect().await?;
                 }
             }
-            picked
         };
-        if let Some(mut sender) = reused_sender {
-            match self
-                .send_on_sender(
-                    &mut sender,
-                    method,
-                    path,
-                    lease_token,
-                    step_up,
-                    body_bytes.clone(),
-                    content_type,
-                )
-                .await
-            {
-                Ok(val) => {
-                    if !sender.is_closed() {
-                        let mut pool = self.unix_pool.lock().await;
-                        if pool.len() < 8 {
-                            pool.push(sender);
-                        }
-                    }
-                    return Ok(val);
+        let status = resp.status();
+        let code = Some(status.as_u16());
+        let mut collected = Zeroizing::new(Vec::new());
+        let mut body = resp.into_body();
+        let body_error = || unknown(RequestPhase::Body, code);
+        while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
+            .await
+            .map_err(|_| body_error())?
+        {
+            if let Ok(data) = frame.map_err(|_| body_error())?.into_data() {
+                if collected.len().saturating_add(data.len()) > MAX_RESPONSE_BYTES {
+                    return Err(body_error());
                 }
-                Err(SdkError::Remote { status, body }) => {
-                    if !sender.is_closed() {
-                        let mut pool = self.unix_pool.lock().await;
-                        if pool.len() < 8 {
-                            pool.push(sender);
-                        }
-                    }
-                    return Err(SdkError::Remote { status, body });
-                }
-                Err(_) => {
-                    // Connection died mid-reuse; fall through and open a fresh socket.
-                }
+                collected.extend_from_slice(&data);
             }
         }
-
-        let stream = tokio::time::timeout(
-            self.connect_timeout,
-            tokio::net::UnixStream::connect(&self.socket_path),
-        )
-        .await
-        .map_err(|_| SdkError::Timeout)??;
-
-        let io = TokioIo::new(stream);
-        let (mut sender, conn) = tokio::time::timeout(
-            self.connect_timeout,
-            hyper::client::conn::http1::handshake(io),
-        )
-        .await
-        .map_err(|_| SdkError::Timeout)?
-        .map_err(|e| SdkError::Http(e.to_string()))?;
-        tokio::spawn(async move {
-            let _ = conn.await;
-        });
-        let res = self
-            .send_on_sender(
-                &mut sender,
-                method,
-                path,
-                lease_token,
-                step_up,
-                body_bytes,
-                content_type,
-            )
-            .await;
+        if status.is_server_error() || status.as_u16() == 408 {
+            return Err(unknown(RequestPhase::Server, code));
+        }
+        let value: serde_json::Value =
+            serde_json::from_slice(&collected).map_err(|_| unknown(RequestPhase::Decode, code))?;
+        if !status.is_success() {
+            let error = value["error"]
+                .as_str()
+                .filter(|e| {
+                    matches!(
+                        *e,
+                        "Unauthorized"
+                            | "PolicyDenied"
+                            | "BadRequest"
+                            | "NotFound"
+                            | "Conflict"
+                            | "RateLimited"
+                    )
+                })
+                .unwrap_or("Rejected");
+            return Err(SdkError::Remote {
+                status: status.as_u16(),
+                body: error.into(),
+            });
+        }
+        #[cfg(unix)]
         if !sender.is_closed() {
             let mut pool = self.unix_pool.lock().await;
             if pool.len() < 8 {
                 pool.push(sender);
             }
         }
-        res
+        Ok(Reply {
+            trace_id,
+            status: status.as_u16(),
+            value,
+        })
+    }
+
+    #[cfg(unix)]
+    async fn connect_sender(&self) -> Result<Sender, SdkError> {
+        let stream = tokio::time::timeout(
+            self.connect_timeout,
+            tokio::net::UnixStream::connect(&self.socket_path),
+        )
+        .await
+        .map_err(|_| SdkError::Timeout)??;
+        let (sender, conn) = tokio::time::timeout(
+            self.connect_timeout,
+            hyper::client::conn::http1::handshake(TokioIo::new(stream)),
+        )
+        .await
+        .map_err(|_| SdkError::Timeout)?
+        .map_err(|_| SdkError::Http("handshake failed".into()))?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender)
     }
 
     #[cfg(target_os = "windows")]
-    async fn send_raw_bytes(
-        &self,
-        method: &str,
-        path: &str,
-        lease_token: Option<&str>,
-        step_up: Option<&str>,
-        body_bytes: Bytes,
-        content_type: &'static str,
-    ) -> Result<serde_json::Value, SdkError> {
+    async fn connect_sender(&self) -> Result<Sender, SdkError> {
         let pipe_name = self.socket_path.to_string_lossy().to_string();
         let deadline = Instant::now() + self.connect_timeout;
         let mut backoff = Duration::from_millis(1);
@@ -1164,7 +1309,7 @@ impl KmsClient {
             }
         };
         let io = TokioIo::new(client);
-        let (mut sender, conn) = tokio::time::timeout(
+        let (sender, conn) = tokio::time::timeout(
             self.connect_timeout,
             hyper::client::conn::http1::handshake(io),
         )
@@ -1174,86 +1319,11 @@ impl KmsClient {
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        self.send_on_sender(
-            &mut sender,
-            method,
-            path,
-            lease_token,
-            step_up,
-            body_bytes,
-            content_type,
-        )
-        .await
+        Ok(sender)
     }
-
     #[cfg(not(any(unix, target_os = "windows")))]
-    async fn send_raw_bytes(
-        &self,
-        _method: &str,
-        _path: &str,
-        _lease_token: Option<&str>,
-        _step_up: Option<&str>,
-        _body_bytes: Bytes,
-        _content_type: &'static str,
-    ) -> Result<serde_json::Value, SdkError> {
+    async fn connect_sender(&self) -> Result<Sender, SdkError> {
         Err(SdkError::Http("unsupported platform IPC transport".into()))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    async fn send_on_sender(
-        &self,
-        sender: &mut hyper::client::conn::http1::SendRequest<Full<Bytes>>,
-        method: &str,
-        path: &str,
-        lease_token: Option<&str>,
-        step_up: Option<&str>,
-        body_bytes: Bytes,
-        content_type: &'static str,
-    ) -> Result<serde_json::Value, SdkError> {
-        let mut builder = hyper::Request::builder()
-            .method(method)
-            .uri(path)
-            .header("host", "localhost")
-            .header("content-type", content_type)
-            .header("x-kms-trace-id", Uuid::new_v4().to_string());
-        if let Some(tok) = lease_token {
-            builder = builder.header("x-kms-lease-token", tok);
-        }
-        if let Some(su) = step_up {
-            builder = builder.header("x-kms-stepup-token", su);
-        }
-        let req = builder
-            .body(Full::new(body_bytes))
-            .map_err(|e| SdkError::Http(e.to_string()))?;
-
-        // PERF-22: single overall deadline covering request send + full body read.
-        let deadline = tokio::time::Instant::now() + self.request_timeout;
-        let resp = tokio::time::timeout_at(deadline, sender.send_request(req))
-            .await
-            .map_err(|_| SdkError::Timeout)?
-            .map_err(|e| SdkError::Http(e.to_string()))?;
-        let status = resp.status();
-        let mut collected = Zeroizing::new(Vec::new());
-        let mut body = resp.into_body();
-        while let Some(frame) = tokio::time::timeout_at(deadline, body.frame())
-            .await
-            .map_err(|_| SdkError::Timeout)?
-        {
-            let frame = frame.map_err(|e| SdkError::Http(e.to_string()))?;
-            if let Ok(data) = frame.into_data() {
-                if collected.len().saturating_add(data.len()) > MAX_RESPONSE_BYTES {
-                    return Err(SdkError::Http("response exceeded 1 MiB cap".into()));
-                }
-                collected.extend_from_slice(&data);
-            }
-        }
-        if !status.is_success() {
-            return Err(SdkError::Remote {
-                status: status.as_u16(),
-                body: String::from_utf8_lossy(&collected).to_string(),
-            });
-        }
-        Ok(serde_json::from_slice(&collected)?)
     }
 }
 
@@ -1383,6 +1453,175 @@ mod tests {
         assert_eq!(login_hits.load(Ordering::SeqCst), 1);
         srv.abort();
         let _ = std::fs::remove_file(&sock);
+        Ok(())
+    }
+}
+#[cfg(all(test, unix))]
+mod replay_tests {
+    use super::*;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    async fn read_request(stream: &mut BufReader<UnixStream>) -> std::io::Result<String> {
+        let mut line = String::new();
+        let mut len = 0;
+        let mut trace = String::new();
+        loop {
+            line.clear();
+            if stream.read_line(&mut line).await? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            if line == "\r\n" {
+                break;
+            }
+            let lower = line.to_ascii_lowercase();
+            if let Some(n) = lower.strip_prefix("content-length: ") {
+                len = n.trim().parse().map_err(std::io::Error::other)?;
+            }
+            if let Some(id) = lower.strip_prefix("x-kms-trace-id: ") {
+                trace = id.trim().into();
+            }
+        }
+        stream.read_exact(&mut vec![0; len]).await?;
+        Ok(trace)
+    }
+
+    #[tokio::test]
+    async fn ambiguous_completion_refresh_once() -> Result<(), Box<dyn std::error::Error>> {
+        for guarded in [false, true] {
+            let path = std::env::temp_dir().join(format!("sdk-{}.sock", Uuid::new_v4()));
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            let server = tokio::spawn(async move {
+                let mut first = BufReader::new(listener.accept().await?.0);
+                let trace = read_request(&mut first).await?;
+                let denial = r#"{"error":"Unauthorized"}"#;
+                first
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\r\n{denial}",
+                            denial.len()
+                        )
+                        .as_bytes(),
+                    )
+                    .await?;
+                drop(first);
+                if !guarded {
+                    let mut second = BufReader::new(listener.accept().await?.0);
+                    assert_ne!(read_request(&mut second).await?, trace);
+                    let login = r#"{"lease_token":"fresh","expires_at_unix":4102444800}"#;
+                    second
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{login}",
+                                login.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await?;
+                    assert_eq!(read_request(&mut second).await?, trace);
+                    second
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                        .await?;
+                }
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err()
+                );
+                Ok::<_, std::io::Error>(())
+            });
+            let client = KmsClient::with_socket(path.clone());
+            *client.lease.lock().map_err(|_| "lease lock")? = Some(CachedLease {
+                token: Zeroizing::new("old".into()),
+                expires_at_unix: u64::MAX,
+            });
+            if guarded {
+                assert!(matches!(
+                    client
+                        .update_key_state(&serde_json::json!({}), Some("bound"))
+                        .await,
+                    Err(SdkError::Remote { status: 401, .. })
+                ));
+            } else {
+                client.kv_put("prod/app/db", b"value").await?;
+                client.invalidate_token("old");
+                assert_eq!(
+                    client
+                        .current_valid_token()?
+                        .ok_or("missing lease")?
+                        .as_str(),
+                    "fresh"
+                );
+            }
+            server.await??;
+            std::fs::remove_file(path)?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn ambiguous_completion() -> Result<(), Box<dyn std::error::Error>> {
+        for (case, response) in [
+            "",
+            "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n!",
+            "HTTP/1.1 503 Busy\r\nContent-Length: 2\r\n\r\n{}",
+            "stall",
+            "oversize",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let path = std::env::temp_dir().join(format!("sdk-{}.sock", Uuid::new_v4()));
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            let server = tokio::spawn(async move {
+                let mut stream = BufReader::new(listener.accept().await?.0);
+                read_request(&mut stream).await?;
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                    .await?;
+                let trace = read_request(&mut stream).await?;
+                if response == "oversize" {
+                    stream
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n")
+                        .await?;
+                    stream.write_all(&vec![0; 1048577]).await?;
+                } else if response == "stall" {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                } else {
+                    stream.write_all(response.as_bytes()).await?;
+                }
+                drop(stream);
+                let replay = tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                    .await
+                    .is_ok();
+                Ok::<_, std::io::Error>((trace, replay))
+            });
+            let client = KmsClient::with_socket(path.clone())
+                .with_timeouts(Duration::from_secs(1), Duration::from_millis(150));
+            client.health().await?;
+            *client.lease.lock().map_err(|_| "lease lock")? = Some(CachedLease {
+                token: Zeroizing::new("synthetic".into()),
+                expires_at_unix: u64::MAX,
+            });
+            let result = match case {
+                0 => client.kv_put("prod/app/db", b"value").await,
+                1 => client.rotate_key("prod/app/db", None).await,
+                2 => client.backup("/synthetic").await,
+                _ => {
+                    client
+                        .post_json("/v1/rotate", Some("synthetic"), &serde_json::json!({}))
+                        .await
+                }
+            };
+            let (trace, replay) = server.await??;
+            std::fs::remove_file(path)?;
+            assert!(!replay, "replayed after dispatch");
+            assert!(
+                matches!(result,Err(SdkError::OutcomeUnknown{trace_id,..}) if trace_id.to_string()==trace)
+            );
+            assert!(!trace.is_empty());
+        }
         Ok(())
     }
 }
