@@ -23,3 +23,6 @@ zeroize.workspace = true
 hex.workspace = true
 dashmap.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+kms-store = { workspace = true, features = ["test-fault-injection"] }

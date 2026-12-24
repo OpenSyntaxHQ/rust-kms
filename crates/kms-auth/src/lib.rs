@@ -1,6 +1,6 @@
 //! OS peer-credential/mTLS authentication and bounded, deduplicated short-TTL leases.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -29,8 +29,10 @@ pub const MAX_CONCURRENT_LEASES_PER_PRINCIPAL: usize = 16;
 pub const MAX_STEP_UP_TOKENS_PER_PRINCIPAL: usize = 16;
 /// Global hard ceiling on total concurrent active leases across all principals.
 pub const MAX_TOTAL_ACTIVE_LEASES: usize = 4096;
-/// Maximum retained unexpired step-up approval nonce hashes in `T_USED_NONCES`.
+/// Maximum retained step-up approval nonce hashes in `T_USED_NONCES`.
 pub const MAX_PERSISTED_STEP_UP_NONCES: usize = 100_000;
+const MAX_NONCES_PRUNED_PER_ISSUANCE: usize = 256;
+type NonceExpirations = BTreeSet<(u64, [u8; 48])>;
 /// Maximum allowed length for a lease scope string.
 pub const MAX_LEASE_SCOPE_LEN: usize = 64;
 
@@ -161,7 +163,7 @@ pub struct LeaseManager {
     store: Arc<KmsStore>,
     /// Serializes all mutating lease operations so cap checks, dedup rotations, revocations,
     /// step-up consumption, sweeps, and `redb` persistence are strictly linearizable.
-    write_guard: Mutex<()>,
+    write_guard: Mutex<NonceExpirations>,
     /// Active lease lookup: `token_hash -> LeaseRecord`.
     active: DashMap<[u8; 48], LeaseRecord>,
     /// Deduplication index: `dedup_key -> token_hash`.
@@ -175,19 +177,35 @@ pub struct LeaseManager {
 
 impl LeaseManager {
     /// Creates a new `LeaseManager`, hydrating unexpired leases from `redb` `T_LEASES`,
-    /// purging expired rows on boot, and logging/counting corrupted rows.
+    /// purging expired lease rows on boot, and indexing retained nonces from the verified store.
     pub fn load(store: Arc<KmsStore>) -> Result<Self, AuthError> {
+        if store.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown.into());
+        }
         let active: DashMap<[u8; 48], LeaseRecord> = DashMap::new();
         let dedup: DashMap<[u8; 48], [u8; 48]> = DashMap::new();
         let now = kms_os::unix_now_secs();
         let mut expired_keys: Vec<[u8; 48]> = Vec::new();
         let mut corrupted_count: u64 = 0;
+        let mut nonce_expirations = NonceExpirations::new();
 
         {
             let rtxn = store
                 .db()
                 .begin_read()
                 .map_err(|e| AuthError::Redb(e.to_string()))?;
+            let nonces = rtxn
+                .open_table(T_USED_NONCES)
+                .map_err(|e| AuthError::Redb(e.to_string()))?;
+            if nonces.len().map_err(|e| AuthError::Redb(e.to_string()))?
+                > MAX_PERSISTED_STEP_UP_NONCES as u64
+            {
+                return Err(StoreError::StateRootMismatch.into());
+            }
+            for row in nonces.iter().map_err(|e| AuthError::Redb(e.to_string()))? {
+                let (hash, expires) = row.map_err(|e| AuthError::Redb(e.to_string()))?;
+                nonce_expirations.insert((expires.value(), *hash.value()));
+            }
             let table = rtxn
                 .open_table(T_LEASES)
                 .map_err(|e| AuthError::Redb(e.to_string()))?;
@@ -255,7 +273,7 @@ impl LeaseManager {
 
         Ok(Self {
             store,
-            write_guard: Mutex::new(()),
+            write_guard: Mutex::new(nonce_expirations),
             active,
             dedup,
             dedup_hits: AtomicU64::new(0),
@@ -266,7 +284,7 @@ impl LeaseManager {
         })
     }
 
-    fn lock_write(&self) -> Result<MutexGuard<'_, ()>, AuthError> {
+    fn lock_write(&self) -> Result<MutexGuard<'_, NonceExpirations>, AuthError> {
         self.write_guard
             .lock()
             .map_err(|_| AuthError::Redb("lease write mutex poisoned".to_string()))
@@ -364,7 +382,10 @@ impl LeaseManager {
         nonce: &str,
         expires_at_unix: u64,
     ) -> Result<bool, AuthError> {
-        let _guard = self.lock_write()?;
+        let mut expirations = self.lock_write()?;
+        if self.store.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown.into());
+        }
         let nonce_hash = sha384(nonce.as_bytes());
         let mut wtxn = self
             .store
@@ -377,34 +398,48 @@ impl LeaseManager {
         if expires_at_unix <= now {
             return Ok(false);
         }
+        let expired: Vec<_> = expirations
+            .iter()
+            .take_while(|(expires, _)| *expires <= now)
+            .take(MAX_NONCES_PRUNED_PER_ISSUANCE)
+            .copied()
+            .collect();
         let mut delta = [0u8; 48];
         let accepted = {
             let mut t = wtxn
                 .open_table(T_USED_NONCES)
                 .map_err(|e| AuthError::Redb(e.to_string()))?;
-            let mut expired = Vec::new();
-            for item in t.iter().map_err(|e| AuthError::Redb(e.to_string()))? {
-                let (k, v) = item.map_err(|e| AuthError::Redb(e.to_string()))?;
-                if v.value() <= now {
-                    expired.push(*k.value());
-                }
+            let count = t.len().map_err(|e| AuthError::Redb(e.to_string()))?;
+            if count != expirations.len() as u64 {
+                return Err(StoreError::StateRootMismatch.into());
             }
-            for k in expired {
-                if let Some(old) = t.remove(&k).map_err(|e| AuthError::Redb(e.to_string()))? {
-                    xor_digest_into(
-                        &mut delta,
-                        &self
-                            .store
-                            .row_mac("used_nonces", &k, &old.value().to_be_bytes()),
-                    );
+            for &(expiry, hash) in &expired {
+                let old = t
+                    .remove(&hash)
+                    .map_err(|e| AuthError::Redb(e.to_string()))?
+                    .ok_or(StoreError::StateRootMismatch)?;
+                if old.value() != expiry {
+                    return Err(StoreError::StateRootMismatch.into());
                 }
+                xor_digest_into(
+                    &mut delta,
+                    &self
+                        .store
+                        .row_mac("used_nonces", &hash, &expiry.to_be_bytes()),
+                );
             }
-            let already_used = t
+            let previous = t
                 .get(&nonce_hash)
                 .map_err(|e| AuthError::Redb(e.to_string()))?
-                .is_some();
-            let count = t.len().map_err(|e| AuthError::Redb(e.to_string()))? as usize;
-            if already_used || count >= MAX_PERSISTED_STEP_UP_NONCES {
+                .map(|row| row.value());
+            if let Some(expiry) = previous
+                && !expirations.contains(&(expiry, nonce_hash))
+            {
+                return Err(StoreError::StateRootMismatch.into());
+            }
+            if previous.is_some()
+                || count - expired.len() as u64 >= MAX_PERSISTED_STEP_UP_NONCES as u64
+            {
                 false
             } else {
                 t.insert(&nonce_hash, expires_at_unix)
@@ -418,7 +453,18 @@ impl LeaseManager {
                 true
             }
         };
+        if expired.is_empty() && !accepted {
+            return Ok(false);
+        }
         self.store.commit_write_txn(wtxn, Some(delta))?;
+        // A lost acknowledgement keeps this index unchanged and the store closed to
+        // new mutations. Verified reopen hydrates a new manager from the durable result.
+        for entry in expired {
+            expirations.remove(&entry);
+        }
+        if accepted {
+            expirations.insert((expires_at_unix, nonce_hash));
+        }
         Ok(accepted)
     }
 
@@ -1032,6 +1078,153 @@ mod tests {
     }
 
     #[test]
+    fn nonce_issuance_is_bounded_at_capacity() -> Result<(), Box<dyn std::error::Error>> {
+        use std::time::Instant;
+
+        let live_expiry = kms_os::unix_now_secs() + 3600;
+        let expired_total = 2 * MAX_NONCES_PRUNED_PER_ISSUANCE + 1;
+        for expired in [0, expired_total] {
+            let (path, store) = temp_store()?;
+            let txn = store.db().begin_write()?;
+            let mut delta = [0; 48];
+            {
+                let mut table = txn.open_table(T_USED_NONCES)?;
+                for i in 0..MAX_PERSISTED_STEP_UP_NONCES {
+                    let hash = sha384(&i.to_be_bytes());
+                    let expiry = if i < expired { 1 } else { live_expiry };
+                    table.insert(&hash, expiry)?;
+                    xor_digest_into(
+                        &mut delta,
+                        &store.row_mac("used_nonces", &hash, &expiry.to_be_bytes()),
+                    );
+                }
+            }
+            store.commit_write_txn(txn, Some(delta))?;
+            let keys = Arc::try_unwrap(store)
+                .map_err(|_| "shared fixture store")?
+                .into_subkeys();
+            let store = Arc::new(KmsStore::open(&path.join("state.redb"), keys)?);
+            let manager = LeaseManager::load(store.clone())?;
+            let rounds = if expired == 0 { 16 } else { 3 };
+            let mut durations = Vec::new();
+            let mut retained = Vec::new();
+            for i in 0..rounds {
+                let nonce = format!("synthetic-incoming-{i}");
+                let start = Instant::now();
+                let accepted = manager.consume_step_up_nonce(&nonce, live_expiry)?;
+                durations.push(start.elapsed().as_micros());
+                assert_eq!(accepted, expired > 0);
+                let txn = store.db().begin_read()?;
+                let table = txn.open_table(T_USED_NONCES)?;
+                let pruned = expired.min((i + 1) * MAX_NONCES_PRUNED_PER_ISSUANCE);
+                let expected =
+                    MAX_PERSISTED_STEP_UP_NONCES - pruned + if accepted { i + 1 } else { 0 };
+                assert_eq!(table.len()?, expected as u64);
+                assert_eq!(manager.lock_write()?.len(), expected);
+                retained.push(expected);
+            }
+            assert!(!manager.consume_step_up_nonce("synthetic-incoming-0", live_expiry)?);
+            eprintln!(
+                "nonce fixture expired={expired} retained={retained:?} issuance_us={durations:?}"
+            );
+            drop(manager);
+            drop(store);
+            std::fs::remove_dir_all(path)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn nonce_index_requires_verified_reopen_after_unconfirmed_prune()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let expired = sha384(b"expired-nonce");
+        let txn = store.db().begin_write()?;
+        txn.open_table(T_USED_NONCES)?.insert(&expired, 1)?;
+        store.commit_write_txn(
+            txn,
+            Some(store.row_mac("used_nonces", &expired, &1u64.to_be_bytes())),
+        )?;
+        let manager = LeaseManager::load(store.clone())?;
+        let expires = kms_os::unix_now_secs() + STEP_UP_TTL_SECS;
+        store.lose_next_commit_ack_for_test();
+        for nonce in ["unconfirmed", "another"] {
+            assert!(matches!(
+                manager.consume_step_up_nonce(nonce, expires),
+                Err(AuthError::Store(StoreError::OutcomeUnknown))
+            ));
+        }
+        assert_eq!(
+            *manager.lock_write()?,
+            NonceExpirations::from([(1, expired)])
+        );
+        drop(manager);
+        let keys = Arc::try_unwrap(store)
+            .map_err(|_| "shared fixture store")?
+            .into_subkeys();
+        let store = Arc::new(KmsStore::open(&path.join("state.redb"), keys)?);
+        let manager = LeaseManager::load(store)?;
+        assert_eq!(
+            *manager.lock_write()?,
+            NonceExpirations::from([(expires, sha384(b"unconfirmed"))])
+        );
+        assert!(!manager.consume_step_up_nonce("unconfirmed", expires)?);
+        assert!(manager.consume_step_up_nonce("another", expires)?);
+        drop(manager);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nonce_pruning_aborts_if_durable_expiry_differs() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let first = [1; 48];
+        let second = [2; 48];
+        let txn = store.db().begin_write()?;
+        {
+            let mut table = txn.open_table(T_USED_NONCES)?;
+            table.insert(&first, 1)?;
+            table.insert(&second, 1)?;
+        }
+        let mut delta = store.row_mac("used_nonces", &first, &1u64.to_be_bytes());
+        xor_digest_into(
+            &mut delta,
+            &store.row_mac("used_nonces", &second, &1u64.to_be_bytes()),
+        );
+        store.commit_write_txn(txn, Some(delta))?;
+        let manager = LeaseManager::load(store.clone())?;
+        let expires = kms_os::unix_now_secs() + STEP_UP_TTL_SECS;
+        // Simulate a same-count durable change outside the only production writer.
+        let txn = store.db().begin_write()?;
+        txn.open_table(T_USED_NONCES)?.insert(&second, expires)?;
+        let mut delta = store.row_mac("used_nonces", &second, &1u64.to_be_bytes());
+        xor_digest_into(
+            &mut delta,
+            &store.row_mac("used_nonces", &second, &expires.to_be_bytes()),
+        );
+        store.commit_write_txn(txn, Some(delta))?;
+        assert!(matches!(
+            manager.consume_step_up_nonce("new", expires),
+            Err(AuthError::Store(StoreError::StateRootMismatch))
+        ));
+        {
+            let txn = store.db().begin_read()?;
+            let table = txn.open_table(T_USED_NONCES)?;
+            assert_eq!(table.get(&first)?.map(|row| row.value()), Some(1));
+            assert_eq!(table.get(&second)?.map(|row| row.value()), Some(expires));
+            assert_eq!(table.len()?, 2);
+        }
+        assert_eq!(
+            *manager.lock_write()?,
+            NonceExpirations::from([(1, first), (1, second)])
+        );
+        drop(manager);
+        drop(store);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
+    }
+
+    #[test]
     fn backup_restore_invalidates_authentication() -> Result<(), Box<dyn std::error::Error>> {
         struct Scratch(std::path::PathBuf);
         impl Drop for Scratch {
@@ -1087,6 +1280,9 @@ mod tests {
         let fresh_generation = restored.approval_generation();
         assert_ne!(fresh_generation, generation);
         let restored = LeaseManager::load(Arc::new(restored))?;
+        assert!(restored.lock_write()?.is_empty());
+        assert!(restored.consume_step_up_nonce("before-backup-test", expires)?);
+        assert!(restored.consume_step_up_nonce("after-backup-test", expires)?);
         assert!(restored.validate_token(&lease.token).is_err());
         assert!(
             restored
