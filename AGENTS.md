@@ -1,50 +1,71 @@
 # Rust KMS engineering instructions
 
-Use GPT-6.2 Sol (`gpt-6.2-sol`) with high reasoning effort for coordination and every custom reviewer. If the required settings are unavailable, report the limitation and stop model-dependent work. Use the configured reviewers only for independent technical investigations that benefit from parallel work. Reviewers must remain read-only and must not delegate. Select read-only parent permissions for delegated review turns wherever supported.
+## Model, coordinator, and delegation
+
+Use GPT-6.2 Sol (`gpt-6.2-sol`) with high reasoning effort for coordination and every custom reviewer. If those settings are unavailable, report the limitation and stop model-dependent work.
+
+The coordinator owns planning, delegation, permissions, scope, file ownership, verification, and integration.
+- Use at most **two concurrent subagents** (`max_concurrent_threads_per_session = 2` in Codex config).
+- Delegate selectively only for work that benefits from parallel investigation or clear file separation; avoid duplicate investigations.
+- Subagents may investigate, edit files, write tests, and fix issues when explicitly authorized by the coordinator. Read-only inspection is the default for independent review turns (select read-only parent permissions wherever supported).
+- Subagents must stay within assigned scope and owned files, and must never spawn further agents.
 
 ## Workspace
 
-This is a single-server KMS with embedded redb persistence, AWS-LC-backed cryptography, and an Axum/Hyper transport. The daemon serves Unix sockets or Windows named pipes and can expose a TLS 1.3 mTLS listener. The root `Cargo.toml` defines ten libraries under `crates/` and two binaries under `bins/`. Rust edition 2024, MSRV and lint settings come from that manifest. `fuzz/` is a separate Cargo project. `tests/kat/` holds pinned test vectors, `scripts/` holds operational checks, and `deploy/linux/` holds deployment examples and service policy.
+Single-server KMS with embedded `redb` persistence, AWS-LC-backed cryptography, and Axum/Hyper transport over Unix sockets, Windows named pipes, or optional TLS 1.3 mTLS. Root `Cargo.toml` defines ten libraries under `crates/` and two binaries under `bins/`, plus edition 2024, MSRV, and lints. `fuzz/` is a separate Cargo project; `tests/kat/` holds pinned vectors, `scripts/` holds operational checks, and `deploy/linux/` holds deployment units and policy examples.
 
 | Member | Responsibility |
 | --- | --- |
-| `kms-os` | Locked memory, file and process hardening, platform abstractions, log scrubbing |
-| `kms-core` | Provider-backed primitives, algorithm IDs, derivation, envelopes and secret representations |
-| `kms-policy` | Policy validation, resource matching, decision precedence and algorithm presets |
-| `kms-store` | Encrypted records, schema, authenticated state, snapshots and backup formats |
-| `kms-audit` | Durable event writer, canonical encoding, chained records and checkpoint verification |
-| `kms-seal` | Master encryption key protection and recovery through sealing providers |
-| `kms-auth` | Peer-bound leases, step-up credentials, revocation and replay state |
-| `kms-keys` | Key versions, state transitions, material access, usage and crypto dispatch |
+| `kms-os` | Locked memory, file/process hardening, platform abstractions, log scrubbing |
+| `kms-core` | Provider-backed primitives, algorithm IDs, derivation, envelopes, secret types |
+| `kms-policy` | Policy validation, resource matching, decision precedence, presets |
+| `kms-store` | Encrypted records, schema, authenticated state, snapshots, backup formats |
+| `kms-audit` | Durable event writer, canonical encoding, chained records, checkpoint verification |
+| `kms-seal` | Master encryption key protection and recovery via sealing providers |
+| `kms-auth` | Peer-bound leases, step-up credentials, revocation, replay state |
+| `kms-keys` | Key versions, state transitions, material access, usage, crypto dispatch |
 | `kms-transport` | Listeners, peer identity, HTTP handlers, policy and audit orchestration |
-| `kms-sdk` | Local IPC client, lease caching, request contracts and local envelope operations |
-| `kms-daemon` | Service composition, startup, seal/unseal, listeners and maintenance |
-| `kms-cli` | Operator client commands and privileged offline initialization and recovery |
+| `kms-sdk` | Local IPC client, lease caching, request contracts, local envelope ops |
+| `kms-daemon` | Service composition, startup, seal/unseal, listeners, maintenance |
+| `kms-cli` | Operator client commands and privileged offline init and recovery |
 
-Use the local `engineering/assessment/phase-a-assessment.md`, when available, as historical discovery evidence. Revalidate any finding against the current manifest, implementation and callers before relying on it. Keep the report local and out of tracked changes and external outputs.
+## Persistent project state
+
+Durable files under `engineering/` are the authoritative record — never conversation history, session memory, or model recollection.
+
+- **Single authoritative index:** `engineering/checkpoints/current-state.md`. Reuse existing phase checkpoints under `engineering/checkpoints/` and assessments under `engineering/assessment/` for detailed history; store concise redacted verification logs in `engineering/evidence/` when useful. Do not add duplicate logs, redundant trackers, or backup copies (no `.prev`/`.bak`).
+- **Session startup:** read `AGENTS.md`, `engineering/checkpoints/current-state.md`, and relevant active checkpoint/assessment sections; inspect `git status`, staged/unstaged diffs, and untracked files; reconcile any drift between disk and checkpoint before continuing.
+- **Continuous updates:** update `current-state.md` (and any active phase checkpoint) before substantial batches, after each completed unit or meaningful verification (including failures), after design decisions or newly discovered blockers/regressions, before long or risky operations, and before stopping. Capture phase/task, finding IDs and dispositions, completed vs remaining work, decisions, changed files, Git baseline and dirty state, exact commands/exit codes/results, tests skipped and why, open gaps/blockers, and exact next actions with acceptance criteria.
+- **Status labels:** mark every item `VERIFIED`, `INCOMPLETE`, `BLOCKED`, or `NOT RUN`. Never record assumed or recalled results as `VERIFIED`.
+- **Crash-safe writes:** rewrite key checkpoints via a temporary file in the same directory, flush/`fsync`, and atomically replace.
+- **Multi-session safety:** keep continuity records in repo-local `engineering/` (never `CODEX_HOME`). Check for concurrent working-tree edits before modifying files and avoid overlapping ownership.
+- **Local-only and redacted:** exclude local engineering records via `.git/info/exclude` (never tracked `.gitignore`), inspect `git ls-files` before adding patterns, and verify with `git check-ignore -v`. Never stage, commit, push, upload, or include them in hosted artifacts or external reports. Never persist credentials, tokens, private keys, production secrets, customer data, or unredacted secret-bearing diagnostics.
 
 ## No backward compatibility
 
-This rule applies to every version without exception. Support only the current contract. Never add or retain legacy code paths, aliases, fallback readers, dual writes, compatibility flags, shims or migrations for earlier versions.
+Applies to every version without exception. Support only the current contract. Never add or keep legacy paths, aliases, fallback readers, dual writes, compatibility flags, shims, or migrations for earlier versions. Complete breaking changes in one coordinated pass across all producers, consumers, stored formats, APIs, SDK, CLI, config, scripts, workflows, fixtures, tests, and docs. Remove superseded code, search for leftovers, test explicit rejection of obsolete inputs, and document loss of access to existing data/backups before changing persisted formats. Never silently reset or overwrite incompatible data.
 
-When a breaking change is required, complete it in one change across the entire repository. Update every producer, consumer, stored format, API, SDK, CLI, configuration, script, workflow, fixture, test and document affected. Remove the superseded implementation and all obsolete references. Search the repository for leftovers, verify the current contract and test that obsolete inputs fail explicitly. Document any loss of access to existing data or backups before changing a persisted format. Never silently reset or overwrite incompatible data.
+## Engineering discipline
 
-## Working discipline
+- Inspect Git status and existing diffs before editing; preserve user changes (staged, unstaged, untracked). Avoid reset, broad cleanup, unrelated formatting, and unsolicited commits. Review all changed and new files before finishing.
+- Keep edits scoped through real entry points, existing crate APIs, and typed errors, keeping router, SDK, and CLI aligned. Follow workspace lints and explicit fallible control flow. Document ownership, validity, lifetime, and cleanup at every new `unsafe` boundary.
+- Bound parsing, allocation, and work on untrusted inputs. Keep blocking I/O and heavy crypto off async executors where appropriate. Document lock order, cancellation, and persisted-vs-memory publication; surface ambiguous mutation outcomes and retry only when the contract permits.
+- Before security-sensitive edits, identify trust boundaries, wire/persisted contracts, failure paths, and regression cases; consult the relevant `kms-*` skill. Use synthetic fixtures only; keep production systems, credentials, and private signing keys outside agent work, and redact secret-bearing diagnostics.
 
-- Record Git status and inspect existing diffs before editing. Preserve user changes, including staged and untracked work. Avoid reset, broad cleanup, unrelated formatting and unsolicited commits. Review staged, unstaged and new files before returning.
-- Keep changes scoped. Follow the actual entry points and use existing crate APIs and typed errors. Keep SDK, router and CLI contracts aligned. Follow workspace lints and prefer explicit fallible control flow. Document ownership, validity, lifetime and cleanup requirements at each new unsafe boundary.
-- Bound parsing, allocation and work on untrusted inputs. Keep synchronous I/O and expensive crypto off async executors when appropriate. Explain lock order, cancellation and publication across persisted and in-memory state. Surface ambiguous mutation outcomes and retry only when the operation's contract permits it.
-- Before a security-sensitive edit, identify affected trust boundaries, persisted and wire contracts, failure behavior and regression cases. Use the relevant `kms-*` skills for the detailed review and use synthetic fixtures. Keep production systems, credentials, operational artifacts and private signing material outside agent work. Redact secret-bearing diagnostics and outputs.
+## Security and correctness invariants
 
-## Security and correctness
+Use the matching `kms-*` skill for detailed review procedures:
+- **Cryptography (`kms-crypto-review`):** established providers/wrappers, algorithm/preset restrictions, domain-separated derivation, nonce uniqueness, authenticated context, locked/zeroizing representations, explicit rejection of obsolete formats.
+- **Lifecycle (`kms-lifecycle-review`):** version/state eligibility, durable-coordinated transitions, approval/usage/cache publication, defined seal and destruction guarantees.
+- **Authorization (`kms-authorization-review`):** verified transport peer identity, peer-bound leases, canonical resource/collection authorization, deny precedence, action/resource-bound single-use step-up, distinct bootstrap/managed/offline trust boundaries.
+- **Persistence, audit & recovery (`kms-storage-recovery`):** consistent record auth/schema/epochs/state root across all table callers, canonical hash-chained audit with durable acknowledgements and failure/retry handling, operator-accessible verified restore for each backup mode, staged replacement and interruption testing.
+- **Platform (`kms-platform-hardening`):** handle-safe permissions, IPC peer/server verification, locked memory, confinement, TPM/service lifecycle, explicit failure when OS protections are unavailable.
 
-- **Cryptography.** Use established providers and existing wrappers. Preserve algorithm IDs, provider and preset restrictions, domain-separated derivation, nonce uniqueness requirements and authenticated context. Minimize secret copies and use the established locked or zeroizing representations where appropriate. Reject obsolete ciphertext, backup and sealing formats explicitly.
-- **Lifecycle.** Enforce operation eligibility against the relevant key version and state. Coordinate version transitions, material access, approval, usage and cache publication with durable state. Define what seal and destruction guarantee for in-flight operations, retained copies and backups.
-- **Access.** Derive identity from the verified transport peer, bind the lease to that identity and authorize canonical resources including collection entries. Preserve deny precedence and action/resource binding for single-use step-up. Treat bootstrap policy, managed policy and offline administration as distinct trust boundaries.
-- **Persistence.** Keep record authentication, schema, epochs and authenticated state-root updates consistent with the committed records. Account for direct table callers. Check failure and reopen behavior before publishing dependent cache state or claiming durability.
-- **Audit.** Preserve canonical encoding, ordering, chain validation, keyed verification where configured, and durable acknowledgements. Specify attempt, denial and outcome handling. Account for a committed mutation followed by an audit failure when deciding what the caller may see or retry.
-- **Recovery.** Show an operator-accessible restore path for each affected backup mode. Verify trusted manifests, required provider and escrow material, integrity, audit checkpoints, and restored lease and approval behavior. Validate staged recovery and interrupted replacement before claiming recoverability.
+## Verification and definition of done
 
-## Definition of done
+Select checks from `kms-verification` and current CI: run focused entry-point regressions first, then expand to callers, locked Cargo profiles, and formatting. Run privileged drills only with explicit authorization on disposable infrastructure. Base security, interoperability, recovery, and release claims on evidence matching the actual supported profile and platform.
 
-Run focused regression checks through the affected entry points and expand to relevant callers, Cargo profiles and platforms. For Rust changes, select applicable locked Cargo checks and formatting from `kms-verification` and current CI. Run privileged drills only with explicit authorization on disposable infrastructure. Inspect the complete diff and report affected behavior, security and compatibility impact, exact commands and observed results, and verification gaps. Base security, interoperability, recovery and release claims on evidence that covers the actual supported profile and platform.
+A task is done only when:
+- Complete diff is reviewed; behavior, security/compatibility impact, exact commands/results, and verification gaps are reported.
+- `engineering/checkpoints/current-state.md` (and active phase checkpoint, if any) records status (`VERIFIED`/`INCOMPLETE`/`BLOCKED`/`NOT RUN`), findings, decisions, and an unambiguous next action.
+- Local-only engineering records remain excluded via `.git/info/exclude` (verified via `git check-ignore -v`) and absent from tracked diffs and external outputs.

@@ -1,21 +1,22 @@
 ---
 name: kms-release-review
-description: Review release and supply-chain evidence for dependency or lockfile changes, CI gates, FIPS builds, packaging, SBOMs, or deployment readiness.
+description: Review dependency/lockfile changes, CI gates, FIPS builds, SBOMs, license notices, staging digests, and release handoff.
 ---
 
 # Review release evidence
 
 ## Context
 
-Read both Cargo lockfiles and deny configurations, relevant manifests, `.github/workflows/`, `scripts/pqc-audit-gates.sh`, release staging and deployment inputs, and `NOTICE`.
+Read both Cargo lockfiles and `deny.toml` files, manifests, `.github/workflows/`, `scripts/pqc-audit-gates.sh`, `deploy/`, and `NOTICE`.
 
 ## Workflow
 
-1. Trace changed dependencies by target, feature, source and license. Use locked resolution to establish the active provider and native dependency graph. Review the corresponding advisory, source and license checks.
-2. Trace changed-file detection through test jobs and the final gate. Verify feature and platform coverage, action pinning, token permissions, artifact trust and the behavior of failed or skipped prerequisites.
-3. Map staged executables, Windows companion DLLs and deployment assets to the built profiles, checksums, SBOM and offline signing handoff. Distinguish build self-tests from certification evidence.
-4. Run the applicable locked dependency, policy and provider checks and verify available staging evidence. For local dry runs, use synthetic inputs and disposable output and keep signing keys and publishing credentials outside the review.
+1. Trace changed dependencies by target, feature, source, and license with locked resolution; verify `cargo-deny`, `cargo-audit`, and positive FIPS/PQC tree gates (avoid `SIGPIPE` in shell checks).
+2. Trace path filters, classifier tests, action SHA pinning, job permissions, concurrency, artifact trust, and required-gate failure/skip behavior (including `zizmor`/`actionlint`/`shellcheck`).
+3. Verify SBOM generation uses valid pinned `cargo-cyclonedx` flags (`--describe binaries --target ... --target-in-filename --features ...`) per actual release binary/profile.
+4. Verify staging enforces exact membership (no missing, extra, duplicate, or hidden files), digests every staged regular file (binaries, Windows FIPS DLLs, deployment assets), bundles `NOTICE` plus full applicable dependency license texts, and re-digests PE files after Authenticode signing.
+5. Run applicable locked policy/provider checks and clean disposable dry runs with synthetic inputs; keep signing keys and publishing credentials outside CI and agent work.
 
-## Failure handling and deliverable
+## Deliverable
 
-Record uncovered artifacts, unavailable advisory or hosted CI evidence, and unsupported target or provider claims as release gaps. Return release blockers and the tested target/profile/artifact mapping with exact results and any evidence needed for approval.
+Report blockers, target/profile/artifact/SBOM mapping, exact checks/results, and missing hosted, certification, or offline-signing evidence.

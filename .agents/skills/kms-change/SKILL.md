@@ -1,21 +1,21 @@
 ---
 name: kms-change
-description: Implement a Rust KMS behavior change or cross-crate refactor through its real entry points. Use when a change must preserve caller contracts across the daemon, router, domain crates, SDK, or CLI.
+description: Implement a scoped Rust KMS behavior change or cross-crate refactor across daemon, router, domain crates, SDK, or CLI.
 ---
 
 # Implement a KMS change
 
 ## Context
 
-Read the root instructions and the affected manifests. Start from the actual entry points, their callers, shared types and the closest tests. Check both the SDK/CLI path and direct router calls when a request contract changes.
+Read `AGENTS.md`, `engineering/checkpoints/current-state.md`, affected manifests, and the real entry points with their callers and closest tests. Check `git status` and diffs for concurrent edits.
 
 ## Workflow
 
-1. Trace inputs, identity, domain calls, state writes and responses through the affected path. Locate equivalent operations and direct callers before choosing the change boundary.
-2. State the intended behavior, externally visible errors and acceptance cases. Identify contracts that require independent review and use the relevant domain skill.
-3. Implement the smallest coherent change across the affected layers. Keep shared rules with their current owner and update request construction and decoding together when contracts change.
-4. Exercise the normal entry point and the failure or compatibility case that motivated the change. Use `kms-verification` for the affected profiles and platform boundaries.
+1. Trace inputs, peer identity, domain calls, durable writes, and responses end to end across direct router, SDK, and CLI paths.
+2. State intended behavior, typed errors, lock/publication order, and regression cases; invoke relevant domain skills for security-sensitive boundaries.
+3. Make the smallest coherent edit across affected layers. Keep shared rules with their owning crate; if a contract breaks, update every producer, consumer, format, script, fixture, test, and doc together and reject obsolete inputs explicitly (no backward-compat paths or migrations).
+4. Test normal entry points plus the failure or rejection path that motivated the change, using `kms-verification` for applicable profiles.
 
 ## Failure handling and deliverable
 
-If a caller-visible or durable contract cannot be preserved, identify the migration or compatibility decision before proceeding. For an interrupted operation, verify the resulting state through the ordinary read or restart path before considering a retry. Report the changed entry points, the established behavior and verification results.
+After interrupted or ambiguous mutations, verify state through ordinary read or restart paths before retrying. Report changed entry points, contract/security impact, exact verification results, and update `engineering/checkpoints/current-state.md`.

@@ -1,21 +1,22 @@
 ---
 name: kms-storage-recovery
-description: Review storage changes and operator recovery paths. Use for record authentication, epochs or integrity roots, schema and transaction changes, backup modes, restore, savepoints, or initialization durability.
+description: Review redb storage, audit writer durability, backups, offline recovery journals, sealing providers, and restore verification.
 ---
 
-# Review storage and recovery
+# Review storage, audit, and recovery
 
 ## Context
 
-Read the affected `kms-store` schema, record AEAD, transaction and backup code. Find direct table callers. For recovery paths, include sealing providers and escrow, CLI restore, daemon startup, and audit checkpoint verification.
+Read affected `kms-store` schema, AEAD, transaction, snapshot, journal (`install.rs`), and backup modules; find direct table callers. Include `kms-audit` (`event.rs`, `writer.rs`, `verify.rs`), sealing providers, CLI restore, and daemon startup.
 
 ## Workflow
 
-1. List affected tables, writers and metadata. Trace record identity and authenticated fields, epoch and root accounting, commit order, and publication to memory. Check which structures influence security decisions.
-2. Map migration and reopen paths for existing data. Identify state at each durable boundary, including failed commits, interrupted writes and races between independent writers.
-3. For each affected backup mode, identify operator entry points, snapshot and manifest validation, signing-key pins, required escrow or recipient inputs, and separately retained audit material. Trace staging, verification, replacement and restored auth state.
-4. Run focused store and dependent-crate checks using disposable fixtures. Exercise reopen after failed and concurrent writes where applicable. For affected recovery modes, verify authenticated restore to a blank target and the relevant interruption and rejection paths.
+1. List affected tables, metadata, and writers. Verify record identity/AAD, epoch, authenticated state-root finalization, memory publication order, and whole-image freshness assumptions across reopen, savepoints, and restore.
+2. For `kms-audit`, verify canonical encoding, chain/HMAC validation, actor-ordered checkpoints, separation of committed vs candidate batch state across write errors and rotation, fail-closed sync uncertainty, directory namespace sync for new dirs/segments, and request-trace correlation.
+3. For current-contract format changes, follow no-backward-compatibility rules (single cutover, explicit rejection of obsolete formats, no fallback readers/migrations, preserve rejected artifacts, document data-access loss).
+4. For every affected backup mode, trace snapshot consistency (including Windows `LockFileEx`), size bounds, manifest signing key-version binding, audit checkpoint semantics, signing pins, recipient/escrow custody, staging, interrupted replacement (`install.rs` journal), and reset of restored auth/nonce state.
+5. Run focused store, audit, and CLI recovery tests with disposable fixtures covering failed/concurrent writes, rollback/sync faults, blank-target restore, resumed interrupted targets, and invalid input rejection.
 
-## Failure handling and deliverable
+## Deliverable
 
-When a durable step fails, determine what remains recoverable and preserve verified artifacts until the target is confirmed usable. Identify unavailable provider, audit or legacy-format fixtures as evidence gaps. Return affected records and backup modes, a failure-state matrix and observed checks.
+Report affected records/modes, failure-state matrix, audit/backup coordination gaps, observed results, and unverified hardware/power-loss gaps.

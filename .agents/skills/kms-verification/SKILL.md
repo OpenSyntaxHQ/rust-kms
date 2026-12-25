@@ -1,21 +1,21 @@
 ---
 name: kms-verification
-description: Select, execute and report Rust KMS validation for a specific change. Use for focused crate tests, dependent callers, Cargo features, MSRV, platform matrices, operational checks, or harness-only verification.
+description: Select, run, and report Rust KMS validation across unit, caller, feature/MSRV, platform, fuzz, and CI checks.
 ---
 
 # Verify a KMS change
 
 ## Context
 
-Use the diff, workspace and fuzz manifests, affected test modules, and current `.github/workflows/ci.yml`, `msrv-and-feature-matrix.yml` and relevant integration or security jobs.
+Check the diff, workspace and `fuzz/` manifests, affected tests, `.github/workflows/{ci,msrv-and-feature-matrix,integration-and-drills,security-audit}.yml`, and `.github/tests/`.
 
 ## Workflow
 
-1. Map each changed contract to an observable check and the correct layer. Include the caller that exercises the changed boundary and an applicable failure case. Verify harness-only changes with structural and CLI checks.
-2. For Rust changes, start with `cargo test -p <crate> --locked` and `cargo fmt --all -- --check` as applicable. Expand to `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings` and `cargo test --workspace --locked` when the impact warrants it.
-3. Use current CI to select exact native dependencies, MSRV, target and features. Distinguish Cargo defaults from named CI profiles and check configured FIPS, non-FIPS and TPM feature sets explicitly where relevant. For affected fuzz code, use the separate manifest, for example `cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`.
-4. Check side effects before running tools. Inspect exit codes and whether the intended tests ran, including filters, ignored tests, missing tool prerequisites and skipped CI jobs.
+1. Map each changed contract to observable tests at the right layer, covering real callers, boundary sizes (encrypt/decrypt/re-encrypt/paging), pre-dispatch vs unknown-outcome classification, and failure/reopen paths.
+2. Start focused (`cargo test -p <crate> --locked`, `cargo fmt --all -- --check`); expand to `cargo check --workspace --locked`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked` as warranted.
+3. Match CI profiles (default, `fips`, `tpm2`, combined `fips,tpm2`), exact MSRV, and fuzz manifest (`cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked`). **Isolate `target/` directories** (`--target-dir` or serial runs) when running multiple profiles to avoid shared CLI test-binary collisions. Include `python3 -B -m unittest discover -s .github/tests` and `bash -n scripts/*.sh` when CI or scripts change.
+4. Inspect exit codes, counts, filters, ignored tests, missing tools, and skipped jobs. Record concise redacted outputs in `engineering/evidence/` when worth keeping.
 
-## Failure handling and deliverable
+## Deliverable
 
-Separate test regressions from missing prerequisites. Resolve recoverable validation failures within scope and rerun the affected check. Report exact commands, targets, features, outcomes and gaps, and confirm that verification preserved existing Git changes.
+Separate regressions from missing prerequisites. Report exact commands, targets, features, exit codes, observed results, `VERIFIED`/`INCOMPLETE`/`BLOCKED`/`NOT RUN` labels, and confirm existing Git changes were preserved.

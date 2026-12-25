@@ -1,21 +1,22 @@
 ---
 name: kms-platform-hardening
-description: Review OS and deployment security behavior. Use for unsafe Rust or FFI, filesystem permissions, IPC peer credentials, locked memory, sandboxing, service lifecycle, TPM integration, or host confinement.
+description: Review unsafe/FFI code, OS permissions, IPC peer/server identity, locked memory, seccomp, systemd/AppArmor, and TPM integration.
 ---
 
 # Review platform hardening
 
 ## Context
 
-Read the affected `kms-os`, listener and sealing code, binary platform entry points, target features, `deploy/linux/` files and applicable CI jobs. Read operational script bodies before deciding which can run.
+Read affected `kms-os`, IPC/listener/sealing code, daemon/CLI platform entry points, target features, `deploy/linux/`, operational scripts, and relevant CI jobs before running anything.
 
 ## Workflow
 
-1. Identify compiled OS, architecture, kernel, provider and feature conditions. Identify the required permissions, service identity, filesystem ownership, inherited descriptors or handles, and error behavior when an OS guarantee is unavailable.
-2. Trace unsafe inputs and resource ownership through allocation, transfer, failure and drop. Verify permissions at creation and after replacement, and check privilege or impersonation cleanup on exits.
-3. Review compatibility with actual service policy, IPC endpoints, readiness, shutdown and device rules. Identify assumptions that compile checks cannot demonstrate.
-4. Run applicable platform unit or subprocess checks. Match TPM simulator settings to CI when simulation is in scope. Require target-host evidence for physical TPM, Windows DACL and service semantics, and Linux confinement claims.
+1. Identify compiled OS, architecture, kernel, provider, and feature gates; verify required ownership, permissions, inherited handles/fds, and explicit failure when protections are unavailable.
+2. Trace `unsafe`/FFI ownership, validity, lifetime, and cleanup on every exit path.
+3. **Windows:** verify protected DACLs (`SE_DACL_PROTECTED`) and owner SID on created files/dirs (including elevated contexts), handle-based verification without path-then-reopen TOCTOU, named-pipe identity handshake after message receipt, least-privilege client ACE rights (no server-instance creation), expected server identity check, and fatal handling of failed `RevertToSelf`.
+4. **Linux/Unix:** verify trusted parent boundaries for standalone sockets, architecture-specific seccomp scope (e.g. `x86_64`), AppArmor attachment, systemd unit/socket rules, readiness/shutdown, and TPM device/TCTI requirements.
+5. Run applicable unit/subprocess/simulator checks (matching CI `swtpm` adjacent-port setup). Require target-host evidence for physical TPM, Windows service/IPC semantics, ARM64, and installed confinement.
 
-## Failure handling and deliverable
+## Deliverable
 
-Stop affected operations if required OS protections cannot be obtained. Use `scripts/verify-linux-isolation.sh` only under the root instructions' disposable-host rule. Report changed platform behavior, resource ownership, actual checks and outstanding qualification by target.
+Run `scripts/verify-linux-isolation.sh` only with explicit authorization on disposable hosts. Report platform behavior, unsafe ownership, checks run, and target-specific qualification gaps.

@@ -1,21 +1,22 @@
 ---
 name: kms-authorization-review
-description: Review access decisions and audit sequencing for an affected KMS operation. Use for peer identity, lease or step-up changes, policy interpretation, collection visibility, or sensitive response release.
+description: Review KMS peer identity, lease binding, policy evaluation, step-up approvals, collection visibility, and audit-gated response release.
 ---
 
 # Review authorization
 
 ## Context
 
-Read the affected `kms-transport` listener and router paths, `kms-auth`, `kms-policy`, and the audit calls. Read the matching SDK and CLI paths when request or approval fields change.
+Read affected `kms-transport` listener/router handlers, `kms-auth`, `kms-policy`, audit event/call sites, and matching SDK/CLI request and approval forwarding.
 
 ## Workflow
 
-1. Identify the source of peer identity and principal binding on each applicable transport. Trace lease validation, expiry, revocation and peer binding before resource access.
-2. Map handler actions to canonical resources and conditions. Verify alias resolution, bootstrap versus managed policy, deny precedence and individual collection decisions.
-3. Trace approval verification, approver identity, expiry, replay state and single-use consumption when step-up is required. Follow the decision through side effects, audit acknowledgement and response release.
-4. Run focused auth, policy and transport regression checks as applicable. Cover allowed and denied requests, wrong peers, narrower rules on collections, stale or invalid approvals, and audit failure for affected sensitive responses.
+1. Trace verified peer identity and principal binding per transport. Verify lease validation, expiry, revocation (including abort vs uncertain commit recovery), and revalidation of persisted leases against current UID/SID/SPKI mappings.
+2. Map actions to canonical resources, aliases, and contexts. Verify bootstrap vs managed policy authority, deny precedence, and per-entry collection filtering.
+3. For multi-resource or conditional step-up operations, verify one policy snapshot, preflight checks before spending single-use proofs, atomic grouped proof consumption, replay protection, and verified approver/action attribution in durable audit records.
+4. Trace side effects, durable audit acknowledgement, and response release; check SDK/CLI proof forwarding parity.
+5. Run focused auth, policy, transport, and client tests covering allow/deny, wrong/changed peers, collection filtering, stale/replayed/partial approvals, preflight failure preserving proofs, and audit failure blocking sensitive responses.
 
-## Failure handling and deliverable
+## Deliverable
 
-If trust binding or policy evaluation fails, verify the response and audit behavior without relying on client-side gates. If a write can commit before audit fails, record the durable outcome and safe reconciliation path. Return the affected route/action/resource mapping with decision and test evidence.
+Report the route/action/resource matrix, trust-binding and commit/audit gaps (with safe reconciliation if commit precedes audit failure), and exact test evidence.

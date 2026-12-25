@@ -1,21 +1,22 @@
 ---
 name: kms-lifecycle-review
-description: Review managed key and version transitions, including generation, rotation, retirement, disabling, deletion, signing controls, usage tracking, caches, and seal-time access.
+description: Review KMS key versions, transitions, deletion cooldowns, usage tracking, signing limits, maintenance contention, and seal/unseal admission.
 ---
 
 # Review key lifecycle
 
 ## Context
 
-Read the affected `KeyManager` methods and tests in `crates/kms-keys`, the corresponding router handlers, store transaction helpers, and daemon maintenance or seal coordination if involved.
+Read affected `KeyManager` code/tests in `crates/kms-keys`, router handlers, store transactions, generation admission, and daemon startup/seal/maintenance paths.
 
 ## Workflow
 
-1. Build the affected state and operation table. Include active and historical versions, permitted operations, transition preconditions, usage cooldown, approval and deadlines where applicable.
-2. Trace alias-to-version resolution, material load and use. Identify the transaction or synchronization point that makes the state decision current.
-3. Trace the durable change, usage accounting and cache invalidation or publication. Check concurrent readers, competing rotations, repeated requests and in-flight operations during seal or destruction.
-4. Run affected `kms-keys` and transport checks. Exercise successful transitions, rejection of invalid operations, historical-version use and relevant concurrent ordering. Reopen the store when durability is part of the changed contract.
+1. Build the affected state/operation table covering active and historical versions, allowed operations, transition preconditions, approvals, cooldowns, and deadlines.
+2. Trace alias/UUID resolution, material load, lock ordering, and the synchronization point governing each state decision.
+3. Verify durable coordination for usage accounting (including durable recent-use cooldown safety, globally bounded pending entries, exact tuple-prefix scans), bounded purge/maintenance work, signing-budget scope, and in-flight/cache boundaries across seal, unseal, rotation, and destruction.
+4. For seal/unseal transitions, verify authoritative sealed-mode policy and that service admission waits for terminal durable audit acknowledgement.
+5. Run `kms-keys`, transport, and reopen tests covering valid/invalid transitions, historical versions, concurrent operations, cooldown durability, and aborted/failed transitions.
 
-## Failure handling and deliverable
+## Deliverable
 
-Identify the live and durable state after an aborted transition, failed audit or shutdown. If material persists through a snapshot, backup or in-flight owner, state the observed retention boundary. Return the state table, affected callers and evidence of eligibility, concurrency and failure behavior.
+Report the state/lock table, retention boundaries (including backups and client-held DEKs), ambiguous post-commit states, and observed evidence.

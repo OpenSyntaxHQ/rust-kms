@@ -1,21 +1,21 @@
 ---
 name: kms-crypto-review
-description: Review defensive integration of established cryptography in Rust KMS. Use for provider or algorithm routing, key generation and derivation, envelope or secret encoding, nonce ownership, or FIPS profile changes.
+description: Review KMS cryptographic integration, provider/FIPS routing, derivation, envelopes, nonces, and secret memory lifetime.
 ---
 
 # Review cryptographic integration
 
 ## Context
 
-Read the relevant `crates/kms-core` modules and feature declarations, `crates/kms-policy/src/pqc_preset.rs`, and affected key, seal, store, SDK or TLS callers. Consult `tests/kat/PROVENANCE.md` and `crates/kms-core/tests/kat_vectors.rs` for exactly what the fixtures exercise.
+Read relevant `crates/kms-core` modules and features, `crates/kms-policy/src/pqc_preset.rs`, affected key/seal/store/SDK/TLS callers, `tests/kat/PROVENANCE.md`, and `crates/kms-core/tests/kat_vectors.rs`.
 
 ## Workflow
 
-1. Identify the established provider, exact algorithm or suite revision, operation and supported feature profiles. Match core IDs and policy decisions to the actual call sites.
-2. Trace key derivation labels, ownership, randomness and nonce responsibility from creation through use and release. Follow secret copies through serialization, responses and error paths.
-3. Compare accepted and emitted versions, encodings and authenticated fields. Check domain separation, canonical context and rejection of malformed or unsupported inputs through the existing public API.
-4. Run applicable locked core and caller tests, including `cargo test -p kms-core --test kat_vectors --locked` when vector-covered behavior changes. Use pinned independent vectors for conformance claims and identify which stages round trips exercise. Confirm provider selection for affected FIPS and non-FIPS builds via `kms-verification`.
+1. Confirm established provider, algorithm/suite ID, operation, and compiled/runtime feature profile (default vs FIPS vs TPM2); match core IDs and policy presets to actual call sites.
+2. Trace key hierarchy, KDF labels, randomness, and nonce uniqueness from creation through use and release. Trace secret copies through serialization, responses, and errors — prefer direct bounded zeroizing writers over ordinary heap `Vec` staging.
+3. Verify versions, encodings, domain separation, canonical AAD/context, and explicit rejection of malformed or obsolete formats.
+4. Run applicable locked tests, including `cargo test -p kms-core --test kat_vectors --locked` (and `--no-default-features --features fips` when FIPS-affected). Distinguish component-only KATs from integrated provider/suite interoperability vectors.
 
-## Failure handling and deliverable
+## Deliverable
 
-Scope the review to secure implementation and standards conformance. If provider behavior or legacy compatibility cannot be established, record the missing evidence and withhold the compatibility claim. Report provider and profile, key and format impact, executed checks and gaps with source references.
+Report verified provider/profile coverage, secret-lifetime or encoding gaps, missing interoperability fixtures, and exact commands/results. Separate functional testing from formal certification claims.
