@@ -100,17 +100,18 @@ class ReleaseHandoffTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unreachable"):
             validate(wrong_graph)
 
-    def test_require_all_four_profiles_and_matching_binary_architecture(self):
+    def test_require_release_profiles_and_matching_binary_architecture(self):
         locked = {("aws-lc-fips-sys", "1.2.3"): {}}
         payload = release.bundle_files(locked)
-        self.assertEqual(len(payload), 48)
-        self.assertEqual(sum(name.endswith(".cdx.json") for name in payload), 8)
-        self.assertEqual(len(release.windows_files(locked)), 6)
+        self.assertEqual(len(payload), 39)
+        self.assertEqual(sum(name.endswith(".cdx.json") for name in payload), 6)
+        self.assertEqual(len(release.windows_files(locked)), 3)
         profile_headers = {
             "linux-x64": (b"\x7fELF\x02\x01\x01", 18, 62),
             "linux-arm64": (b"\x7fELF\x02\x01\x01", 18, 183),
             "windows-x64": (b"MZ", 68, 0x8664),
-            "windows-arm64": (b"MZ", 68, 0xaa64),
+            # Paused with the Windows ARM64 FIPS release profile.
+            # "windows-arm64": (b"MZ", 68, 0xaa64),
         }
         self.assertEqual(set(release.PROFILES), set(profile_headers))
         file = self.root / "binary"

@@ -23,7 +23,8 @@ PROFILES = {
     "linux-x64": ("x86_64-unknown-linux-gnu", ("fips", "tpm2")),
     "linux-arm64": ("aarch64-unknown-linux-gnu", ("fips", "tpm2")),
     "windows-x64": ("x86_64-pc-windows-msvc", ("fips",)),
-    "windows-arm64": ("aarch64-pc-windows-msvc", ("fips",)),
+    # Paused in the release workflow. See rust-kms#3.
+    # "windows-arm64": ("aarch64-pc-windows-msvc", ("fips",)),
 }
 DEPLOYMENT = {
     "apparmor/usr.local.bin.kms-daemon",

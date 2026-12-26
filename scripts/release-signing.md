@@ -2,7 +2,7 @@
 
 Use the exact unsigned handoff from the expected release workflow run. Extract
 `unsigned-release-handoff.tar` into an empty `unsigned` directory and retain a
-read-only copy throughout signing. The workflow also uploads four unsigned
+read-only copy throughout signing. The workflow also uploads unsigned
 target archives for rehearsal. Use the combined handoff below as the signing
 reference. Independently obtain the release source
 checkout at the expected commit, a trusted installed `kms-cli`, the release
@@ -35,14 +35,14 @@ signing. Keep all signing keys outside CI and agent environments.
 
 1. On the offline Windows verification host, copy the verified unsigned bundle
    to a separate `candidate` directory. Authenticode-sign the daemon, CLI, and
-   AWS-LC FIPS DLL in both Windows profile directories in place. Configure the host's normal Authenticode
+   AWS-LC FIPS DLL in each Windows profile directory in place. Configure the host's normal Authenticode
    trust policy in advance so it can validate the intended signing chain.
 2. Generate fresh SHA-384 digests for every payload file. The finalizer checks
    the unsigned reference, checks that only the intended PE files changed,
    and validates each PE signature against the independently supplied pin.
 3. Sign the new `SHA384SUMS` with the hardware-backed offline release KMS key. Its signature
    authenticates the Linux binaries, the signed Windows bytes, and the remaining
-   payload files across all four profiles. Verify the entire signed bundle with the intended
+   payload files across all active profiles. Verify the entire signed bundle with the intended
    Windows certificate pin and ML-DSA-65 release key.
 
 ```text

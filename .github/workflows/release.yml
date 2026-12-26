@@ -88,9 +88,10 @@ jobs:
           - profile: windows-x64
             runner: windows-2022
             target: x86_64-pc-windows-msvc
-          - profile: windows-arm64
-            runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
+          # Paused pending AWS-LC qualification. See rust-kms#3.
+          # - profile: windows-arm64
+          #   runner: windows-11-arm
+          #   target: aarch64-pc-windows-msvc
     permissions:
       contents: read
     defaults:
@@ -187,7 +188,7 @@ jobs:
           include-hidden-files: true
           if-no-files-found: error
           retention-days: 30
-      - name: Upload four unsigned target packages
+      - name: Upload unsigned target packages
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: unsigned-release-packages

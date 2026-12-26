@@ -227,7 +227,7 @@ jobs:
         run: ./scripts/pqc-audit-gates.sh --binary-only --require-binary --bin-dir "target/$TARGET/release"
 
   windows-build-and-test:
-    name: Windows / ${{ matrix.arch }} / ${{ matrix.profile }}
+    name: Windows / ${{ matrix.runner }} / ${{ matrix.profile }}
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ${{ matrix.runner }}
@@ -240,14 +240,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        arch: [x64, arm64]
+        runner: [windows-2022, windows-2025, windows-11-arm]
         profile: [default, fips]
+        # AWS-LC FIPS 4 fails its startup integrity check on Windows ARM64.
+        # https://github.com/aws/aws-lc-rs/issues/1394
+        exclude:
+          - runner: windows-11-arm
+            profile: fips
         include:
-          - arch: x64
-            runner: windows-2022
+          - runner: windows-2022
             target: x86_64-pc-windows-msvc
-          - arch: arm64
-            runner: windows-11-arm
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          - runner: windows-11-arm
             target: aarch64-pc-windows-msvc
     steps:
       - name: Checkout
@@ -262,7 +267,7 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: win-${{ matrix.arch }}-${{ matrix.profile }}
+          shared-key: ${{ matrix.runner }}-${{ matrix.profile }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
       - name: Native toolchain
