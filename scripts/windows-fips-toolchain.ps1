@@ -24,9 +24,13 @@ if ($Target -eq 'x86_64-pc-windows-msvc') {
     choco install nasm --version=3.2.0 --yes --no-progress
     "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
 } else {
-    if (!(Test-Path -LiteralPath "$llvm\clang-cl.exe" -PathType Leaf)) {
+    $clangCl = Join-Path $llvm 'clang-cl.exe'
+    if (!(Test-Path -LiteralPath $clangCl -PathType Leaf)) {
         throw "Missing clang-cl in $llvm"
     }
-    # The locked provider sets the ARM64 compiler; its FIPS build uses Ninja.
+    # The FIPS provider uses Ninja and cmake-rs also uses CC for assembly.
+    # Select ClangCL explicitly so Ninja does not pick MSVC cl.exe for ASM.
     "AWS_LC_FIPS_SYS_CMAKE_GENERATOR=Ninja" >> $env:GITHUB_ENV
+    "AWS_LC_FIPS_SYS_CC_aarch64_pc_windows_msvc=$clangCl" >> $env:GITHUB_ENV
+    "AWS_LC_FIPS_SYS_CXX_aarch64_pc_windows_msvc=$clangCl" >> $env:GITHUB_ENV
 }
