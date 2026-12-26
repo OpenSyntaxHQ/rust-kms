@@ -34,7 +34,7 @@ pub enum AuditError {
     #[error("audit writer channel closed (fail-closed)")]
     ChannelClosed,
 
-    #[error("audit writer is poisoned after durable sync failure (fail-closed)")]
+    #[error("audit writer is poisoned and requires verified reopen (fail-closed)")]
     Poisoned,
 
     #[error("audit directory `{0}` is already locked by another AuditWriter")]
@@ -75,6 +75,11 @@ impl Drop for AuditWriterInner {
 /// batches so concurrent callers share a single fsync while strictly preserving fail-closed
 /// durability and hash-chain ordering. Dropping the last clone closes the queue and joins the
 /// background writer thread so the directory lock is released synchronously.
+///
+/// On Unix, directory sync publishes new audit directory and segment names before
+/// acknowledgements. On Windows, new names are published with a same-volume
+/// write-through move and segment data is flushed through the opened file.
+/// Provision pre-existing directory names on local storage before use.
 #[derive(Clone)]
 pub struct AuditWriter {
     inner: Arc<AuditWriterInner>,
@@ -126,61 +131,15 @@ impl AuditWriter {
         daily_rotation: bool,
         raw_audit_hmac_key: Option<&[u8; 48]>,
     ) -> Result<Self, AuditError> {
-        let audit_hmac_key = raw_audit_hmac_key.map(|k| HmacSha384Key::new(k.as_slice()));
-        if std::fs::symlink_metadata(&dir).is_ok() {
-            kms_os::verify_private_dir_mode(&dir, 0o027).map_err(|e| {
-                AuditError::IntegrityViolation {
-                    file: dir.display().to_string(),
-                    seq: None,
-                    reason: format!("insecure audit directory: {e}"),
-                }
-            })?;
-        } else {
-            std::fs::create_dir_all(&dir)?;
-            kms_os::set_private_path_permissions(&dir, 0o750).map_err(|e| {
-                AuditError::IntegrityViolation {
-                    file: dir.display().to_string(),
-                    seq: None,
-                    reason: format!("failed to restrict audit directory: {e}"),
-                }
-            })?;
-            kms_os::verify_private_dir_mode(&dir, 0o027).map_err(|e| {
-                AuditError::IntegrityViolation {
-                    file: dir.display().to_string(),
-                    seq: None,
-                    reason: format!("insecure audit directory: {e}"),
-                }
-            })?;
-        }
-
-        let lock_file = acquire_exclusive_lock(&dir)?;
-        let (next_seq, prev_hash, segment_id, need_segment_open) =
-            load_resume_state(&dir, instance_uuid, raw_audit_hmac_key)?;
-        let current_utc_day = utc_day_string(SystemTime::now());
-        // Sized to absorb bursts from both local UDS (256) and PQ mTLS (256) listeners.
-        let (tx, mut rx) = mpsc::channel::<WriteReq>(1024);
-        let instance_uuid_str = instance_uuid.to_string();
-
-        let mut actor = WriterState {
+        let mut actor = WriterState::open(
             dir,
             instance_uuid,
-            instance_uuid_str,
-            max_segment_bytes: max_segment_bytes.max(1024),
+            max_segment_bytes,
             daily_rotation,
-            audit_hmac_key,
-            current_utc_day,
-            next_seq,
-            prev_hash,
-            segment_id,
-            current_size: 0,
-            file: None,
-            poisoned: false,
-            _lock_file: lock_file,
-        };
-        actor.open_segment_file()?;
-        if need_segment_open {
-            actor.emit_segment_open(segment_id)?;
-        }
+            raw_audit_hmac_key,
+        )?;
+        // Sized to absorb bursts from both local UDS (256) and PQ mTLS (256) listeners.
+        let (tx, mut rx) = mpsc::channel::<WriteReq>(1024);
 
         let handle = std::thread::Builder::new()
             .name("kms-audit-writer".to_string())
@@ -275,6 +234,16 @@ struct WriterState {
     file: Option<File>,
     poisoned: bool,
     _lock_file: File,
+    #[cfg(test)]
+    fault: Option<TestFault>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TestFault {
+    PartialWrite,
+    Sync,
+    Namespace,
 }
 
 fn utc_day_string(ts: SystemTime) -> String {
@@ -282,23 +251,88 @@ fn utc_day_string(ts: SystemTime) -> String {
     rfc.get(..10).unwrap_or("1970-01-01").to_string()
 }
 
-fn sync_dir(dir: &Path) -> Result<(), AuditError> {
+/// Prepares the same private directory used by the audit writer. Offline initialization
+/// calls this before resolving custody paths that must be outside the audit directory.
+pub fn prepare_audit_directory(dir: &Path) -> Result<(), AuditError> {
+    let _already_exists = create_audit_directories(dir)?;
+    kms_os::verify_private_dir_mode(dir, 0o027).map_err(|err| AuditError::IntegrityViolation {
+        file: dir.display().to_string(),
+        seq: None,
+        reason: format!("insecure audit directory: {err}"),
+    })?;
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Ok(d) = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(dir)
-        {
-            d.sync_all()?;
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = dir;
+    if _already_exists {
+        kms_os::offline::sync_dir(dir)?;
+        sync_directory_parent(dir)?;
     }
     Ok(())
+}
+
+fn namespace_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+#[cfg(unix)]
+fn sync_directory_parent(path: &Path) -> std::io::Result<()> {
+    if path.parent().is_some() {
+        kms_os::offline::sync_dir(namespace_parent(path))?;
+    }
+    Ok(())
+}
+
+// Returns true for an existing directory, whose containing directory may still need a
+// sync after an interrupted creation. A new directory is published before we descend.
+fn create_audit_directories(dir: &Path) -> std::io::Result<bool> {
+    match dir.symlink_metadata() {
+        Ok(metadata) if metadata.is_dir() => return Ok(true),
+        Ok(_) => {
+            return Err(std::io::Error::other(
+                "audit path must be a non-symlink directory",
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let parent = namespace_parent(dir);
+    let _parent_exists = create_audit_directories(parent)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+        if _parent_exists {
+            sync_directory_parent(parent)?;
+        }
+        std::fs::DirBuilder::new().mode(0o750).create(dir)?;
+        let created = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(dir)?;
+        // Preserve an inherited setgid bit and the audit readers' access under umask(0077).
+        let mode = 0o750 | (created.metadata()?.mode() & 0o2000);
+        created.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        created.sync_all()?;
+        kms_os::offline::sync_dir(parent)?;
+    }
+    #[cfg(windows)]
+    {
+        let staged = windows_staging_path(dir);
+        std::fs::create_dir(&staged)?;
+        let result = kms_os::set_private_path_permissions(&staged, 0o750)
+            .map_err(std::io::Error::other)
+            .and_then(|()| kms_os::offline::rename(&staged, dir, false));
+        if result.is_err() {
+            let _ = std::fs::remove_dir(staged);
+        }
+        result?;
+    }
+    Ok(false)
+}
+
+#[cfg(windows)]
+fn windows_staging_path(destination: &Path) -> PathBuf {
+    namespace_parent(destination).join(format!(".audit-pending-{}", Uuid::new_v4()))
 }
 
 fn acquire_exclusive_lock(dir: &Path) -> Result<File, AuditError> {
@@ -428,16 +462,59 @@ pub(crate) fn list_segments(dir: &Path) -> Result<Vec<(u64, PathBuf)>, AuditErro
 }
 
 impl WriterState {
+    #[cfg(test)]
+    fn take_fault(&mut self, fault: TestFault) -> bool {
+        if self.fault == Some(fault) {
+            self.fault = None;
+            return true;
+        }
+        false
+    }
+
+    fn open(
+        dir: PathBuf,
+        instance_uuid: Uuid,
+        max_segment_bytes: u64,
+        daily_rotation: bool,
+        raw_audit_hmac_key: Option<&[u8; 48]>,
+    ) -> Result<Self, AuditError> {
+        prepare_audit_directory(&dir)?;
+        let lock_file = acquire_exclusive_lock(&dir)?;
+        let (next_seq, prev_hash, segment_id, need_segment_open) =
+            load_resume_state(&dir, instance_uuid, raw_audit_hmac_key)?;
+        let mut actor = Self {
+            dir,
+            instance_uuid,
+            instance_uuid_str: instance_uuid.to_string(),
+            max_segment_bytes: max_segment_bytes.max(1024),
+            daily_rotation,
+            audit_hmac_key: raw_audit_hmac_key.map(|key| HmacSha384Key::new(key.as_slice())),
+            current_utc_day: utc_day_string(SystemTime::now()),
+            next_seq,
+            prev_hash,
+            segment_id,
+            current_size: 0,
+            file: None,
+            poisoned: false,
+            _lock_file: lock_file,
+            #[cfg(test)]
+            fault: None,
+        };
+        actor.open_segment_file()?;
+        if need_segment_open {
+            actor.emit_segment_open(segment_id)?;
+        }
+        Ok(actor)
+    }
+
     fn open_segment_file(&mut self) -> Result<(), AuditError> {
         let path = segment_path(&self.dir, self.segment_id);
-        let existed = std::fs::symlink_metadata(&path).is_ok();
-        let mut opts = OpenOptions::new();
-        opts.create(true).append(true);
         #[cfg(unix)]
         let file = {
             use std::os::unix::fs::OpenOptionsExt;
             use std::os::unix::io::AsRawFd;
-            opts.mode(0o640);
+            let mut opts = OpenOptions::new();
+            opts.create(true).append(true).mode(0o640);
             let f = kms_os::open_file_nofollow(&path, &mut opts)
                 .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
             // Explicitly override restrictive process `umask(0o077)` so `kms-audit` reader
@@ -448,12 +525,42 @@ impl WriterState {
             }
             f
         };
-        #[cfg(not(unix))]
-        let file = opts.open(&path)?;
+        #[cfg(windows)]
+        let file = {
+            use std::io::{Seek, SeekFrom};
+            match path.symlink_metadata() {
+                Ok(metadata) if metadata.is_file() => {}
+                Ok(_) => return Err(std::io::Error::other("invalid audit segment path").into()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    let staged = windows_staging_path(&path);
+                    let pending = File::create_new(&staged)?;
+                    let result = pending.sync_all();
+                    drop(pending);
+                    let result = result.and_then(|()| {
+                        // Same-volume write-through publication. The valid name is only
+                        // used after the staging file is flushed and the move succeeds.
+                        kms_os::offline::rename(&staged, &path, false)
+                    });
+                    if result.is_err() {
+                        let _ = std::fs::remove_file(staged);
+                    }
+                    result?;
+                }
+                Err(err) => return Err(err.into()),
+            }
+            let mut file = OpenOptions::new().write(true).open(&path)?;
+            file.seek(SeekFrom::End(0))?;
+            file
+        };
 
-        if !existed {
-            sync_dir(&self.dir)?;
+        #[cfg(test)]
+        if self.take_fault(TestFault::Namespace) {
+            return Err(std::io::Error::other("injected namespace failure").into());
         }
+        file.sync_all()?;
+        #[cfg(unix)]
+        // Repeat on reopen even when the name is already visible. A prior sync may have failed.
+        kms_os::offline::sync_dir(&self.dir)?;
         self.current_size = file.metadata()?.len();
         self.file = Some(file);
         Ok(())
@@ -547,16 +654,42 @@ impl WriterState {
         if buf.is_empty() {
             return Ok(());
         }
+        #[cfg(test)]
+        let fail_write = self.take_fault(TestFault::PartialWrite);
+        #[cfg(test)]
+        let fail_sync = self.take_fault(TestFault::Sync);
         let old_size = self.current_size;
         let f = self
             .file
             .as_mut()
             .ok_or_else(|| AuditError::Io(std::io::Error::other("audit file handle missing")))?;
-        if let Err(e) = f.write_all(buf) {
-            if f.set_len(old_size).is_err() || f.sync_data().is_err() {
+        #[cfg(not(test))]
+        let write = f.write_all(buf);
+        #[cfg(test)]
+        let write = if fail_write {
+            f.write_all(&buf[..buf.len() / 2])
+                .and_then(|()| Err(std::io::Error::other("injected partial write")))
+        } else {
+            f.write_all(buf)
+        };
+        if let Err(e) = write {
+            let rollback = f.set_len(old_size).and_then(|()| {
+                #[cfg(windows)]
+                {
+                    use std::io::{Seek, SeekFrom};
+                    f.seek(SeekFrom::Start(old_size))?;
+                }
+                f.sync_data()
+            });
+            if rollback.is_err() {
                 self.poisoned = true;
             }
             return Err(AuditError::Io(e));
+        }
+        #[cfg(test)]
+        if fail_sync {
+            self.poisoned = true;
+            return Err(std::io::Error::other("injected uncertain data sync").into());
         }
         if let Err(e) = f.sync_data() {
             self.poisoned = true;
@@ -619,6 +752,14 @@ impl WriterState {
     }
 
     fn append_batch(&mut self, batch: Vec<WriteReq>) {
+        self.append_batch_with_clock(batch, SystemTime::now);
+    }
+
+    fn append_batch_with_clock(
+        &mut self,
+        batch: Vec<WriteReq>,
+        mut now: impl FnMut() -> SystemTime,
+    ) {
         if batch.is_empty() {
             return;
         }
@@ -639,8 +780,9 @@ impl WriterState {
         let mut staged_prev = self.prev_hash;
         let mut staged_day = self.current_utc_day.clone();
 
-        for req in batch {
-            let now = SystemTime::now();
+        let mut requests = batch.into_iter();
+        while let Some(req) = requests.next() {
+            let now = now();
             if self.should_rotate(now, buf.len() as u64, &staged_day) {
                 if !buf.is_empty() {
                     let res = self.flush_chunk(
@@ -656,22 +798,23 @@ impl WriterState {
                                 let _ = reply.send(Ok(ok));
                             }
                         }
-                        Err(_) => {
-                            for (reply, _) in staged_waiters.drain(..) {
+                        Err(err) => {
+                            // The candidate tip belongs to the discarded chunk. End this
+                            // batch so the next one starts at the last committed tip.
+                            let msg = err.to_string();
+                            let replies = staged_waiters
+                                .into_iter()
+                                .map(|(reply, _)| reply)
+                                .chain(std::iter::once(req.reply))
+                                .chain(requests.map(|request| request.reply));
+                            for reply in replies {
                                 let _ = reply.send(Err(if self.poisoned {
                                     AuditError::Poisoned
                                 } else {
-                                    AuditError::Io(std::io::Error::other(
-                                        "audit batch write failed",
-                                    ))
+                                    AuditError::Io(std::io::Error::other(msg.clone()))
                                 }));
                             }
-                            let _ = req.reply.send(Err(if self.poisoned {
-                                AuditError::Poisoned
-                            } else {
-                                AuditError::Io(std::io::Error::other("audit batch write failed"))
-                            }));
-                            continue;
+                            return;
                         }
                     }
                 }
@@ -728,6 +871,257 @@ impl WriterState {
 mod tests {
     use super::*;
     use crate::verify_audit_dir_with_hmac_key;
+
+    use crate::verify_audit_dir_with_checkpoint_and_hmac_key;
+    use std::time::Duration;
+
+    type Ack = Result<(u64, String), AuditError>;
+
+    fn run_batch(
+        actor: &mut WriterState,
+        events: impl IntoIterator<Item = (SystemTime, String)>,
+    ) -> Result<Vec<Ack>, oneshot::error::TryRecvError> {
+        let mut times = Vec::new();
+        let mut requests = Vec::new();
+        let mut receivers = Vec::new();
+        for (time, resource) in events {
+            let (reply, receiver) = oneshot::channel();
+            times.push(time);
+            receivers.push(receiver);
+            requests.push(WriteReq {
+                event: AuditEventInput {
+                    trace_id: Uuid::new_v4().to_string(),
+                    user: SERVER_AUDIT_PRINCIPAL.into(),
+                    peer: "internal:daemon".into(),
+                    action: "kms:Test".into(),
+                    resource,
+                    key_uuid: None,
+                    key_version: None,
+                    alg_id: None,
+                    outcome: "ALLOW".into(),
+                    error_code: None,
+                    policy_warning: None,
+                },
+                reply,
+            });
+        }
+        let mut times = times.into_iter();
+        actor.append_batch_with_clock(requests, || times.next().unwrap_or(UNIX_EPOCH));
+        receivers
+            .iter_mut()
+            .map(oneshot::Receiver::try_recv)
+            .collect()
+    }
+
+    fn verify_ack(
+        dir: &Path,
+        instance: Uuid,
+        key: &[u8; 48],
+        (sequence, hash): &(u64, String),
+    ) -> Result<(), AuditError> {
+        verify_audit_dir_with_checkpoint_and_hmac_key(dir, instance, *sequence, hash, key)?;
+        Ok(())
+    }
+
+    #[test]
+    fn failed_pre_rotation_write_rejects_candidates_for_size_and_daily_rotation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for daily in [false, true] {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path().join("parent/audit");
+            let instance = Uuid::new_v4();
+            let key = [0x42; 48];
+            let size = if daily { 1 << 20 } else { 2048 };
+            let open = || WriterState::open(dir.clone(), instance, size, daily, Some(&key));
+            let mut actor = open()?;
+            let first_day = UNIX_EPOCH + Duration::from_secs(86_400);
+            let second_day = first_day + Duration::from_secs(86_400);
+            let first = run_batch(&mut actor, [(first_day, "committed".into())])?.remove(0)?;
+            actor.fault = Some(TestFault::PartialWrite);
+
+            let discarded = if daily {
+                "candidate".into()
+            } else {
+                "x".repeat(2048)
+            };
+            let boundary = if daily { second_day } else { first_day };
+            let acks = run_batch(
+                &mut actor,
+                [
+                    (first_day, discarded),
+                    (boundary, "rotation trigger".into()),
+                    (first_day, "last in failed batch".into()),
+                ],
+            )?;
+            assert!(acks.iter().all(|ack| matches!(ack, Err(AuditError::Io(_)))));
+            assert!(!actor.poisoned);
+            assert_eq!(actor.segment_id, 1);
+            assert_eq!(actor.next_seq, first.0 + 1);
+
+            let second = run_batch(&mut actor, [(first_day, "next batch".into())])?.remove(0)?;
+            assert_eq!(second.0, first.0 + 1);
+            let size_trigger = if daily {
+                None
+            } else {
+                Some(run_batch(&mut actor, [(first_day, "y".repeat(2048))])?.remove(0)?)
+            };
+            let rotated =
+                run_batch(&mut actor, [(boundary, "after rotation".into())])?.remove(0)?;
+            assert_eq!(actor.segment_id, 2);
+            drop(actor);
+
+            let mut actor = open()?;
+            let resumed =
+                run_batch(&mut actor, [(SystemTime::now(), "reopened".into())])?.remove(0)?;
+            drop(actor);
+            for ack in [first, second, rotated, resumed.clone()]
+                .into_iter()
+                .chain(size_trigger)
+            {
+                verify_ack(&dir, instance, &key, &ack)?;
+            }
+            let tip = verify_audit_dir_with_hmac_key(&dir, instance, Some(&resumed.1), &key)?;
+            assert_eq!(tip.tip_seq, resumed.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn indeterminate_sync_and_namespace_failures_require_verified_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for fault in [TestFault::Sync, TestFault::Namespace] {
+            let tmp = tempfile::tempdir()?;
+            let dir = tmp.path().join("audit");
+            let instance = Uuid::new_v4();
+            let key = [0x42; 48];
+            let open = || WriterState::open(dir.clone(), instance, 1024, false, Some(&key));
+            let mut actor = open()?;
+            let now = SystemTime::now();
+            let uncertain_sync = fault == TestFault::Sync;
+            let initial_resource = if uncertain_sync {
+                "committed".into()
+            } else {
+                "x".repeat(2048)
+            };
+            let committed = run_batch(&mut actor, [(now, initial_resource)])?.remove(0)?;
+            actor.fault = Some(fault);
+            let pending_resource = if uncertain_sync {
+                "x".repeat(2048)
+            } else {
+                "failed rotation".into()
+            };
+            let replies = run_batch(
+                &mut actor,
+                [(now, pending_resource), (now, "same batch".into())],
+            )?;
+            if uncertain_sync {
+                assert!(matches!(replies[0], Err(AuditError::Poisoned)));
+            } else {
+                assert!(matches!(replies[0], Err(AuditError::Io(_))));
+            }
+            assert!(matches!(replies[1], Err(AuditError::Poisoned)));
+            assert!(matches!(
+                run_batch(&mut actor, [(now, "later batch".into())])?.remove(0),
+                Err(AuditError::Poisoned)
+            ));
+            drop(actor);
+
+            let mut actor = open()?;
+            let next = run_batch(&mut actor, [(now, "reopened".into())])?.remove(0)?;
+            drop(actor);
+            verify_ack(&dir, instance, &key, &committed)?;
+            verify_ack(&dir, instance, &key, &next)?;
+            // The synthetic sync error leaves a whole, unacknowledged record that
+            // is visible on reopen. A real failed sync may instead lose those bytes.
+            let visible_unacknowledged = u64::from(uncertain_sync);
+            assert_eq!(next.0, committed.0 + 3 + visible_unacknowledged);
+            let tip = verify_audit_dir_with_hmac_key(&dir, instance, Some(&next.1), &key)?;
+            assert_eq!(tip.segment_count, 2);
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn directory_open_failure_prevents_publication_on_retry() -> Result<(), AuditError> {
+        let tmp = tempfile::tempdir()?;
+        let real = tmp.path().join("real");
+        std::fs::create_dir(&real)?;
+        prepare_audit_directory(&real.join("audit"))?;
+        let symlink = tmp.path().join("redirected");
+        std::os::unix::fs::symlink(real, &symlink)?;
+        let dir = symlink.join("audit");
+        let open = || AuditWriter::open(dir.clone(), Uuid::new_v4(), 1024);
+        assert!(matches!(open(), Err(AuditError::Io(_))));
+        assert!(dir.is_dir());
+        assert!(matches!(open(), Err(AuditError::Io(_))));
+        assert!(!segment_path(&dir, 1).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn process_exit_after_acknowledgement_reopens_verified_chain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        const CASE: &str = "KMS_TEST_AUDIT_PROCESS_REOPEN";
+        let instance = Uuid::from_u128(1);
+        let key = [0x42; 48];
+        let open = |dir| AuditWriter::open_with_hmac_key(dir, instance, 2048, &key);
+        if let Some(dir) = std::env::var_os(CASE) {
+            let writer = open(PathBuf::from(dir))?;
+            let first = writer
+                .append_server("kms:Test", &"x".repeat(2048), "ALLOW", None)
+                .await?;
+            let rotated = writer
+                .append_server("kms:Test", "rotation", "ALLOW", None)
+                .await?;
+            println!(
+                "audit acknowledgements: {}",
+                serde_json::to_string(&[first, rotated])?
+            );
+            std::io::stdout().flush()?;
+            // Exit with the writer alive so the test does not rely on its Drop implementation.
+            std::process::exit(0);
+        }
+
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path().join("audit");
+        let child = std::process::Command::new(std::env::current_exe()?)
+            .args([
+                "writer::tests::process_exit_after_acknowledgement_reopens_verified_chain",
+                "--exact",
+                "--nocapture",
+            ])
+            .env(CASE, &dir)
+            .output()?;
+        assert!(
+            child.status.success(),
+            "audit fixture process failed: {}",
+            child.status
+        );
+        let stdout = String::from_utf8(child.stdout)?;
+        let receipts = stdout
+            .lines()
+            .find_map(|line| {
+                line.split_once("audit acknowledgements: ")
+                    .map(|(_, data)| data)
+            })
+            .ok_or("audit fixture did not report its acknowledgements")?;
+        let [first, rotated]: [(u64, String); 2] = serde_json::from_str(receipts)?;
+
+        let writer = open(dir.clone())?;
+        let reopened = writer
+            .append_server("kms:Test", "reopened", "ALLOW", None)
+            .await?;
+        drop(writer);
+        for ack in [&first, &rotated, &reopened] {
+            verify_ack(&dir, instance, &key, ack)?;
+        }
+        assert_eq!(rotated.0, first.0 + 3);
+        assert_eq!(reopened.0, rotated.0 + 1);
+        let tip = verify_audit_dir_with_hmac_key(&dir, instance, Some(&reopened.1), &key)?;
+        assert_eq!(tip.segment_count, 2);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn final_owner_drains_queue_and_releases_audit_lock()

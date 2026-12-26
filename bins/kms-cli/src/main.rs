@@ -1071,13 +1071,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let audit_hmac_key = load_audit_hmac_key(audit_hmac_key_file.as_deref())?;
             let lock = recovery::lock_target(&data_dir)?;
             lock.require_clean()?;
-            match std::fs::symlink_metadata(&audit_dir) {
-                Ok(_) => verify_private_dir_mode(&audit_dir, 0o027)?,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    ensure_non_symlink_dir(&audit_dir, 0o750)?
-                }
-                Err(e) => return Err(e.into()),
-            }
+            kms_audit::prepare_audit_directory(&audit_dir)?;
 
             let shares_output =
                 recovery::shares_output_path(&shares_output_file, lock.dir(), &audit_dir)?;

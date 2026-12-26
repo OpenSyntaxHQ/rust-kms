@@ -12,7 +12,7 @@ pub use verify::{
     AuditTip, verify_audit_dir, verify_audit_dir_with_checkpoint,
     verify_audit_dir_with_checkpoint_and_hmac_key, verify_audit_dir_with_hmac_key,
 };
-pub use writer::{AuditError, AuditWriter, DEFAULT_SEGMENT_MAX_BYTES};
+pub use writer::{AuditError, AuditWriter, DEFAULT_SEGMENT_MAX_BYTES, prepare_audit_directory};
 
 #[cfg(test)]
 mod tests {

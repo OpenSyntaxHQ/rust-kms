@@ -35,6 +35,7 @@ profile rust-kms /usr/local/bin/kms-daemon flags=(enforce,attach_disconnected) {
   owner /var/lib/rust-kms/.schema-probe-????????-????-4???-????-????????????/state.redb rwk,
 
   # Fail-closed SHA-384 hash-chained audit logs (2750 dir, 0640 segments, flock lockfile)
+  /var/log/ r,  # Audit directory namespace sync on open
   /var/log/rust-kms/ r,
   /var/log/rust-kms/* rwk,
 
