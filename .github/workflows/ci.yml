@@ -102,11 +102,11 @@ jobs:
           cargo check --manifest-path fuzz/Cargo.toml --all-targets --locked
 
   linux-build-and-test:
-    name: Linux / ${{ matrix.profile }}
+    name: Linux / ${{ matrix.arch }} / ${{ matrix.profile }}
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: ubuntu-26.04
-    timeout-minutes: 40
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
     permissions:
       contents: read
     defaults:
@@ -115,7 +115,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [x64, arm64]
+        profile: [default, fips]
         include:
+          - arch: x64
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+          - arch: arm64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
           - profile: default
             features: "kms-daemon/tpm2,kms-cli/tpm2"
             seal_features: "tpm2"
@@ -138,7 +146,7 @@ jobs:
       - name: Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: linux-${{ matrix.profile }}
+          shared-key: linux-${{ matrix.arch }}-${{ matrix.profile }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
       - name: Dependencies
@@ -149,16 +157,24 @@ jobs:
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev swtpm swtpm-tools ${APT_EXTRA:+"$APT_EXTRA"}
       - name: Build and test
         env:
+          TARGET: ${{ matrix.target }}
+          PROFILE: ${{ matrix.profile }}
           FEATURES: ${{ matrix.features }}
           SELF_TEST_FLAG: ${{ matrix.self_test_flag }}
         run: |
           set -euo pipefail
-          cargo test --workspace --locked --features "$FEATURES"
-          cargo build --release --locked -p kms-daemon -p kms-cli --features "$FEATURES"
-          ./target/release/kms-daemon "$SELF_TEST_FLAG"
-          ./target/release/kms-cli info
+          rustc -vV | grep -Fx "host: $TARGET"
+          if [[ "$PROFILE" == default ]]; then
+            cargo build --locked --target "$TARGET" -p kms-daemon -p kms-cli
+            cargo test --workspace --locked --target "$TARGET"
+          fi
+          cargo test --workspace --locked --target "$TARGET" --features "$FEATURES"
+          cargo build --release --locked --target "$TARGET" -p kms-daemon -p kms-cli --features "$FEATURES"
+          "./target/$TARGET/release/kms-daemon" "$SELF_TEST_FLAG"
+          "./target/$TARGET/release/kms-cli" info
       - name: TPM tests
         env:
+          TARGET: ${{ matrix.target }}
           SEAL_FEATURES: ${{ matrix.seal_features }}
         run: |
           set -euo pipefail
@@ -204,16 +220,18 @@ jobs:
           fi
           # Run ONLY swtpm_* ignored tests (exclude live_tpm_smoke which expects /dev/tpmrm0).
           KMS_TPM_TCTI="swtpm:host=127.0.0.1,port=${TPM_PORT}" \
-            cargo test -p kms-seal --features "$SEAL_FEATURES" --locked -- --ignored swtpm_ --test-threads=1
+            cargo test -p kms-seal --target "$TARGET" --features "$SEAL_FEATURES" --locked -- --ignored swtpm_ --test-threads=1
       - name: Scan binaries
-        run: ./scripts/pqc-audit-gates.sh --binary-only --require-binary
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ./scripts/pqc-audit-gates.sh --binary-only --require-binary --bin-dir "target/$TARGET/release"
 
   windows-build-and-test:
-    name: Windows / ${{ matrix.profile }}
+    name: Windows / ${{ matrix.arch }} / ${{ matrix.profile }}
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    runs-on: windows-2022
-    timeout-minutes: 50
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
     permissions:
       contents: read
     defaults:
@@ -222,7 +240,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        arch: [x64, arm64]
         profile: [default, fips]
+        include:
+          - arch: x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -232,38 +258,38 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
       - name: Cargo cache
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: win-${{ matrix.profile }}
+          shared-key: win-${{ matrix.arch }}-${{ matrix.profile }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
           cache-on-failure: false
-      - name: FIPS tools
-        if: matrix.profile == 'fips'
-        run: ./scripts/windows-fips-toolchain.ps1
+      - name: Native toolchain
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ./scripts/windows-fips-toolchain.ps1 -Target $env:TARGET
       - name: Build, test and scan
         env:
           PROFILE: ${{ matrix.profile }}
+          TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
-          $targetDir = "target\x86_64-pc-windows-msvc\release"
+          $PSNativeCommandUseErrorActionPreference = $true
+          $targetDir = "target\$env:TARGET\release"
           if ($env:PROFILE -eq "fips") {
-            cargo test --workspace --locked --target x86_64-pc-windows-msvc --features "kms-daemon/fips,kms-cli/fips"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $features = "kms-daemon/fips,kms-cli/fips"
+            # The locked FIPS provider requires a Release native build on Windows ARM64.
+            cargo test --release --workspace --locked --target $env:TARGET --features $features
             $stage = Join-Path $env:RUNNER_TEMP "fips-stage"
-            ./scripts/windows-fips-runtime.ps1 -Stage $stage
+            ./scripts/windows-fips-runtime.ps1 -Stage $stage -Target $env:TARGET -Features $features
             $scanFiles = Get-ChildItem -Path $stage -File | Where-Object { $_.Extension -in ".exe", ".dll" }
           } else {
-            cargo test --workspace --locked --target x86_64-pc-windows-msvc --features "kms-daemon/prebuilt-nasm"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            cargo build --release --locked --target x86_64-pc-windows-msvc -p kms-daemon -p kms-cli --features "kms-daemon/prebuilt-nasm"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            cargo test --workspace --locked --target $env:TARGET
+            cargo build --release --locked --target $env:TARGET -p kms-daemon -p kms-cli
             & "$targetDir\kms-daemon.exe" --self-test
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             & "$targetDir\kms-cli.exe" info
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $scanFiles = @("$targetDir\kms-daemon.exe", "$targetDir\kms-cli.exe")
+            $scanFiles = Get-ChildItem -LiteralPath "$targetDir\kms-daemon.exe", "$targetDir\kms-cli.exe"
           }
           # Gate 5 (Windows): scan ASCII and UTF-16LE bytes for embedded static OpenSSL < 3.5.
           $pat = 'OpenSSL ([0-2]|3\.[0-4])\.'

@@ -3,8 +3,7 @@ name: Release
 # Security invariants (HCSEC-2026-64):
 # - ZERO signing keys or secrets in CI.
 # - ZERO build caches (clean-room builds from pinned Cargo.lock).
-# - Uploads UNSIGNED staging bundles, CycloneDX SBOM, and SHA384SUMS for manual
-#   offline verification and hardware-backed signing away from CI and AI tools.
+# - Uploads a verified unsigned handoff for offline verification and signing.
 
 on:
   push:
@@ -24,10 +23,18 @@ env:
   CARGO_NET_RETRY: "10"
 
 jobs:
-  build-linux-x86_64-fips:
-    name: Linux FIPS
-    runs-on: ubuntu-26.04
-    timeout-minutes: 40
+  build-linux:
+    name: Linux / ${{ matrix.profile }} / FIPS + TPM2
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: linux-x64
+            runner: ubuntu-26.04
+          - profile: linux-arm64
+            runner: ubuntu-26.04-arm
     permissions:
       contents: read
     defaults:
@@ -47,27 +54,43 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev golang-go ninja-build libtss2-dev
       - name: Build and verify
+        env:
+          PROFILE: ${{ matrix.profile }}
         run: |
           set -euo pipefail
-          cargo build --release --locked -p kms-daemon -p kms-cli --features "kms-daemon/fips,kms-cli/fips,kms-daemon/tpm2,kms-cli/tpm2"
-          ./target/release/kms-daemon --fips-self-test
-          ./target/release/kms-cli info
-          ./scripts/pqc-audit-gates.sh --binary-only --require-binary
-          mkdir -p stage-linux
-          cp target/release/kms-daemon target/release/kms-cli stage-linux/
-          cp -r deploy/linux stage-linux/deploy-linux
-          (cd stage-linux && sha384sum kms-daemon kms-cli > SHA384SUMS-linux.txt)
-      - name: Upload artifacts
+          target="$(python3 -B scripts/release_handoff.py profile "$PROFILE" target)"
+          features="$(python3 -B scripts/release_handoff.py profile "$PROFILE" features)"
+          rustc -vV | grep -Fx "host: $target"
+          cargo build --release --locked --target "$target" -p kms-daemon -p kms-cli --features "$features"
+          bin_dir="target/$target/release"
+          ./scripts/pqc-audit-gates.sh --binary-only --require-binary --bin-dir "$bin_dir"
+          mkdir stage-linux
+          cp "$bin_dir/kms-daemon" "$bin_dir/kms-cli" stage-linux/
+          python3 -B scripts/release_handoff.py smoke "$PROFILE" stage-linux
+          python3 -B scripts/release_handoff.py build-inputs "$PROFILE" stage-linux
+      - name: Upload Linux build inputs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: unsigned-linux-x86_64-fips
+          name: build-inputs-${{ matrix.profile }}
           path: stage-linux/
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 30
 
-  build-windows-x86_64-fips:
-    name: Windows FIPS
-    runs-on: windows-2022
-    timeout-minutes: 55
+  build-windows:
+    name: Windows / ${{ matrix.profile }} / FIPS
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 65
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - profile: windows-x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+          - profile: windows-arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
     permissions:
       contents: read
     defaults:
@@ -82,39 +105,48 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
-          targets: x86_64-pc-windows-msvc
+          targets: ${{ matrix.target }}
       - name: FIPS tools
-        run: ./scripts/windows-fips-toolchain.ps1
+        env:
+          TARGET: ${{ matrix.target }}
+        run: ./scripts/windows-fips-toolchain.ps1 -Target $env:TARGET
       - name: Build and verify
+        env:
+          PROFILE: ${{ matrix.profile }}
+          TARGET: ${{ matrix.target }}
         run: |
           $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
           $stage = "stage-windows"
-          ./scripts/windows-fips-runtime.ps1 -Stage $stage
+          $target = python -B scripts/release_handoff.py profile $env:PROFILE target
+          if ($target -ne $env:TARGET) { throw "Release profile target mismatch" }
+          $features = python -B scripts/release_handoff.py profile $env:PROFILE features
+          ./scripts/windows-fips-runtime.ps1 -Stage $stage -Target $target -Features $features
           $pat = 'OpenSSL ([0-2]|3\.[0-4])\.'
-          $lines = @()
-          foreach ($f in Get-ChildItem -Path $stage -File | Where-Object { $_.Extension -in ".exe", ".dll" }) {
+          foreach ($f in Get-ChildItem -LiteralPath $stage -File -Force) {
             $bytes = [System.IO.File]::ReadAllBytes($f.FullName)
             $ascii = [System.Text.Encoding]::ASCII.GetString($bytes)
             $utf16 = [System.Text.Encoding]::Unicode.GetString($bytes)
             if ([regex]::IsMatch($ascii, $pat) -or [regex]::IsMatch($utf16, $pat)) {
               throw "FAIL: Static OpenSSL < 3.5 detected in $($f.Name)"
             }
-            $h = (Get-FileHash -Algorithm SHA384 $f.FullName).Hash.ToLowerInvariant()
-            $lines += "$h  $($f.Name)"
           }
-          $lines | Out-File -Encoding ascii "$stage\SHA384SUMS-windows.txt"
-      - name: Upload artifacts
+          python -B scripts/release_handoff.py smoke $env:PROFILE $stage
+          python -B scripts/release_handoff.py build-inputs $env:PROFILE $stage
+      - name: Upload Windows build inputs
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: unsigned-windows-x86_64-fips
+          name: build-inputs-${{ matrix.profile }}
           path: stage-windows/
+          include-hidden-files: true
+          if-no-files-found: error
           retention-days: 30
 
   sbom-and-handoff:
     name: Signing handoff
-    needs: [build-linux-x86_64-fips, build-windows-x86_64-fips]
+    needs: [build-linux, build-windows]
     runs-on: ubuntu-26.04
-    timeout-minutes: 20
+    timeout-minutes: 35
     permissions:
       contents: read
     defaults:
@@ -129,36 +161,36 @@ jobs:
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
           toolchain: "1.100.1"
-      - name: Download artifacts
+          components: rust-docs
+      - name: Download build inputs
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           path: artifacts
-      - name: Prepare SBOM and checklist
+      - name: Stage and verify the unsigned bundle
         run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-jsonschema
+          /usr/bin/python3 -B -m unittest discover -s .github/tests -p test_release_handoff.py
           cargo install --locked cargo-cyclonedx@0.5.10
-          mkdir -p handoff
-          cargo cyclonedx --format json --all-features=false --output-prefix sbom
-          find . -maxdepth 4 -name 'sbom*.json' -exec cp {} handoff/ \;
-          {
-            echo "# Offline Release Signing Handoff"
-            echo ""
-            echo "- Ref: \`${GITHUB_REF}\`"
-            echo "- Commit: \`${GITHUB_SHA}\`"
-            echo "- Rustc: \`$(rustc --version)\`"
-            echo "- Cargo.lock SHA-384: \`$(sha384sum Cargo.lock | awk '{print $1}')\`"
-            echo "- fuzz/Cargo.lock SHA-384: \`$(sha384sum fuzz/Cargo.lock | awk '{print $1}')\`"
-            echo ""
-            echo "## Required Offline Steps"
-            echo "1. Independently verify \`SHA384SUMS-linux.txt\` and \`SHA384SUMS-windows.txt\`."
-            echo "2. Verify CMVP #5595 / #5596 Security Policy alignment before releasing FIPS builds."
-            echo "3. Sign Linux binaries with hardware-backed offline \`ML-DSA-65\` key (\`kms-cli sign-artifact\`)."
-            echo "4. Authenticode-sign \`kms-daemon.exe\`, \`kms-cli.exe\`, and ALL \`aws_lc_fips_*.dll\` files offline."
-            echo "5. Keep signing keys isolated from CI runners and AI tools (\`HCSEC-2026-64\`)."
-          } > handoff/HANDOFF.md
-      - name: Upload artifacts
+          /usr/bin/python3 -B scripts/release_handoff.py fetch-schemas schemas
+          /usr/bin/python3 -B scripts/release_handoff.py prepare unsigned --schemas schemas \
+            --artifacts artifacts --commit "$GITHUB_SHA" --ref "$GITHUB_REF"
+          /usr/bin/python3 -B scripts/release_handoff.py package-unsigned unsigned --schemas schemas \
+            --commit "$GITHUB_SHA" --output unsigned-packages
+          tar -cf unsigned-release-handoff.tar -C unsigned .
+      - name: Upload verified unsigned handoff
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: release-sbom-and-handoff
-          path: handoff/
+          name: unsigned-release-handoff
+          path: unsigned-release-handoff.tar
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload four unsigned target packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: unsigned-release-packages
+          path: unsigned-packages/
+          if-no-files-found: error
           retention-days: 30

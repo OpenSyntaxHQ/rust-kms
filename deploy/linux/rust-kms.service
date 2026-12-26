@@ -62,7 +62,7 @@ LockPersonality=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 RestrictNamespaces=yes
-# Defense-in-depth syscall allowlist complementary to in-process x86_64 seccomp-bpf (covers aarch64 too).
+# Defense-in-depth syscall allowlist complementary to in-process seccomp-bpf on x86_64 and ARM64.
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 

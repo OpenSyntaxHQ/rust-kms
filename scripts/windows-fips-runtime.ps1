@@ -1,11 +1,14 @@
-param([Parameter(Mandatory)][string]$Stage)
+param(
+    [Parameter(Mandatory)][string]$Stage,
+    [Parameter(Mandatory)][string]$Target,
+    [Parameter(Mandatory)][string]$Features
+)
 
 $ErrorActionPreference = 'Stop'
-$target = 'x86_64-pc-windows-msvc'
 # Use the actual link instructions for this build, including cached builds.
 # Cargo's private build directory layout can change across toolchains.
-$providers = @(cargo build --release --locked --target $target -p kms-daemon -p kms-cli `
-    --features 'kms-daemon/fips,kms-cli/fips' --message-format=json-render-diagnostics |
+$providers = @(cargo build --release --locked --target $Target -p kms-daemon -p kms-cli `
+    --features $Features --message-format=json-render-diagnostics |
     ForEach-Object { ConvertFrom-Json -InputObject $_ } |
     Where-Object { $_.reason -eq 'build-script-executed' -and $_.package_id -match '#aws-lc-fips-sys@' })
 if ($LASTEXITCODE -ne 0) { throw "Windows FIPS build failed ($LASTEXITCODE)" }
@@ -25,7 +28,7 @@ if ($runtime.Count -ne 1) {
 }
 
 $Stage = (New-Item -ItemType Directory -Path $Stage).FullName
-Copy-Item -LiteralPath "target\$target\release\kms-daemon.exe", "target\$target\release\kms-cli.exe", $runtime[0] -Destination $Stage
+Copy-Item -LiteralPath "target\$Target\release\kms-daemon.exe", "target\$Target\release\kms-cli.exe", $runtime[0] -Destination $Stage
 & (Join-Path $Stage "kms-daemon.exe") --fips-self-test
 if ($LASTEXITCODE -ne 0) { throw 'Staged FIPS self-test failed' }
 & (Join-Path $Stage "kms-cli.exe") info

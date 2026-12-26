@@ -26,8 +26,11 @@ impl Default for SeccompPolicy {
 ///
 /// Must be invoked **after** `kms-daemon` finishes opening `redb`, `/dev/tpmrm0`, and IPC
 /// listeners. Returns `Err(OsError::Unsupported)` if `block_network_connect` is set (use
-/// `systemd` `RestrictAddressFamilies=AF_UNIX` instead) or on non-`linux/x86_64` platforms.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+/// `systemd` `RestrictAddressFamilies=AF_UNIX` instead) or outside Linux x86_64 and ARM64.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 pub fn install_seccomp_filter(policy: SeccompPolicy) -> Result<(), OsError> {
     if policy.block_network_connect {
         return Err(OsError::Unsupported(
@@ -44,7 +47,6 @@ pub fn install_seccomp_filter(policy: SeccompPolicy) -> Result<(), OsError> {
     const BPF_ABS: u16 = 0x20;
     const BPF_JMP: u16 = 0x05;
     const BPF_JEQ: u16 = 0x10;
-    const BPF_JGE: u16 = 0x30;
     const BPF_JSET: u16 = 0x40;
     const BPF_K: u16 = 0x00;
     const BPF_RET: u16 = 0x06;
@@ -52,8 +54,10 @@ pub fn install_seccomp_filter(policy: SeccompPolicy) -> Result<(), OsError> {
     const SECCOMP_RET_ERRNO: u32 = 0x0005_0000;
     const SECCOMP_SET_MODE_FILTER: libc::c_ulong = 1;
     const SECCOMP_FILTER_FLAG_TSYNC: libc::c_ulong = 1;
-    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
-    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+    #[cfg(target_arch = "x86_64")]
+    const AUDIT_ARCH_NATIVE: u32 = 0xc000_003e;
+    #[cfg(target_arch = "aarch64")]
+    const AUDIT_ARCH_NATIVE: u32 = 0xc000_00b7;
     const OFF_NR: u32 = 0; // offsetof(struct seccomp_data, nr)
     const OFF_ARCH: u32 = 4; // offsetof(struct seccomp_data, arch)
     const OFF_ARG0: u32 = 16; // offsetof(struct seccomp_data, args[0]) low 32 bits
@@ -63,12 +67,11 @@ pub fn install_seccomp_filter(policy: SeccompPolicy) -> Result<(), OsError> {
 
     // Note: `SYS_clone` and `SYS_clone3` are intentionally permitted because glibc/Tokio thread
     // spawning relies on them; namespace/process creation is blocked via `unshare`, `setns`,
-    // `fork`, `vfork`, `execve`, `execveat`, and systemd `RestrictNamespaces=yes`.
+    // `execve`, `execveat`, and systemd `RestrictNamespaces=yes`. The x86_64 legacy
+    // `fork` and `vfork` syscall numbers have no ARM64 equivalent.
     let blocked: &[u32] = &[
         libc::SYS_execve as u32,
         libc::SYS_execveat as u32,
-        libc::SYS_fork as u32,
-        libc::SYS_vfork as u32,
         libc::SYS_ptrace as u32,
         libc::SYS_process_vm_readv as u32,
         libc::SYS_process_vm_writev as u32,
@@ -98,14 +101,23 @@ pub fn install_seccomp_filter(policy: SeccompPolicy) -> Result<(), OsError> {
         libc::SYS_kcmp as u32,
         libc::SYS_memfd_create as u32,
         libc::SYS_lookup_dcookie as u32,
-        libc::SYS_modify_ldt as u32,
         libc::SYS_personality as u32,
         libc::SYS_swapon as u32,
         libc::SYS_swapoff as u32,
         libc::SYS_reboot as u32,
     ];
 
-    let mut insns: Vec<libc::sock_filter> = Vec::with_capacity(blocked.len() * 2 + 24);
+    #[cfg(target_arch = "x86_64")]
+    let legacy: &[u32] = &[
+        libc::SYS_fork as u32,
+        libc::SYS_vfork as u32,
+        libc::SYS_modify_ldt as u32,
+    ];
+    #[cfg(target_arch = "aarch64")]
+    let legacy: &[u32] = &[];
+
+    let mut insns: Vec<libc::sock_filter> =
+        Vec::with_capacity((blocked.len() + legacy.len()) * 2 + 24);
     // Load arch, fail closed if unexpected arch
     insns.push(libc::sock_filter {
         code: BPF_LD | BPF_W | BPF_ABS,
@@ -117,7 +129,7 @@ pub fn install_seccomp_filter(policy: SeccompPolicy) -> Result<(), OsError> {
         code: BPF_JMP | BPF_JEQ | BPF_K,
         jt: 1,
         jf: 0,
-        k: AUDIT_ARCH_X86_64,
+        k: AUDIT_ARCH_NATIVE,
     });
     insns.push(libc::sock_filter {
         code: BPF_RET | BPF_K,
@@ -125,27 +137,33 @@ pub fn install_seccomp_filter(policy: SeccompPolicy) -> Result<(), OsError> {
         jf: 0,
         k: eperm,
     });
-    // Load syscall nr and block x32 ABI numbers (`nr >= __X32_SYSCALL_BIT`).
+    // Load the native syscall number.
     insns.push(libc::sock_filter {
         code: BPF_LD | BPF_W | BPF_ABS,
         jt: 0,
         jf: 0,
         k: OFF_NR,
     });
-    insns.push(libc::sock_filter {
-        code: BPF_JMP | BPF_JGE | BPF_K,
-        jt: 0,
-        jf: 1,
-        k: X32_SYSCALL_BIT,
-    });
-    insns.push(libc::sock_filter {
-        code: BPF_RET | BPF_K,
-        jt: 0,
-        jf: 0,
-        k: eperm,
-    });
+    #[cfg(target_arch = "x86_64")]
+    {
+        // x32 uses the x86_64 audit architecture ID and separate syscall numbers.
+        const X32_SYSCALL_BIT: u32 = 0x4000_0000;
+        const BPF_JGE: u16 = 0x30;
+        insns.push(libc::sock_filter {
+            code: BPF_JMP | BPF_JGE | BPF_K,
+            jt: 0,
+            jf: 1,
+            k: X32_SYSCALL_BIT,
+        });
+        insns.push(libc::sock_filter {
+            code: BPF_RET | BPF_K,
+            jt: 0,
+            jf: 0,
+            k: eperm,
+        });
+    }
 
-    for &nr in blocked {
+    for &nr in blocked.iter().chain(legacy) {
         insns.push(libc::sock_filter {
             code: BPF_JMP | BPF_JEQ | BPF_K,
             jt: 0,
@@ -270,21 +288,26 @@ pub fn install_seccomp_filter(policy: SeccompPolicy) -> Result<(), OsError> {
     Ok(())
 }
 
-/// Non-`linux/x86_64` fallback: always returns `Err(OsError::Unsupported)` because no
+/// Other targets return `Err(OsError::Unsupported)` because no
 /// architecture-specific BPF syscall filter is compiled for this target.
-#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+#[cfg(not(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
 pub fn install_seccomp_filter(_policy: SeccompPolicy) -> Result<(), OsError> {
     Err(OsError::Unsupported(
-        "seccomp-bpf filter is currently implemented for linux/x86_64 only",
+        "seccomp-bpf filter is implemented for Linux x86_64 and ARM64",
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(
+    test,
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 mod tests {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     use super::*;
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
     fn block_network_connect_rejected_as_unsupported() {
         let res = install_seccomp_filter(SeccompPolicy {
@@ -294,9 +317,8 @@ mod tests {
         assert!(matches!(res, Err(OsError::Unsupported(_))));
     }
 
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     #[test]
-    fn seccomp_tsync_blocks_fork_and_execve_on_existing_thread()
+    fn seccomp_tsync_blocks_dumpable_and_execve_on_existing_thread()
     -> Result<(), Box<dyn std::error::Error>> {
         if std::env::var("KMS_TEST_SECCOMP_CHILD").as_deref() == Ok("1") {
             use std::ffi::CString;
@@ -311,30 +333,45 @@ mod tests {
                 ready_w.wait();
                 go_w.wait();
 
-                // SAFETY: Calling raw `SYS_fork` directly tests seccomp EPERM without glibc wrappers caching.
-                let fork_rc = unsafe { libc::syscall(libc::SYS_fork) } as i32;
-                let fork_err = std::io::Error::last_os_error().raw_os_error();
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // SAFETY: This child fixture uses the raw syscall to test denial.
+                    let fork_rc = unsafe { libc::syscall(libc::SYS_fork) };
+                    // If the filter regresses, make the unexpected child exit immediately.
+                    if fork_rc == 0 {
+                        // SAFETY: _exit terminates the forked child without running destructors.
+                        unsafe { libc::_exit(1) };
+                    }
+                    assert_eq!(fork_rc, -1, "fork should be blocked by seccomp");
+                    assert_eq!(
+                        std::io::Error::last_os_error().raw_os_error(),
+                        Some(libc::EPERM)
+                    );
+                }
+                // SAFETY: PR_SET_DUMPABLE takes an integer flag and no user pointers.
+                let dump_rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+                let dump_err = std::io::Error::last_os_error().raw_os_error();
 
                 let path = match CString::new("/bin/true") {
                     Ok(p) => p,
-                    Err(_) => return (fork_rc, fork_err, -99, None),
+                    Err(_) => return (dump_rc, dump_err, -99, None),
                 };
                 let argv = [path.as_ptr(), std::ptr::null()];
                 let envp = [std::ptr::null()];
                 // SAFETY: Null-terminated argv/envp arrays live across the syscall.
                 let exec_rc = unsafe { libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr()) };
                 let exec_err = std::io::Error::last_os_error().raw_os_error();
-                (fork_rc, fork_err, exec_rc, exec_err)
+                (dump_rc, dump_err, exec_rc, exec_err)
             });
 
             ready.wait();
             install_seccomp_filter(SeccompPolicy::default())?;
             go.wait();
 
-            let (fork_rc, fork_err, exec_rc, exec_err) =
+            let (dump_rc, dump_err, exec_rc, exec_err) =
                 worker.join().map_err(|_| "worker panicked")?;
-            assert_eq!(fork_rc, -1, "fork should be blocked by seccomp");
-            assert_eq!(fork_err, Some(libc::EPERM));
+            assert_eq!(dump_rc, -1, "PR_SET_DUMPABLE should be blocked by seccomp");
+            assert_eq!(dump_err, Some(libc::EPERM));
             assert_eq!(exec_rc, -1, "execve should be blocked by seccomp");
             assert_eq!(exec_err, Some(libc::EPERM));
             return Ok(());
@@ -344,7 +381,7 @@ mod tests {
         let status = std::process::Command::new(exe)
             .args([
                 "--exact",
-                "seccomp::tests::seccomp_tsync_blocks_fork_and_execve_on_existing_thread",
+                "seccomp::tests::seccomp_tsync_blocks_dumpable_and_execve_on_existing_thread",
             ])
             .env("KMS_TEST_SECCOMP_CHILD", "1")
             .status()?;

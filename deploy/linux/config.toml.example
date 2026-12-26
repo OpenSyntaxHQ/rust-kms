@@ -5,7 +5,7 @@ socket_path = "/run/rust-kms/kms.sock"
 policy_dir = "/etc/rust-kms/policies"
 pqc_preset = "pq-hybrid" # "pq-strict" | "pq-hybrid" | "cnsa-2.0" | "audit-warn"
 allow_root_cli = false
-# Note: enable_seccomp = true is supported on linux/x86_64 only (fails startup on aarch64 Linux).
+# The in-process seccomp filter supports Linux x86_64 and ARM64.
 enable_seccomp = true
 audit_max_segment_bytes = 67108864 # 64 MiB
 audit_rotate_daily = true

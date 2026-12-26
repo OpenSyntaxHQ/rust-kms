@@ -6,8 +6,11 @@ rust-kms links third-party open-source dependencies declared in `Cargo.toml`,
 
 Source-only repository checkouts do not vendor dependency source code or full
 per-crate license texts. Before distributing compiled binaries or release
-archives, generate and ship the full license texts for all resolved crates
-(for example with `cargo-about` or `cargo-deny`) alongside this file.
+archives, ship the full license texts for the resolved release profile
+alongside this file. The unsigned release handoff includes separate
+`THIRD-PARTY-LICENSES.txt` and `RUST-COPYRIGHT.html` files for each profile.
+The Windows AWS-LC FIPS runtime DLL is covered by the AWS-LC and Fiat Crypto
+license texts in the Windows bundle.
 
 Key Cryptographic Attribution (`aws-lc-rs` / `aws-lc-fips-sys` / `aws-lc-sys`)
 -------------------------------------------------------------------------------
