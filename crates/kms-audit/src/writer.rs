@@ -61,7 +61,7 @@ struct AuditWriterInner {
 impl Drop for AuditWriterInner {
     fn drop(&mut self) {
         // Close the channel sender before joining so the writer thread drains any queued
-        // writes, exits cleanly, and releases `_lock_file` before the caller proceeds.
+        // writes, exits cleanly, and releases the directory lock before the caller proceeds.
         drop(self.tx.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -233,9 +233,20 @@ struct WriterState {
     current_size: u64,
     file: Option<File>,
     poisoned: bool,
-    _lock_file: File,
+    // Drop the segment file before releasing the directory lock.
+    _lock: AuditLock,
     #[cfg(test)]
     fault: Option<TestFault>,
+}
+
+struct AuditLock(File);
+
+impl Drop for AuditLock {
+    fn drop(&mut self) {
+        // On Unix, a child between fork and exec can briefly share the open file
+        // description. Release the lock even if that duplicate is still open.
+        let _ = self.0.unlock();
+    }
 }
 
 #[cfg(test)]
@@ -335,7 +346,7 @@ fn windows_staging_path(destination: &Path) -> PathBuf {
     namespace_parent(destination).join(format!(".audit-pending-{}", Uuid::new_v4()))
 }
 
-fn acquire_exclusive_lock(dir: &Path) -> Result<File, AuditError> {
+fn acquire_exclusive_lock(dir: &Path) -> Result<AuditLock, AuditError> {
     let lock_path = dir.join(AUDIT_LOCK_FILE);
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
@@ -370,7 +381,7 @@ fn acquire_exclusive_lock(dir: &Path) -> Result<File, AuditError> {
             Err(std::fs::TryLockError::Error(err)) => return Err(AuditError::Io(err)),
         }
     };
-    Ok(file)
+    Ok(AuditLock(file))
 }
 
 fn segment_path(dir: &Path, segment_id: u64) -> PathBuf {
@@ -479,7 +490,7 @@ impl WriterState {
         raw_audit_hmac_key: Option<&[u8; 48]>,
     ) -> Result<Self, AuditError> {
         prepare_audit_directory(&dir)?;
-        let lock_file = acquire_exclusive_lock(&dir)?;
+        let lock = acquire_exclusive_lock(&dir)?;
         let (next_seq, prev_hash, segment_id, need_segment_open) =
             load_resume_state(&dir, instance_uuid, raw_audit_hmac_key)?;
         let mut actor = Self {
@@ -496,7 +507,7 @@ impl WriterState {
             current_size: 0,
             file: None,
             poisoned: false,
-            _lock_file: lock_file,
+            _lock: lock,
             #[cfg(test)]
             fault: None,
         };
@@ -920,6 +931,25 @@ mod tests {
         (sequence, hash): &(u64, String),
     ) -> Result<(), AuditError> {
         verify_audit_dir_with_checkpoint_and_hmac_key(dir, instance, *sequence, hash, key)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_lock_released_while_duplicate_descriptor_is_open() -> Result<(), AuditError> {
+        let tmp = tempfile::tempdir()?;
+        let instance = Uuid::new_v4();
+        let open = || WriterState::open(tmp.path().join("audit"), instance, 2048, false, None);
+        let actor = open()?;
+        // A child can hold a duplicate of the lock descriptor between fork and exec.
+        let duplicate = actor._lock.0.try_clone()?;
+        assert!(matches!(open(), Err(AuditError::AlreadyLocked(_))));
+
+        drop(actor);
+        let reopened = open()?;
+        drop(duplicate);
+        assert!(matches!(open(), Err(AuditError::AlreadyLocked(_))));
+        drop(reopened);
         Ok(())
     }
 
