@@ -305,6 +305,10 @@ struct CachedDek {
 /// HTTP/1.1 keep-alive pooling, and a `LockedBuf<32>` DEK cache (5-min TTL / 10,000-op cap).
 pub struct KmsClient {
     socket_path: PathBuf,
+    #[cfg(unix)]
+    unix_server_uid: Option<u32>,
+    #[cfg(target_os = "windows")]
+    windows_server_sid: Option<String>,
     connect_timeout: Duration,
     request_timeout: Duration,
     lease: Mutex<Option<CachedLease>>,
@@ -335,6 +339,10 @@ impl KmsClient {
     pub fn with_socket(socket_path: PathBuf) -> Self {
         Self {
             socket_path,
+            #[cfg(unix)]
+            unix_server_uid: None,
+            #[cfg(target_os = "windows")]
+            windows_server_sid: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
             lease: Mutex::new(None),
@@ -343,6 +351,21 @@ impl KmsClient {
             #[cfg(unix)]
             unix_pool: tokio::sync::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Pins the account of a standalone Unix server running as another UID.
+    #[cfg(unix)]
+    pub fn with_unix_server_uid(mut self, uid: u32) -> Self {
+        self.unix_server_uid = Some(uid);
+        self
+    }
+
+    /// Pins the Windows service account SID. Windows connections require a SID
+    /// obtained from trusted deployment configuration.
+    #[cfg(target_os = "windows")]
+    pub fn with_windows_server_sid(mut self, sid: String) -> Self {
+        self.windows_server_sid = Some(sid);
+        self
     }
 
     /// Overrides connect and per-request timeouts.
@@ -1446,12 +1469,22 @@ impl KmsClient {
 
     #[cfg(unix)]
     async fn connect_sender(&self) -> Result<Sender, SdkError> {
+        kms_os::verify_unix_socket_endpoint(&self.socket_path, self.unix_server_uid)?;
         let stream = tokio::time::timeout(
             self.connect_timeout,
             tokio::net::UnixStream::connect(&self.socket_path),
         )
         .await
         .map_err(|_| SdkError::Timeout)??;
+        if let Some(uid) = self.unix_server_uid
+            && stream.peer_cred()?.uid() != uid
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "Unix socket peer differs from the configured server UID",
+            )
+            .into());
+        }
         let (sender, conn) = tokio::time::timeout(
             self.connect_timeout,
             hyper::client::conn::http1::handshake(TokioIo::new(stream)),
@@ -1467,28 +1500,58 @@ impl KmsClient {
 
     #[cfg(target_os = "windows")]
     async fn connect_sender(&self) -> Result<Sender, SdkError> {
-        let pipe_name = self.socket_path.to_string_lossy().to_string();
-        let deadline = Instant::now() + self.connect_timeout;
-        let mut backoff = Duration::from_millis(1);
-        let client = loop {
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe_name) {
-                Ok(c) => break c,
-                Err(e) if e.raw_os_error() == Some(231) && Instant::now() < deadline => {
-                    // ERROR_PIPE_BUSY (231): exponential backoff up to 25 ms.
-                    tokio::time::sleep(backoff).await;
-                    backoff = (backoff * 2).min(Duration::from_millis(25));
-                }
-                Err(e) => return Err(SdkError::Io(e)),
-            }
+        use kms_os::windows_ipc::{
+            PIPE_CLIENT_HELLO, PIPE_SERVER_ACK, canonical_sid, open_verified_pipe_client,
         };
-        let io = TokioIo::new(client);
-        let (sender, conn) = tokio::time::timeout(
-            self.connect_timeout,
-            hyper::client::conn::http1::handshake(io),
-        )
+        use std::os::windows::io::IntoRawHandle;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::NamedPipeClient;
+
+        let pipe_name = self.socket_path.to_str().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid Windows pipe path",
+            )
+        })?;
+        let sid = self.windows_server_sid.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "trusted Windows server SID is required",
+            )
+        })?;
+        let sid = canonical_sid(sid)?;
+        let (sender, conn) = tokio::time::timeout(self.connect_timeout, async {
+            let mut backoff = Duration::from_millis(1);
+            let file = loop {
+                match open_verified_pipe_client(pipe_name, &sid) {
+                    Ok(file) => break file,
+                    Err(e) if e.raw_os_error() == Some(231) => {
+                        // ERROR_PIPE_BUSY: exponential backoff up to 25 ms.
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_millis(25));
+                    }
+                    Err(e) => return Err(SdkError::Io(e)),
+                }
+            };
+            // SAFETY: The checked File owns an overlapped client pipe handle. The
+            // constructor takes ownership of that same handle, including on error.
+            let mut client = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?;
+            client.write_all(PIPE_CLIENT_HELLO).await?;
+            let mut ack = [0; PIPE_SERVER_ACK.len()];
+            client.read_exact(&mut ack).await?;
+            if ack != *PIPE_SERVER_ACK {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "invalid Windows pipe acknowledgement",
+                )
+                .into());
+            }
+            hyper::client::conn::http1::handshake(TokioIo::new(client))
+                .await
+                .map_err(|e| SdkError::Http(e.to_string()))
+        })
         .await
-        .map_err(|_| SdkError::Timeout)?
-        .map_err(|e| SdkError::Http(e.to_string()))?;
+        .map_err(|_| SdkError::Timeout)??;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -1532,9 +1595,49 @@ pub fn default_socket_path() -> PathBuf {
     }
 }
 
+#[cfg(all(test, unix))]
+fn private_socket_test_dir() -> std::io::Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_client_rejects_missing_or_mismatched_owner_pin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::windows::named_pipe::ServerOptions;
+
+        let name = format!(r"\\.\pipe\rust-kms-sdk-test-{}", Uuid::new_v4());
+        let mut pipe = ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(&name)?;
+        let client = KmsClient::with_socket(PathBuf::from(name));
+        assert!(matches!(client.connect_sender().await,
+            Err(SdkError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput));
+
+        let client = client.with_windows_server_sid("S-1-0-0".into());
+        let receive = async {
+            pipe.connect().await?;
+            let mut byte = [0];
+            pipe.read(&mut byte).await
+        };
+        let (received, rejected) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(biased; receive, client.connect_sender())
+        })
+        .await?;
+        assert!(matches!(rejected,
+            Err(SdkError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied));
+        assert!(matches!(received, Ok(0) | Err(_)));
+        Ok(())
+    }
 
     #[test]
     fn debug_output_redacts_cached_lease_token() -> Result<(), Box<dyn std::error::Error>> {
@@ -1576,13 +1679,42 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn unix_client_checks_socket_ancestry_before_connecting()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = private_socket_test_dir()?;
+        let socket = temp.path().join("kms.sock");
+        let listener = tokio::net::UnixListener::bind(&socket)?;
+        let alias = temp.path().join("alias.sock");
+        symlink(&socket, &alias)?;
+        assert!(
+            matches!(KmsClient::with_socket(alias).connect_sender().await,
+            Err(SdkError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidInput)
+        );
+
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o770))?;
+        let client = KmsClient::with_socket(socket).with_unix_server_uid(kms_os::effective_uid());
+        assert!(matches!(client.connect_sender().await,
+            Err(SdkError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied));
+
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
+        let _sender = client.connect_sender().await?;
+        let (peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;
+        assert_eq!(peer.peer_cred()?.uid(), kms_os::effective_uid());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn single_flight_login_deduplicates_concurrent_expiry()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let sock = std::env::temp_dir().join(format!("rust-kms-sdk-test-{}.sock", Uuid::new_v4()));
+        let temp = private_socket_test_dir()?;
+        let sock = temp.path().join("kms.sock");
         let listener = tokio::net::UnixListener::bind(&sock)?;
         let login_hits = Arc::new(AtomicUsize::new(0));
         let hits_bg = login_hits.clone();
@@ -1671,7 +1803,8 @@ mod replay_tests {
     #[tokio::test]
     async fn malformed_secret_reply_reports_decode_without_response_data()
     -> Result<(), Box<dyn std::error::Error>> {
-        let path = std::env::temp_dir().join(format!("sdk-{}.sock", Uuid::new_v4()));
+        let temp = private_socket_test_dir()?;
+        let path = temp.path().join("kms.sock");
         let listener = tokio::net::UnixListener::bind(&path)?;
         let server = tokio::spawn(async move {
             let mut socket = BufReader::new(listener.accept().await?.0);
@@ -1707,7 +1840,8 @@ mod replay_tests {
     #[tokio::test]
     async fn ambiguous_completion_refresh_once() -> Result<(), Box<dyn std::error::Error>> {
         for guarded in [false, true] {
-            let path = std::env::temp_dir().join(format!("sdk-{}.sock", Uuid::new_v4()));
+            let temp = private_socket_test_dir()?;
+            let path = temp.path().join("kms.sock");
             let listener = tokio::net::UnixListener::bind(&path)?;
             let server = tokio::spawn(async move {
                 let mut first = BufReader::new(listener.accept().await?.0);
@@ -1793,7 +1927,8 @@ mod replay_tests {
         .into_iter()
         .enumerate()
         {
-            let path = std::env::temp_dir().join(format!("sdk-{}.sock", Uuid::new_v4()));
+            let temp = private_socket_test_dir()?;
+            let path = temp.path().join("kms.sock");
             let listener = tokio::net::UnixListener::bind(&path)?;
             let server = tokio::spawn(async move {
                 let mut stream = BufReader::new(listener.accept().await?.0);

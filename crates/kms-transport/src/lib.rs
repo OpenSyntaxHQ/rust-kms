@@ -15,9 +15,11 @@ use tokio_rustls::TlsAcceptor;
 
 pub use ipc::{MAX_BODY_BYTES, PeerIdentity, TransportError};
 #[cfg(unix)]
-pub use ipc::{bind_unix_socket, bind_unix_socket_guarded, extract_unix_peer};
+pub use ipc::{
+    bind_unix_socket, bind_unix_socket_guarded, extract_unix_peer, verify_inherited_unix_listener,
+};
 #[cfg(target_os = "windows")]
-pub use ipc::{create_windows_named_pipe, extract_windows_pipe_peer};
+pub use ipc::{create_windows_named_pipe, windows_pipe_sddl};
 pub use mtls::{
     build_pq_mtls_server_config, load_pq_mtls_config_from_pem_files, parse_peer_cert_cn_and_spki,
     verify_pq_tls_provider_priority,
@@ -110,29 +112,40 @@ impl Connections {
         result
     }
 
+    #[cfg(unix)]
     fn ipc<I>(&mut self, stream: I, app: axum::Router, permit: tokio::sync::OwnedSemaphorePermit)
     where
         I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let mut stop = self.stop.subscribe();
+        let stop = self.stop.subscribe();
         self.tasks.spawn(async move {
             let _permit = permit;
-            let mut builder = hyper::server::conn::http1::Builder::new();
-            builder
-                .timer(hyper_util::rt::TokioTimer::new())
-                .header_read_timeout(Duration::from_secs(5))
-                .keep_alive(true);
-            let conn =
-                builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app));
-            tokio::pin!(conn);
-            tokio::select! {
-                _ = &mut conn => {}
-                _ = stopping(&mut stop) => {
-                    conn.as_mut().graceful_shutdown();
-                    let _ = conn.await;
-                }
-            }
+            serve_ipc_connection(stream, app, stop).await;
         });
+    }
+}
+
+async fn serve_ipc_connection<I>(
+    stream: I,
+    app: axum::Router,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let mut builder = hyper::server::conn::http1::Builder::new();
+    builder
+        .timer(hyper_util::rt::TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .keep_alive(true);
+    let conn = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(app));
+    tokio::pin!(conn);
+    tokio::select! {
+        biased;
+        _ = stopping(&mut stop) => {
+            conn.as_mut().graceful_shutdown();
+            let _ = conn.await;
+        }
+        _ = &mut conn => {}
     }
 }
 
@@ -298,20 +311,33 @@ pub async fn serve_windows(
                 accepted = server.connect() => accepted?,
             }
             let next = create_windows_named_pipe(&pipe_name, &sddl, false)?;
-            let connected = std::mem::replace(&mut server, next);
+            let mut connected = std::mem::replace(&mut server, next);
             let Ok(permit) = sem.clone().try_acquire_owned() else {
                 tracing::warn!("Windows pipe connection cap reached; dropping connection");
                 continue;
             };
-            let peer = match extract_windows_pipe_peer(&connected) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(error = %e, "rejected Windows pipe caller");
-                    continue;
-                }
-            };
-            let app_with_peer = app.clone().layer(axum::Extension(peer));
-            connections.ipc(connected, app_with_peer, permit);
+            let mut stop = connections.stop.subscribe();
+            let app = app.clone();
+            connections.tasks.spawn(async move {
+                let _permit = permit;
+                let handshake = tokio::select! {
+                    biased;
+                    _ = stopping(&mut stop) => return,
+                    result = tokio::time::timeout(HANDSHAKE_TIMEOUT, ipc::authenticate_windows_pipe(&mut connected)) => result,
+                };
+                let peer = match handshake {
+                    Ok(Ok(peer)) => peer,
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "rejected Windows pipe handshake");
+                        return;
+                    }
+                    Err(_) => {
+                        tracing::warn!("Windows pipe handshake timed out");
+                        return;
+                    }
+                };
+                serve_ipc_connection(connected, app.layer(axum::Extension(peer)), stop).await;
+            });
         }
     }
     .await;
@@ -940,12 +966,78 @@ actions = ["kms:Seal"]
     }
 
     #[cfg(unix)]
+    fn private_socket_test_dir() -> std::io::Result<tempfile::TempDir> {
+        use std::os::unix::fs::PermissionsExt;
+
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_listeners_require_trusted_ancestry_and_verify_activated_path()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = private_socket_test_dir()?;
+        let service_dir = temp.path().join("service");
+        std::fs::create_dir(&service_dir)?;
+        std::fs::set_permissions(&service_dir, std::fs::Permissions::from_mode(0o750))?;
+        let socket = service_dir.join("kms.sock");
+        let other_path = service_dir.join("other.sock");
+        let symlink_dir = temp.path().join("symlink");
+        symlink(&service_dir, &symlink_dir)?;
+        assert!(bind_unix_socket_guarded(&symlink_dir.join("kms.sock")).is_err());
+        assert!(bind_unix_socket_guarded(std::path::Path::new("kms.sock")).is_err());
+        assert!(bind_unix_socket_guarded(&service_dir.join("../service/kms.sock")).is_err());
+        assert!(bind_unix_socket_guarded(&temp.path().join("missing/kms.sock")).is_err());
+
+        let (standalone, lock) = bind_unix_socket_guarded(&socket)?;
+        kms_os::verify_unix_socket_endpoint(&socket, None)?;
+        let symlink_socket = service_dir.join("symlink.sock");
+        symlink(&socket, &symlink_socket)?;
+        assert!(kms_os::verify_unix_socket_endpoint(&symlink_socket, None).is_err());
+        let activated = standalone.into_std()?;
+        verify_inherited_unix_listener(&activated, &socket)?;
+        assert!(verify_inherited_unix_listener(&activated, &other_path).is_err());
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+        assert!(verify_inherited_unix_listener(&activated, &socket).is_err());
+        std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660))?;
+
+        for mode in [0o770, 0o1777] {
+            std::fs::set_permissions(&service_dir, std::fs::Permissions::from_mode(mode))?;
+            assert!(kms_os::verify_unix_socket_endpoint(&socket, None).is_err());
+            assert!(bind_unix_socket_guarded(&other_path).is_err());
+            assert!(verify_inherited_unix_listener(&activated, &socket).is_err());
+        }
+        std::fs::set_permissions(&service_dir, std::fs::Permissions::from_mode(0o750))?;
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o770))?;
+        assert!(kms_os::verify_unix_socket_endpoint(&socket, None).is_err());
+        assert!(bind_unix_socket_guarded(&other_path).is_err());
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o1777))?;
+        let uid = kms_os::effective_uid();
+        assert_eq!(
+            kms_os::verify_unix_socket_endpoint(&socket, None).is_ok(),
+            uid == 0
+        );
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700))?;
+        verify_inherited_unix_listener(&activated, &socket)?;
+        if uid != 0 {
+            assert!(kms_os::verify_unix_socket_endpoint(&socket, Some(0)).is_err());
+        }
+        drop(activated);
+        drop(lock);
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn unix_listener_reports_unexpected_connection_worker_exit()
     -> Result<(), Box<dyn std::error::Error>> {
         use tokio::io::AsyncWriteExt;
 
-        let dir = tempfile::tempdir()?;
+        let dir = private_socket_test_dir()?;
         let path = dir.path().join("kms.sock");
         let (listener, _lock) = bind_unix_socket_guarded(&path)?;
         async fn failed_connection() -> axum::http::StatusCode {
@@ -978,10 +1070,11 @@ actions = ["kms:Seal"]
     async fn windows_uses_a_prebound_pipe_and_reports_replacement_failure()
     -> Result<(), Box<dyn std::error::Error>> {
         let name = format!(r"\\.\pipe\rust-kms-test-{}", uuid::Uuid::new_v4());
-        let sddl = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)";
-        let pipe = create_windows_named_pipe(&name, sddl, true)?;
-        assert!(create_windows_named_pipe(&name, sddl, true).is_err());
-        let _client = tokio::net::windows::named_pipe::ClientOptions::new().open(&name)?;
+        let sddl = windows_pipe_sddl(&[])?;
+        let pipe = create_windows_named_pipe(&name, &sddl, true)?;
+        assert!(create_windows_named_pipe(&name, &sddl, true).is_err());
+        let sid = kms_os::windows_ipc::process_user_sid()?;
+        let _client = kms_os::windows_ipc::open_verified_pipe_client(&name, &sid)?;
         let (_stop, stop_rx) = tokio::sync::watch::channel(false);
         let (failure_tx, mut failures) = tokio::sync::mpsc::unbounded_channel();
         let server = tokio::spawn(serve_windows(
@@ -996,6 +1089,88 @@ actions = ["kms:Seal"]
             .ok_or("listener failure channel closed")?;
         assert_eq!(name, "local IPC");
         assert!(server.await?.is_err());
+        Ok(())
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_pipe_admits_only_after_handshake_and_drains_silent_client()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kms_os::windows_ipc::{
+            PIPE_CLIENT_HELLO, PIPE_SERVER_ACK, open_verified_pipe_client, process_user_sid,
+        };
+        use std::os::windows::io::IntoRawHandle;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::windows::named_pipe::NamedPipeClient;
+
+        let name = format!(r"\\.\pipe\rust-kms-test-{}", uuid::Uuid::new_v4());
+        let sddl = windows_pipe_sddl(&[])?;
+        let pipe = create_windows_named_pipe(&name, &sddl, true)?;
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let (failure_tx, _failures) = tokio::sync::mpsc::unbounded_channel();
+        let app =
+            axum::Router::new().route(
+                "/",
+                axum::routing::get(
+                    |axum::Extension(peer): axum::Extension<PeerIdentity>| async move {
+                        peer.audit_label()
+                    },
+                ),
+            );
+        let sid = process_user_sid()?;
+        let silent = open_verified_pipe_client(&name, &sid)?;
+        let server = tokio::spawn(serve_windows(
+            pipe,
+            name.clone(),
+            sddl,
+            app,
+            ListenerControl::new(stop_rx, failure_tx),
+        ));
+        let connect = || async {
+            loop {
+                match open_verified_pipe_client(&name, &sid) {
+                    Ok(file) => return Ok::<_, std::io::Error>(file),
+                    Err(error) if error.raw_os_error() == Some(231) => {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+
+        let file = tokio::time::timeout(Duration::from_secs(3), connect()).await??;
+        // SAFETY: The verified File transfers an owned overlapped pipe client handle.
+        let mut invalid = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?;
+        invalid
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await?;
+        let mut byte = [0];
+        let rejected =
+            tokio::time::timeout(Duration::from_secs(3), invalid.read(&mut byte)).await?;
+        assert!(rejected.is_err() || matches!(rejected, Ok(0)));
+
+        let file = tokio::time::timeout(Duration::from_secs(3), connect()).await??;
+        // SAFETY: The verified File transfers an owned overlapped pipe client handle.
+        let mut client = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }?;
+        let response = tokio::time::timeout(Duration::from_secs(3), async {
+            client.write_all(PIPE_CLIENT_HELLO).await?;
+            let mut ack = [0; PIPE_SERVER_ACK.len()];
+            client.read_exact(&mut ack).await?;
+            assert_eq!(ack, *PIPE_SERVER_ACK);
+            client
+                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await?;
+            let mut response = Vec::new();
+            client.read_to_end(&mut response).await?;
+            Ok::<_, std::io::Error>(response)
+        })
+        .await??;
+        let response = String::from_utf8(response)?;
+        assert!(response.starts_with("HTTP/1.1 200"));
+        assert!(response.contains(&format!("win:sid={sid},pid={}", std::process::id())));
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(3), server).await???;
+        drop(silent);
         Ok(())
     }
 

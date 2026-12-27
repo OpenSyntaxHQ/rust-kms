@@ -10,6 +10,12 @@ pub mod seccomp;
 pub use error::OsError;
 #[cfg(unix)]
 pub use harden::open_file_nofollow;
+#[cfg(unix)]
+mod unix_ipc;
+#[cfg(unix)]
+pub use unix_ipc::{verify_unix_socket_endpoint, verify_unix_socket_parent};
+#[cfg(target_os = "windows")]
+pub mod windows_ipc;
 pub use harden::{
     harden_process, harden_process_memory_and_dumps, open_verified_private_file,
     open_verified_readonly_config_file, set_private_path_permissions, verify_private_dir_mode,

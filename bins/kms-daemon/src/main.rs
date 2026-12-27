@@ -122,7 +122,7 @@ struct DaemonConfig {
     backup_signing_key_alias: Option<String>,
     #[serde(default)]
     backup_recovery_verifier_pubkey_b64: Option<String>,
-    /// Additional Windows SID strings granted `GRGW` on `\\.\pipe\rust-kms` (`COMP-02`).
+    /// Additional account SIDs granted client data access on the Windows pipe.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     #[serde(default)]
     windows_pipe_allowed_sids: Vec<String>,
@@ -627,8 +627,9 @@ fn load_step_up_hmac_key(
 }
 
 #[cfg(unix)]
-fn take_systemd_unix_listener()
--> Result<Option<tokio::net::UnixListener>, Box<dyn std::error::Error>> {
+fn take_systemd_unix_listener(
+    socket_path: &std::path::Path,
+) -> Result<Option<tokio::net::UnixListener>, Box<dyn std::error::Error>> {
     use std::os::unix::fs::FileTypeExt;
     use std::os::unix::io::{FromRawFd, IntoRawFd};
 
@@ -669,6 +670,10 @@ fn take_systemd_unix_listener()
         return Ok(None);
     }
 
+    // SAFETY: fcntl checks that descriptor 3 is valid without taking ownership.
+    if unsafe { libc::fcntl(3, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
     // SAFETY: systemd guarantees fd 3 (`SD_LISTEN_FDS_START`) is open when `LISTEN_PID` matches
     // our PID and `LISTEN_FDS == 1`, and `SOCKET_TAKEN` ensures single ownership transfer.
     let probe = unsafe { std::fs::File::from_raw_fd(3) };
@@ -686,9 +691,7 @@ fn take_systemd_unix_listener()
     let raw_fd = probe.into_raw_fd();
     // SAFETY: `probe` was verified via `fstat` to be a socket and `into_raw_fd` transfers ownership.
     let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(raw_fd) };
-    std_listener
-        .local_addr()
-        .map_err(|e| format!("systemd activation fd 3 is not a valid Unix domain socket: {e}"))?;
+    kms_transport::verify_inherited_unix_listener(&std_listener, socket_path)?;
     std_listener.set_nonblocking(true)?;
     Ok(Some(tokio::net::UnixListener::from_std(std_listener)?))
 }
@@ -831,7 +834,7 @@ async fn run_daemon(
             signal(SignalKind::terminate())?,
         );
         let sighup = signal(SignalKind::hangup())?;
-        let (listener, socket_path) = match take_systemd_unix_listener()? {
+        let (listener, socket_path) = match take_systemd_unix_listener(&cfg.socket_path)? {
             Some(listener) => (listener, None),
             None => {
                 let (listener, lock) = kms_transport::bind_unix_socket_guarded(&cfg.socket_path)?;
@@ -857,23 +860,12 @@ async fn run_daemon(
     let (listener, pipe_name, sddl, mut interrupt) = {
         let _ = cfg.enable_seccomp;
         let interrupt = tokio::signal::windows::ctrl_c()?;
-        let mut sddl = String::from("D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-        for sid in &cfg.windows_pipe_allowed_sids {
-            let trimmed = sid.trim();
-            if !trimmed.strip_prefix("S-1-").is_some_and(|rest| {
-                !rest.is_empty()
-                    && rest
-                        .split('-')
-                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-            }) {
-                return Err(format!(
-                    "invalid Windows SID `{trimmed}` in windows_pipe_allowed_sids"
-                )
-                .into());
-            }
-            sddl.push_str(&format!("(A;;GRGW;;;{trimmed})"));
-        }
-        let pipe_name = cfg.socket_path.to_string_lossy().to_string();
+        let sddl = kms_transport::windows_pipe_sddl(&cfg.windows_pipe_allowed_sids)?;
+        let pipe_name = cfg
+            .socket_path
+            .to_str()
+            .ok_or("invalid Windows pipe path")?
+            .to_owned();
         let listener = kms_transport::create_windows_named_pipe(&pipe_name, &sddl, true)?;
         (listener, pipe_name, sddl, interrupt)
     };

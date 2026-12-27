@@ -50,6 +50,16 @@ struct Cli {
     #[arg(long)]
     socket: Option<PathBuf>,
 
+    /// Expected account SID for the Windows KMS service, from trusted installation configuration.
+    #[cfg(target_os = "windows")]
+    #[arg(long)]
+    windows_server_sid: Option<String>,
+
+    /// Expected account UID for a standalone Unix daemon running as another user.
+    #[cfg(unix)]
+    #[arg(long)]
+    unix_server_uid: Option<u32>,
+
     #[command(subcommand)]
     cmd: Option<Commands>,
 }
@@ -593,13 +603,6 @@ fn write_secret_output(
     Ok(())
 }
 
-fn client_for(sock: Option<PathBuf>) -> KmsClient {
-    match sock {
-        Some(p) => KmsClient::with_socket(p),
-        None => KmsClient::connect_local(),
-    }
-}
-
 fn parse_ctx(raw: &str) -> Result<EncryptionContext, Box<dyn std::error::Error>> {
     let mut ctx = EncryptionContext::new();
     for pair in raw.split(',').filter(|s| !s.is_empty()) {
@@ -1017,6 +1020,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    let client_for = || {
+        let client = match &cli.socket {
+            Some(path) => KmsClient::with_socket(path.clone()),
+            None => KmsClient::connect_local(),
+        };
+        #[cfg(unix)]
+        let client = match cli.unix_server_uid {
+            Some(uid) => client.with_unix_server_uid(uid),
+            None => client,
+        };
+        #[cfg(target_os = "windows")]
+        let client = match &cli.windows_server_sid {
+            Some(sid) => client.with_windows_server_sid(sid.clone()),
+            None => client,
+        };
+        client
+    };
     let Some(cmd) = cli.cmd else {
         println!(
             "kms-cli api={}. Run with --help for options.",
@@ -1035,7 +1055,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
         Commands::Status => {
-            let client = client_for(cli.socket);
+            let client = client_for();
             let res = client.health().await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
             if res["lifecycle"] != "unsealed" {
@@ -1175,7 +1195,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     .collect::<Vec<_>>()
             });
             let pass = read_passphrase(passphrase_stdin, passphrase_file.as_deref())?;
-            let client = client_for(cli.socket);
+            let client = client_for();
             let res = client
                 .unseal(
                     shares.as_deref(),
@@ -1186,13 +1206,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Seal(step_up) => {
-            let client = client_for(cli.socket);
+            let client = client_for();
             let token = step_up.read()?;
             let res = client.seal(token.as_deref().map(String::as_str)).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
         Commands::Backup { output, step_up } => {
-            let client = client_for(cli.socket);
+            let client = client_for();
             let token = step_up.read()?;
             let res = client
                 .backup(
@@ -1238,7 +1258,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     "recovery signature",
                 )?;
                 let token = step_up.read()?;
-                let result = client_for(cli.socket)
+                let result = client_for()
                     .record_backup_recovery(
                         &payload,
                         &B64.decode(signature.trim())?,
@@ -1303,7 +1323,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
         Commands::Policy { sub } => match sub {
             PolicyCmd::List(step_up) => {
-                let client = client_for(cli.socket);
+                let client = client_for();
                 let token = step_up.read()?;
                 let res = client
                     .policy_list(token.as_deref().map(String::as_str))
@@ -1318,7 +1338,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         tomls.push(std::fs::read_to_string(&p)?);
                     }
                 }
-                let client = client_for(cli.socket);
+                let client = client_for();
                 let token = step_up.read()?;
                 let res = client
                     .policy_apply(tomls, token.as_deref().map(String::as_str))
@@ -1369,7 +1389,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         },
         Commands::Key { sub } => {
-            let client = client_for(cli.socket);
+            let client = client_for();
             match sub {
                 KeyCmd::Create { path, alg, usage } => {
                     let res = client.create_key(&path, &alg, &usage).await?;
@@ -1651,7 +1671,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::Kv { sub } => {
-            let client = client_for(cli.socket);
+            let client = client_for();
             match sub {
                 KvCmd::Put {
                     path,
@@ -1693,7 +1713,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         Commands::PqcPreset { sub } => {
-            let client = client_for(cli.socket);
+            let client = client_for();
             let result = match sub {
                 PresetCmd::Get(step_up) => {
                     let token = step_up.read()?;
@@ -1711,7 +1731,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&result)?);
         }
         Commands::Lease { sub } => {
-            let client = client_for(cli.socket);
+            let client = client_for();
             match sub {
                 LeaseCmd::List(step_up) => {
                     let token = step_up.read()?;
@@ -2192,7 +2212,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             harden_process_memory_and_dumps()?;
             let file_digest = sha384_file(&input)?;
             let digest = artifact_signing_digest(&file_digest);
-            let client = client_for(cli.socket);
+            let client = client_for();
             let (sig, ver) = client
                 .sign(
                     &key,
@@ -2245,7 +2265,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     return Err("invalid or duplicate secret name".into());
                 }
             }
-            let client = client_for(cli.socket);
+            let client = client_for();
             let mut values = std::collections::BTreeMap::new();
             for (name, path) in selectors {
                 let value = client.kv_get(path).await?;

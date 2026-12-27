@@ -84,25 +84,25 @@ pub fn verify_private_directory(dir: &Path) -> Result<(), OsError> {
 /// and has none of `forbidden_mode_bits` set (e.g. `0o077` requires `0700` for `data_dir`;
 /// `0o027` permits `0750` for `audit_dir` read-only group access).
 pub fn verify_private_dir_mode(dir: &Path, forbidden_mode_bits: u32) -> Result<(), OsError> {
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| OsError::Io {
-        path: dir.display().to_string(),
-        source: e,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(OsError::InsecurePermissions {
-            path: dir.display().to_string(),
-            reason: "directory path must not be a symlink".to_string(),
-        });
-    }
-    if !meta.is_dir() {
-        return Err(OsError::InsecurePermissions {
-            path: dir.display().to_string(),
-            reason: "path is not a directory".to_string(),
-        });
-    }
-
     #[cfg(unix)]
     {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| OsError::Io {
+            path: dir.display().to_string(),
+            source: e,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(OsError::InsecurePermissions {
+                path: dir.display().to_string(),
+                reason: "directory path must not be a symlink".to_string(),
+            });
+        }
+        if !meta.is_dir() {
+            return Err(OsError::InsecurePermissions {
+                path: dir.display().to_string(),
+                reason: "path is not a directory".to_string(),
+            });
+        }
+
         use std::os::unix::fs::MetadataExt;
         // SAFETY: `geteuid()` cannot fail.
         let euid = unsafe { libc::geteuid() };
@@ -132,31 +132,31 @@ pub fn verify_private_dir_mode(dir: &Path, forbidden_mode_bits: u32) -> Result<(
     #[cfg(target_os = "windows")]
     {
         let _ = forbidden_mode_bits;
-        verify_windows_protected_dacl(dir)
+        open_windows_verified(dir, true, false).map(drop)
     }
 }
 
 /// Verifies an individual sensitive file (e.g., `sealed.mek`, `state.redb`) is a regular
 /// non-symlink file with owner-only permissions.
 pub fn verify_private_file(path: &Path) -> Result<(), OsError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| OsError::Io {
-        path: path.display().to_string(),
-        source: e,
-    })?;
-    if meta.file_type().is_symlink() {
-        return Err(OsError::InsecurePermissions {
-            path: path.display().to_string(),
-            reason: "file path must not be a symlink".to_string(),
-        });
-    }
-    if !meta.is_file() {
-        return Err(OsError::InsecurePermissions {
-            path: path.display().to_string(),
-            reason: "path is not a regular file".to_string(),
-        });
-    }
     #[cfg(unix)]
     {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| OsError::Io {
+            path: path.display().to_string(),
+            source: e,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(OsError::InsecurePermissions {
+                path: path.display().to_string(),
+                reason: "file path must not be a symlink".to_string(),
+            });
+        }
+        if !meta.is_file() {
+            return Err(OsError::InsecurePermissions {
+                path: path.display().to_string(),
+                reason: "path is not a regular file".to_string(),
+            });
+        }
         use std::os::unix::fs::MetadataExt;
         // SAFETY: `geteuid()` cannot fail.
         let euid = unsafe { libc::geteuid() };
@@ -179,7 +179,7 @@ pub fn verify_private_file(path: &Path) -> Result<(), OsError> {
     }
     #[cfg(target_os = "windows")]
     {
-        verify_windows_protected_dacl(path)
+        open_verified_private_file(path).map(drop)
     }
 }
 
@@ -187,18 +187,18 @@ pub fn verify_private_file(path: &Path) -> Result<(), OsError> {
 /// regular non-symlink file owned by `root` (uid `0`) or the effective UID, with no group-write or
 /// world bits (`mode & 0o027 == 0`).
 pub fn verify_readonly_config_file(path: &Path) -> Result<(), OsError> {
-    let meta = std::fs::symlink_metadata(path).map_err(|e| OsError::Io {
-        path: path.display().to_string(),
-        source: e,
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(OsError::InsecurePermissions {
-            path: path.display().to_string(),
-            reason: "config path must be a regular non-symlink file".to_string(),
-        });
-    }
     #[cfg(unix)]
     {
+        let meta = std::fs::symlink_metadata(path).map_err(|e| OsError::Io {
+            path: path.display().to_string(),
+            source: e,
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(OsError::InsecurePermissions {
+                path: path.display().to_string(),
+                reason: "config path must be a regular non-symlink file".to_string(),
+            });
+        }
         use std::os::unix::fs::MetadataExt;
         // SAFETY: `geteuid()` cannot fail.
         let euid = unsafe { libc::geteuid() };
@@ -221,7 +221,7 @@ pub fn verify_readonly_config_file(path: &Path) -> Result<(), OsError> {
     }
     #[cfg(target_os = "windows")]
     {
-        verify_windows_protected_dacl_ex(path, true)
+        open_verified_readonly_config_file(path).map(drop)
     }
 }
 
@@ -229,18 +229,18 @@ pub fn verify_readonly_config_file(path: &Path) -> Result<(), OsError> {
 /// non-symlink directory owned by `root` (uid `0`) or the effective UID, with no group-write or
 /// world bits (`mode & 0o027 == 0`).
 pub fn verify_readonly_config_dir(dir: &Path) -> Result<(), OsError> {
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| OsError::Io {
-        path: dir.display().to_string(),
-        source: e,
-    })?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return Err(OsError::InsecurePermissions {
-            path: dir.display().to_string(),
-            reason: "config directory must be a non-symlink directory".to_string(),
-        });
-    }
     #[cfg(unix)]
     {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| OsError::Io {
+            path: dir.display().to_string(),
+            source: e,
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(OsError::InsecurePermissions {
+                path: dir.display().to_string(),
+                reason: "config directory must be a non-symlink directory".to_string(),
+            });
+        }
         use std::os::unix::fs::MetadataExt;
         // SAFETY: `geteuid()` cannot fail.
         let euid = unsafe { libc::geteuid() };
@@ -263,7 +263,7 @@ pub fn verify_readonly_config_dir(dir: &Path) -> Result<(), OsError> {
     }
     #[cfg(target_os = "windows")]
     {
-        verify_windows_protected_dacl_ex(dir, true)
+        open_windows_verified(dir, true, true).map(drop)
     }
 }
 
@@ -316,8 +316,8 @@ pub fn open_file_nofollow(
     Ok(file)
 }
 
-/// Opens a private file read-only without following symlinks and validates owner and `0600` mode
-/// via `fstat` on the **same** open file descriptor (eliminating path-based check-then-open TOCTOU).
+/// Opens a private file read-only. Type, owner and permissions are validated on the
+/// handle used for reads (`0600` on Unix, protected DACL without reparse points on Windows).
 pub fn open_verified_private_file(path: &Path) -> Result<std::fs::File, OsError> {
     #[cfg(unix)]
     {
@@ -348,16 +348,12 @@ pub fn open_verified_private_file(path: &Path) -> Result<std::fs::File, OsError>
     }
     #[cfg(target_os = "windows")]
     {
-        verify_private_file(path)?;
-        std::fs::File::open(path).map_err(|e| OsError::Io {
-            path: path.display().to_string(),
-            source: e,
-        })
+        open_windows_verified(path, false, false)
     }
 }
 
-/// Opens a read-only configuration/policy file without following symlinks and validates owner
-/// (`root` or effective UID) and mode (`0640`/`0600`) via `fstat` on the **same** descriptor.
+/// Opens and verifies a configuration/policy file on the handle used for reads.
+/// Root-managed or administrator-managed configuration is also accepted.
 pub fn open_verified_readonly_config_file(path: &Path) -> Result<std::fs::File, OsError> {
     #[cfg(unix)]
     {
@@ -388,24 +384,71 @@ pub fn open_verified_readonly_config_file(path: &Path) -> Result<std::fs::File, 
     }
     #[cfg(target_os = "windows")]
     {
-        verify_readonly_config_file(path)?;
-        std::fs::File::open(path).map_err(|e| OsError::Io {
-            path: path.display().to_string(),
-            source: e,
-        })
+        open_windows_verified(path, false, true)
     }
 }
 
 #[cfg(target_os = "windows")]
-fn verify_windows_protected_dacl(path: &Path) -> Result<(), OsError> {
-    verify_windows_protected_dacl_ex(path, false)
+fn open_windows_verified(
+    path: &Path,
+    directory: bool,
+    allow_admin_owners: bool,
+) -> Result<std::fs::File, OsError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::{AsHandle, AsRawHandle};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_READ, FILE_TYPE_DISK, GetFileType, SECURITY_IDENTIFICATION,
+    };
+
+    let io_error = |source| OsError::Io {
+        path: path.display().to_string(),
+        source,
+    };
+    let mut flags = FILE_FLAG_OPEN_REPARSE_POINT;
+    if directory {
+        flags |= FILE_FLAG_BACKUP_SEMANTICS;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .custom_flags(flags)
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(path)
+        .map_err(io_error)?;
+    // SAFETY: file owns the live handle for the entire validation and subsequent read.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Err(OsError::InsecurePermissions {
+            path: path.display().to_string(),
+            reason: "expected a disk file or directory".into(),
+        });
+    }
+    let metadata = file.metadata().map_err(io_error)?;
+    let expected_type = if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    };
+    if !expected_type || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(OsError::InsecurePermissions {
+            path: path.display().to_string(),
+            reason: "expected a filesystem object of the required type with no reparse point"
+                .into(),
+        });
+    }
+    verify_windows_protected_dacl(file.as_handle(), path, allow_admin_owners)?;
+    Ok(file)
 }
 
 #[cfg(target_os = "windows")]
-fn verify_windows_protected_dacl_ex(path: &Path, allow_admin_owners: bool) -> Result<(), OsError> {
-    use std::os::windows::ffi::OsStrExt;
+fn verify_windows_protected_dacl(
+    handle: std::os::windows::io::BorrowedHandle<'_>,
+    path: &Path,
+    allow_admin_owners: bool,
+) -> Result<(), OsError> {
+    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, LocalFree};
-    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
         CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
@@ -426,7 +469,7 @@ fn verify_windows_protected_dacl_ex(path: &Path, allow_admin_owners: bool) -> Re
     impl Drop for SdGuard {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: `self.0` was allocated by `GetNamedSecurityInfoW`.
+                // SAFETY: `self.0` was allocated by `GetSecurityInfo`.
                 unsafe {
                     LocalFree(self.0);
                 }
@@ -434,19 +477,14 @@ fn verify_windows_protected_dacl_ex(path: &Path, allow_admin_owners: bool) -> Re
         }
     }
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
     let mut owner_sid: PSID = std::ptr::null_mut();
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
 
-    // SAFETY: `wide` is NUL-terminated UTF-16; outputs receive valid pointers or null on error.
+    // SAFETY: The data handle remains open. The requested outputs borrow from the descriptor.
     let rc = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
+        GetSecurityInfo(
+            handle.as_raw_handle(),
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | OWNER_SECURITY_INFORMATION,
             &mut owner_sid,
@@ -458,7 +496,7 @@ fn verify_windows_protected_dacl_ex(path: &Path, allow_admin_owners: bool) -> Re
     };
     if rc != ERROR_SUCCESS || sd.is_null() {
         return Err(OsError::Syscall {
-            op: "GetNamedSecurityInfoW",
+            op: "GetSecurityInfo",
             source: std::io::Error::from_raw_os_error(rc as i32),
         });
     }
@@ -886,6 +924,8 @@ mod tests {
     #[cfg(target_os = "windows")]
     #[test]
     fn windows_protected_dacl_roundtrip() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Read;
+
         let tmp = std::env::temp_dir().join(format!("rust-kms-os-win-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp)?;
@@ -893,8 +933,19 @@ mod tests {
         verify_private_directory(&tmp)?;
         let f = tmp.join("secret.key");
         std::fs::write(&f, b"ok")?;
+        assert!(open_verified_private_file(&f).is_err());
+        assert!(open_verified_readonly_config_file(&f).is_err());
+        assert!(open_verified_private_file(&tmp).is_err());
         set_private_path_permissions(&f, 0o600)?;
         verify_private_file(&f)?;
+        let mut handle = open_verified_readonly_config_file(&f)?;
+        let replacement = tmp.join("other.key");
+        std::fs::write(&replacement, b"other")?;
+        assert!(std::fs::rename(&replacement, &f).is_err());
+        let mut data = Vec::new();
+        handle.read_to_end(&mut data)?;
+        assert_eq!(data, b"ok");
+        drop(handle);
         let _ = std::fs::remove_dir_all(&tmp);
         Ok(())
     }

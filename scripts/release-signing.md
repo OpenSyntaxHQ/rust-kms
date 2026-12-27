@@ -24,8 +24,8 @@ python scripts/release_handoff.py verify-unsigned unsigned --schemas schemas --c
 and exact target and feature set for each profile. Check the ref and toolchain
 against the intended release. Each profile includes one CycloneDX BOM per
 binary and full license texts from the locked package sources, plus the Rust
-standard library copyright and license file. The separately staged assets are
-the six `deploy-linux/` files in each Linux profile and the versioned AWS-LC
+standard library copyright and license file. Each profile includes `LOCAL-IPC.md`. The separately staged assets are
+the seven `deploy-linux/` files in each Linux profile and the versioned AWS-LC
 FIPS DLL in each Windows profile. The Windows DLL uses the AWS-LC and Fiat Crypto
 license entries in that profile's `THIRD-PARTY-LICENSES.txt`. Linux requires the GNU runtime
 and TPM2-TSS libraries, which are supplied by the deployment OS.

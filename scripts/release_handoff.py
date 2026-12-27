@@ -29,6 +29,7 @@ PROFILES = {
 DEPLOYMENT = {
     "apparmor/usr.local.bin.kms-daemon",
     "config.toml.example",
+    "cryptographic-capabilities.md",
     "offline-recovery.md",
     "rsyslog-audit-shipper.conf.example",
     "rust-kms.service",
@@ -178,6 +179,7 @@ def smoke(repo, stage, profile, locked):
         data = root / "data"
         data.mkdir(mode=0o700)
         config = root / "config.toml"
+        server_identity = []
         if linux:
             settings = (repo / "deploy/linux/config.toml.example").read_text(encoding="utf-8")
             endpoint = str(root / "kms.sock")
@@ -187,6 +189,7 @@ def smoke(repo, stage, profile, locked):
             sid = next(csv.reader(output.splitlines()))[1]
             require(bool(re.fullmatch(r"S-1-(?:[0-9]+-)*[0-9]+", sid)), "invalid runner SID")
             endpoint = r"\\.\pipe\rust-kms-" + root.name
+            server_identity = ["--windows-server-sid", sid]
         fixture_paths = {
             "data_dir": str(data),
             "audit_dir": str(root / "audit"),
@@ -218,7 +221,7 @@ def smoke(repo, stage, profile, locked):
                 try:
                     deadline = time.monotonic() + 20
                     while process.poll() is None and time.monotonic() < deadline:
-                        result = subprocess.run([cli, "--socket", endpoint, "status"],
+                        result = subprocess.run([cli, "--socket", endpoint, *server_identity, "status"],
                                                 capture_output=True, text=True, timeout=5)
                         if result.stdout and json.loads(result.stdout).get("lifecycle") == "sealed":
                             require(result.returncode != 0, "sealed daemon was reported available")
@@ -243,7 +246,7 @@ def sbom_filename(profile, binary):
 
 
 def profile_files(profile, locked):
-    payload = build_files(profile, locked) | LICENSE_FILES
+    payload = build_files(profile, locked) | LICENSE_FILES | {"LOCAL-IPC.md"}
     payload |= {sbom_filename(profile, binary) for binary in BINARIES}
     if is_linux(profile):
         payload |= {f"deploy-linux/{name}" for name in DEPLOYMENT}
@@ -413,6 +416,7 @@ def prepare(repo, artifacts, bundle, validator, locked, commit, ref):
         for name in ("LICENSE", "NOTICE"):
             copy_to(repo / name, bundle / profile / name)
         copy_to(rust_license, bundle / profile / "RUST-COPYRIGHT.html")
+        copy_to(repo / "deploy/local-ipc.md", bundle / profile / "LOCAL-IPC.md")
         render_licenses(packages, ids, bundle / profile / "THIRD-PARTY-LICENSES.txt")
         if is_linux(profile):
             for name in DEPLOYMENT:
@@ -446,6 +450,8 @@ def validate_bundle(repo, bundle, validator, locked, commit, signed=False, verif
         for name in ("LICENSE", "NOTICE"):
             require(digest(bundle / profile / name) == digest(repo / name),
                     f"{profile} {name} does not match the source release")
+        require(digest(bundle / profile / "LOCAL-IPC.md") == digest(repo / "deploy/local-ipc.md"),
+                f"{profile} LOCAL-IPC.md does not match the source release")
         if is_linux(profile):
             for name in DEPLOYMENT:
                 require(digest(bundle / profile / "deploy-linux" / name) ==

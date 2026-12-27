@@ -84,42 +84,15 @@ pub enum TransportError {
 /// The companion advisory lockfile (`<socket>.lock`) is held exclusively via
 /// `flock(LOCK_EX | LOCK_NB)` for the lifetime of `lock_file` so stale-socket recovery after
 /// `SIGKILL` never needs `UnixStream::connect` (avoiding `EACCES` deadlocks under AppArmor).
-/// Refuses symlinks, non-socket files, and insecure world-writable non-sticky parent directories.
+/// Requires a pre-existing trusted parent chain and refuses symlinks and non-socket files.
 #[cfg(unix)]
 pub fn bind_unix_socket_guarded(
     socket_path: &Path,
 ) -> Result<(tokio::net::UnixListener, std::fs::File), TransportError> {
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
 
-    if let Some(parent) = socket_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if std::fs::symlink_metadata(parent).is_err() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let parent_meta = std::fs::symlink_metadata(parent)?;
-        if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
-            return Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "socket parent `{}` must be a real directory",
-                    parent.display()
-                ),
-            )));
-        }
-        let mode = parent_meta.mode() & 0o777;
-        // Reject world-writable non-sticky directories (allows /tmp 1777 for tests, rejects 0777).
-        if (mode & 0o002) != 0 && (parent_meta.mode() & 0o1000) == 0 {
-            return Err(TransportError::Io(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                format!(
-                    "socket parent `{}` is world-writable (mode {mode:04o})",
-                    parent.display()
-                ),
-            )));
-        }
-    }
+    kms_os::verify_unix_socket_parent(socket_path, None)?;
 
     let mut lock_os = socket_path.as_os_str().to_os_string();
     lock_os.push(".lock");
@@ -144,8 +117,12 @@ pub fn bind_unix_socket_guarded(
         return Err(TransportError::Io(err));
     }
 
-    if let Ok(meta) = std::fs::symlink_metadata(socket_path) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+    match std::fs::symlink_metadata(socket_path) {
+        Ok(meta) if meta.file_type().is_socket() => {
+            // Holding the lock excludes another standalone daemon while removing a stale socket.
+            std::fs::remove_file(socket_path)?;
+        }
+        Ok(_) => {
             return Err(TransportError::Io(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 format!(
@@ -154,8 +131,8 @@ pub fn bind_unix_socket_guarded(
                 ),
             )));
         }
-        // Safe to remove stale socket left by crash/SIGKILL while holding the exclusive lockfile.
-        std::fs::remove_file(socket_path)?;
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
     }
 
     let listener = tokio::net::UnixListener::bind(socket_path)?;
@@ -168,6 +145,70 @@ pub fn bind_unix_socket_guarded(
     }
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o660))?;
     Ok((listener, lock_file))
+}
+
+/// Validates the prebound systemd listener against the configured filesystem endpoint.
+#[cfg(unix)]
+pub fn verify_inherited_unix_listener(
+    listener: &std::os::unix::net::UnixListener,
+    path: &Path,
+) -> Result<(), TransportError> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+
+    let address = listener.local_addr()?;
+    if address.as_pathname() != Some(path) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "inherited Unix listener is not bound to the configured socket path",
+        )
+        .into());
+    }
+    let socket_option = |option| {
+        let mut value: libc::c_int = 0;
+        let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: listener owns the open fd, and value and len are writable for getsockopt.
+        let rc = unsafe {
+            libc::getsockopt(
+                listener.as_raw_fd(),
+                libc::SOL_SOCKET,
+                option,
+                std::ptr::addr_of_mut!(value).cast(),
+                &mut len,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if len as usize != size_of::<libc::c_int>() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected Unix socket option size",
+            ));
+        }
+        Ok(value)
+    };
+    if socket_option(libc::SO_ACCEPTCONN)? != 1
+        || socket_option(libc::SO_TYPE)? != libc::SOCK_STREAM
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "inherited Unix socket is not listening",
+        )
+        .into());
+    }
+
+    kms_os::verify_unix_socket_endpoint(path, None)?;
+    let metadata = std::fs::symlink_metadata(path)?;
+    let uid = kms_os::effective_uid();
+    if (metadata.uid() != 0 && metadata.uid() != uid) || metadata.mode() & 0o7777 != 0o660 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "inherited Unix socket must be owned by root or the service account with mode 0660",
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Convenience wrapper around [`bind_unix_socket_guarded`] when the caller drops the guard.
@@ -195,6 +236,23 @@ pub fn extract_unix_peer(
     })
 }
 
+/// Builds a protected pipe ACL with an explicit service owner and individual client rights.
+#[cfg(target_os = "windows")]
+pub fn windows_pipe_sddl(allowed_sids: &[String]) -> Result<String, TransportError> {
+    use std::fmt::Write as _;
+
+    let owner = kms_os::windows_ipc::process_user_sid()?;
+    let client_access = kms_os::windows_ipc::PIPE_CLIENT_ACCESS;
+    let mut sddl = format!(
+        "O:{owner}D:P(A;;GA;;;{owner})(A;;0x{client_access:x};;;SY)(A;;0x{client_access:x};;;BA)"
+    );
+    for sid in allowed_sids {
+        let sid = kms_os::windows_ipc::canonical_sid(sid)?;
+        let _ = write!(sddl, "(A;;0x{client_access:x};;;{sid})");
+    }
+    Ok(sddl)
+}
+
 /// Windows Named Pipe security helper (`first_pipe_instance`, `reject_remote_clients`, explicit SDDL).
 #[cfg(target_os = "windows")]
 pub fn create_windows_named_pipe(
@@ -202,11 +260,21 @@ pub fn create_windows_named_pipe(
     sddl: &str,
     first_instance: bool,
 ) -> Result<tokio::net::windows::named_pipe::NamedPipeServer, TransportError> {
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::{ffi::OsStrExt, io::AsHandle};
     use windows_sys::Win32::Foundation::LocalFree;
     use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
 
+    struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+    impl Drop for SecurityDescriptor {
+        fn drop(&mut self) {
+            // SAFETY: The Win32 SDDL converter allocates this descriptor for LocalFree.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    kms_os::windows_ipc::validate_pipe_name(pipe_name)?;
     let wide_sddl: Vec<u16> = std::ffi::OsStr::new(sddl)
         .encode_wide()
         .chain(std::iter::once(0))
@@ -228,9 +296,10 @@ pub fn create_windows_named_pipe(
             std::io::Error::last_os_error()
         )));
     }
+    let descriptor = SecurityDescriptor(sd);
     let mut sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: sd,
+        lpSecurityDescriptor: descriptor.0,
         bInheritHandle: 0,
     };
 
@@ -244,109 +313,34 @@ pub fn create_windows_named_pipe(
             (&mut sa as *mut SECURITY_ATTRIBUTES).cast(),
         )
     };
-    // SAFETY: Free descriptor allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
-    unsafe {
-        LocalFree(sd);
+    let server = server?;
+    let owner = kms_os::windows_ipc::pipe_owner_sid(server.as_handle())?;
+    if owner != kms_os::windows_ipc::process_user_sid()? {
+        return Err(TransportError::PeerCred(
+            "Windows pipe owner is not the service user SID".into(),
+        ));
     }
-    Ok(server?)
+    Ok(server)
 }
 
-/// RAII guard guaranteeing `RevertToSelf` runs on every exit path after impersonating a pipe client.
+/// Performs the bounded preface exchange and extracts the client identity after reading.
 #[cfg(target_os = "windows")]
-struct RevertGuard;
-
-#[cfg(target_os = "windows")]
-impl Drop for RevertGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = windows_sys::Win32::Security::RevertToSelf();
-        }
-    }
-}
-
-/// Extracts kernel-authenticated Windows client SID and PID from a connected Named Pipe.
-#[cfg(target_os = "windows")]
-pub fn extract_windows_pipe_peer(
-    server: &tokio::net::windows::named_pipe::NamedPipeServer,
+pub(crate) async fn authenticate_windows_pipe(
+    pipe: &mut tokio::net::windows::named_pipe::NamedPipeServer,
 ) -> Result<PeerIdentity, TransportError> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, LocalFree};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
-    use windows_sys::Win32::System::Pipes::{
-        GetNamedPipeClientProcessId, ImpersonateNamedPipeClient,
-    };
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+    use kms_os::windows_ipc::{PIPE_CLIENT_HELLO, PIPE_SERVER_ACK, received_pipe_client_identity};
+    use std::os::windows::io::AsHandle;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let handle = server.as_raw_handle() as HANDLE;
-    let mut pid: u32 = 0;
-    // SAFETY: `handle` is an open connected NamedPipeServer handle.
-    if unsafe { GetNamedPipeClientProcessId(handle, &mut pid) } == 0 {
-        return Err(TransportError::PeerCred(format!(
-            "GetNamedPipeClientProcessId: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    // SAFETY: Impersonate client strictly for reading token SID; `RevertGuard` always reverts.
-    if unsafe { ImpersonateNamedPipeClient(handle) } == 0 {
-        return Err(TransportError::PeerCred(format!(
-            "ImpersonateNamedPipeClient: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let _revert = RevertGuard;
-
-    let mut token: HANDLE = std::ptr::null_mut();
-    if unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } == 0 {
-        return Err(TransportError::PeerCred(format!(
-            "OpenThreadToken: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-
-    let mut needed: u32 = 0;
-    unsafe {
-        let _ = GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut needed);
-    }
-    let words = (needed as usize)
-        .div_ceil(std::mem::size_of::<u64>())
-        .max(1);
-    let mut buf = vec![0u64; words];
-    let buf_bytes = u32::try_from(words.saturating_mul(std::mem::size_of::<u64>()))
-        .map_err(|_| TransportError::PeerCred("TOKEN_USER buffer overflow".into()))?;
-    let ok = unsafe {
-        GetTokenInformation(
-            token,
-            TokenUser,
-            buf.as_mut_ptr().cast(),
-            buf_bytes,
-            &mut needed,
-        )
-    };
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    if ok == 0 || (needed as usize) < std::mem::size_of::<TOKEN_USER>() {
+    let mut hello = [0; PIPE_CLIENT_HELLO.len()];
+    pipe.read_exact(&mut hello).await?;
+    if hello != *PIPE_CLIENT_HELLO {
         return Err(TransportError::PeerCred(
-            "GetTokenInformation failed or returned truncated TOKEN_USER".into(),
+            "invalid Windows pipe preface".into(),
         ));
     }
-    // SAFETY: `buf` is 8-byte aligned (`Vec<u64>`) and holds initialized `TOKEN_USER`.
-    let user = unsafe { &*(buf.as_ptr().cast::<TOKEN_USER>()) };
-    let mut str_sid: *mut u16 = std::ptr::null_mut();
-    if unsafe { ConvertSidToStringSidW(user.User.Sid, &mut str_sid) } == 0 || str_sid.is_null() {
-        return Err(TransportError::PeerCred(
-            "ConvertSidToStringSidW failed".into(),
-        ));
-    }
-    let mut len = 0usize;
-    unsafe {
-        while *str_sid.add(len) != 0 {
-            len += 1;
-        }
-        let slice = std::slice::from_raw_parts(str_sid, len);
-        let sid = String::from_utf16_lossy(slice);
-        LocalFree(str_sid.cast());
-        Ok(PeerIdentity::Windows { sid, pid })
-    }
+    let (sid, pid) = received_pipe_client_identity(pipe.as_handle())
+        .map_err(|error| TransportError::PeerCred(error.to_string()))?;
+    pipe.write_all(PIPE_SERVER_ACK).await?;
+    Ok(PeerIdentity::Windows { sid, pid })
 }

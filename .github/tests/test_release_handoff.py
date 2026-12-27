@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -103,7 +104,11 @@ class ReleaseHandoffTests(unittest.TestCase):
     def test_require_release_profiles_and_matching_binary_architecture(self):
         locked = {("aws-lc-fips-sys", "1.2.3"): {}}
         payload = release.bundle_files(locked)
-        self.assertEqual(len(payload), 39)
+        self.assertEqual(len(payload), 44)
+        for profile in release.PROFILES:
+            self.assertIn(f"{profile}/LOCAL-IPC.md", payload)
+        for profile in ("linux-x64", "linux-arm64"):
+            self.assertIn(f"{profile}/deploy-linux/cryptographic-capabilities.md", payload)
         self.assertEqual(sum(name.endswith(".cdx.json") for name in payload), 6)
         self.assertEqual(len(release.windows_files(locked)), 3)
         profile_headers = {
@@ -129,6 +134,31 @@ class ReleaseHandoffTests(unittest.TestCase):
                 for other in profile_headers.keys() - {profile}:
                     with self.assertRaisesRegex(ValueError, "wrong executable format or architecture"):
                         release.verify_binary_target(file, other)
+
+    def test_windows_smoke_passes_the_daemon_account_sid_to_the_cli(self):
+        sid = "S-1-5-21-123-456-789-1010"
+        locked = {("aws-lc-fips-sys", "1.2.3"): {}}
+
+        def complete(command, **_):
+            if command[-1] == "status":
+                return subprocess.CompletedProcess(command, 1, '{"lifecycle":"sealed"}')
+            return subprocess.CompletedProcess(command, 0)
+
+        with (
+            patch.object(release, "exact_files"),
+            patch.object(release, "verify_binary_target"),
+            patch.object(release.subprocess, "run", side_effect=complete) as run,
+            patch.object(release.subprocess, "check_output", side_effect=["fips=true", f'"runner","{sid}"']),
+            patch.object(release.subprocess, "Popen") as popen,
+        ):
+            popen.return_value.__enter__.return_value.poll.return_value = None
+            release.smoke(self.root, self.root, "windows-x64", locked)
+
+        status = run.call_args.args[0]
+        self.assertEqual(status[0], (self.root / "kms-cli.exe").resolve())
+        self.assertEqual(status[1], "--socket")
+        self.assertTrue(status[2].startswith(r"\\.\pipe\rust-kms-"))
+        self.assertEqual(status[3:], ["--windows-server-sid", sid, "status"])
 
     def test_each_target_archive_contains_its_own_payload(self):
         bundle, output = self.root / "bundle", self.root / "packages"

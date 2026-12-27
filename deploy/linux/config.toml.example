@@ -1,6 +1,8 @@
 # Example rust-kms daemon configuration (Ubuntu 26.04 LTS)
 data_dir = "/var/lib/rust-kms"
 audit_dir = "/var/log/rust-kms"
+# The activated path must match rust-kms.socket. Standalone mode requires a precreated
+# protected directory. See LOCAL-IPC.md in release packages for ownership and client settings.
 socket_path = "/run/rust-kms/kms.sock"
 policy_dir = "/etc/rust-kms/policies"
 pqc_preset = "pq-hybrid" # "pq-strict" | "pq-hybrid" | "cnsa-2.0" | "audit-warn"
