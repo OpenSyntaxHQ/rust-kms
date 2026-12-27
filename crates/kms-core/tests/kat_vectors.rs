@@ -1,4 +1,4 @@
-//! Pinned official Wycheproof and NIST ACVP FIPS 204 Known-Answer Test (KAT) verification.
+//! Pinned provider and application known-answer test (KAT) verification.
 //! Vector SHA-256 checksums are pinned in `tests/kat/PROVENANCE.md`.
 
 use std::path::PathBuf;
@@ -6,10 +6,12 @@ use std::path::PathBuf;
 use aws_lc_rs::agreement::{self, ECDH_P256, ECDH_P384, PrivateKey, UnparsedPublicKey, X25519};
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, ML_KEM_768, ML_KEM_1024};
 use kms_core::{
-    AlgId, aes128_gcm_open_raw, aes256_gcm_open_raw, hkdf_sha384_derive, hmac_sha384_verify,
-    hmac_sha512_verify, sha256, verify_signature,
+    AlgId, CoreError, EncryptionContext, EnvelopeMode, KmsEnvelopeV1, StoredKemSecret,
+    aes128_gcm_open_raw, aes256_gcm_open_raw, hkdf_sha384_derive, hmac_sha384_verify,
+    hmac_sha512_verify, hpke_export_secret, hpke_open_secret, sha256, verify_signature,
 };
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 fn kat_path(rel: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -395,6 +397,146 @@ fn rfc9180_hpke_aes256gcm_encryptions() -> Result<(), Box<dyn std::error::Error>
 }
 
 #[test]
+fn independent_rkme_hpke_wire_format() -> Result<(), Box<dyn std::error::Error>> {
+    let vectors = load_json("rkme_hpke_v1.json")?;
+    let acvp = load_json("acvp/ml_kem_encapdecap_fips203.json")?;
+    let plaintext = dec_hex(&vectors, "plaintext")?;
+    let context: EncryptionContext = serde_json::from_value(vectors["context"].clone())?;
+    let psk = dec_hex(&vectors, "psk")?;
+    let psk_id = dec_hex(&vectors, "psk_id")?;
+    let exporter_context = dec_hex(&vectors, "export_context")?;
+    let mut suites = Vec::new();
+    for suite in vectors["suites"].as_array().ok_or("missing suites")? {
+        let raw_id = u16::try_from(suite["alg_id"].as_u64().ok_or("missing algorithm ID")?)?;
+        let alg = AlgId::from_u16(raw_id).ok_or("unrecognized fixture algorithm ID")?;
+        suites.push(alg);
+        let acvp_case = acvp["testGroups"]
+            .as_array()
+            .ok_or("missing ACVP groups")?
+            .iter()
+            .filter_map(|group| group["tests"].as_array())
+            .flatten()
+            .find(|case| case["tcId"] == suite["acvp_tc_id"])
+            .ok_or("missing pinned ACVP case")?;
+        assert_eq!(acvp_case["reason"], "valid decapsulation");
+        let secret = StoredKemSecret {
+            alg_id: alg,
+            pq_secret: Zeroizing::new(dec_hex(acvp_case, "dk")?),
+            pq_public: dec_hex(acvp_case, "ek")?,
+            classical_raw_secret: suite
+                .get("classical_secret")
+                .map(|_| dec_hex(suite, "classical_secret").map(Zeroizing::new))
+                .transpose()?,
+            classical_public: suite
+                .get("classical_public")
+                .map(|_| dec_hex(suite, "classical_public"))
+                .transpose()?,
+        };
+        let mut modes = Vec::new();
+        for case in suite["cases"].as_array().ok_or("missing HPKE cases")? {
+            let (mode, psk_input) = match case["mode"].as_u64() {
+                Some(0) => (EnvelopeMode::HpkeBase, None),
+                Some(1) => (
+                    EnvelopeMode::HpkePsk,
+                    Some((psk.as_slice(), psk_id.as_slice())),
+                ),
+                _ => return Err("unknown fixture mode".into()),
+            };
+            modes.push(mode);
+            let encoded = dec_hex(case, "envelope")?;
+            let envelope = KmsEnvelopeV1::decode(&encoded)?;
+            assert_eq!(envelope.alg_id, alg);
+            assert_eq!(envelope.mode, mode);
+            assert_eq!(envelope.encode()?, encoded);
+            assert_eq!(
+                hpke_open_secret(&secret, &envelope, &context, psk_input)?.as_slice(),
+                plaintext
+            );
+            let mut exported = [0; 32];
+            hpke_export_secret(
+                &secret,
+                &envelope,
+                &context,
+                psk_input,
+                &exporter_context,
+                &mut exported,
+            )?;
+            assert_eq!(exported.as_slice(), dec_hex(case, "exported")?);
+
+            let mut wrong_version = envelope.clone();
+            wrong_version.key_version += 1;
+            assert!(matches!(
+                hpke_open_secret(&secret, &wrong_version, &context, psk_input),
+                Err(CoreError::AuthTagMismatch)
+            ));
+            let wrong_context = context.clone().insert("tenant", "other");
+            assert!(matches!(
+                hpke_open_secret(&secret, &envelope, &wrong_context, psk_input),
+                Err(CoreError::AuthTagMismatch)
+            ));
+            if psk_input.is_some() {
+                assert!(matches!(
+                    hpke_open_secret(&secret, &envelope, &context, Some((&psk, b"other"))),
+                    Err(CoreError::AuthTagMismatch)
+                ));
+            }
+        }
+        assert_eq!(modes, [EnvelopeMode::HpkeBase, EnvelopeMode::HpkePsk]);
+    }
+    assert_eq!(
+        suites,
+        [
+            AlgId::MlKem768,
+            AlgId::MlKem1024,
+            AlgId::MlKem768P256,
+            AlgId::MlKem1024P384,
+            AlgId::HybridX25519MlKem768,
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_classical_signature_encodings() -> Result<(), Box<dyn std::error::Error>> {
+    let vectors = load_json("classical_signature_encodings.json")?;
+    let message = dec_hex(&vectors, "message")?;
+    for (alg, vector) in [
+        (AlgId::EcdsaP384Sha384, &vectors["ecdsa_p384_sha384"]),
+        (AlgId::Ed25519, &vectors["ed25519"]),
+    ] {
+        let public = dec_hex(vector, "public")?;
+        let signature = dec_hex(vector, "signature")?;
+        assert!(verify_signature(alg, &public, &message, &signature)?);
+        assert!(verify_signature(
+            alg,
+            &dec_hex(vector, "spki")?,
+            &message,
+            &signature
+        )?);
+        assert!(!verify_signature(
+            alg,
+            &public,
+            b"other message",
+            &signature
+        )?);
+        let alternate = if alg == AlgId::EcdsaP384Sha384 {
+            dec_hex(vector, "raw_signature")?
+        } else {
+            let mut extended = signature;
+            extended.push(0);
+            extended
+        };
+        assert!(!verify_signature(alg, &public, &message, &alternate)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn active_provider_matches_build_profile() {
+    assert_eq!(kms_core::is_fips_mode(), cfg!(feature = "fips"));
+}
+
+#[test]
 fn kat_provenance_sha256_pins_match_disk() -> Result<(), Box<dyn std::error::Error>> {
     let prov_path = kat_path("PROVENANCE.md");
     let prov = std::fs::read_to_string(prov_path)?;
@@ -413,8 +555,8 @@ fn kat_provenance_sha256_pins_match_disk() -> Result<(), Box<dyn std::error::Err
         }
     }
     assert_eq!(
-        verified, 11,
-        "expected 11 pinned KAT files, verified {verified}"
+        verified, 13,
+        "expected 13 pinned KAT files, verified {verified}"
     );
     Ok(())
 }

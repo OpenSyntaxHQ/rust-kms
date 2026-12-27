@@ -12,7 +12,7 @@ pub enum PqcPreset {
     /// Default: requires PQC for new keys; allows existing classical keys for Decrypt/Verify only.
     #[default]
     PqHybrid,
-    /// Refuses anything below NIST Category 5 (`ML-KEM-1024`, `ML-DSA-87`, `SLH-DSA-256*`, `AES-256`, `SHA-384+`).
+    /// Requires the CNSA 2.0 preset's algorithm floor. Core support is checked separately.
     Cnsa2,
     /// Executes all calls but attaches `"policy_warning": "NON_PQC_KEY_USED"` to audit logs.
     AuditWarn,

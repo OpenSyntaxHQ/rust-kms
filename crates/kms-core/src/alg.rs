@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub enum AlgId {
     /// AES-256-GCM symmetric AEAD (default KEK / envelope algorithm).
     Aes256Gcm = 0x0001,
-    /// Legacy AES-128-GCM (only permitted in `audit-warn` testing; rejected in `pq-hybrid`/`pq-strict`).
+    /// AES-128-GCM (`audit-warn` allows use, `pq-hybrid` allows decryption only).
     Aes128GcmLegacy = 0x0002,
     /// Pure FIPS 203 ML-KEM-768 (NIST Cat 3).
     MlKem768 = 0x0041,
