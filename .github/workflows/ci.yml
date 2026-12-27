@@ -159,7 +159,7 @@ jobs:
           APT_EXTRA: ${{ matrix.apt_extra }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev swtpm swtpm-tools ${APT_EXTRA:+"$APT_EXTRA"}
+          sudo apt-get install -y --no-install-recommends cmake pkg-config clang libclang-dev ninja-build libtss2-dev swtpm swtpm-tools tpm2-tools ${APT_EXTRA:+"$APT_EXTRA"}
       - name: Build and test
         env:
           TARGET: ${{ matrix.target }}
@@ -226,6 +226,10 @@ jobs:
           # Run ONLY swtpm_* ignored tests (exclude live_tpm_smoke which expects /dev/tpmrm0).
           KMS_TPM_TCTI="swtpm:host=127.0.0.1,port=${TPM_PORT}" \
             cargo test -p kms-seal --target "$TARGET" --features "$SEAL_FEATURES" --locked -- --ignored swtpm_ --test-threads=1
+          KMS_TEST_RECOVERY_SWTPM="swtpm:host=127.0.0.1,port=${TPM_PORT}" \
+            KMS_TEST_RECOVERY_DAEMON="$PWD/target/$TARGET/release/kms-daemon" \
+            cargo test -p kms-cli --test offline_recovery --target "$TARGET" \
+              --features "$SEAL_FEATURES" --locked -- swtpm_direct_and_escrow_restore --exact --ignored
       - name: Scan binaries
         env:
           TARGET: ${{ matrix.target }}
