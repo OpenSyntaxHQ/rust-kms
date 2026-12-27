@@ -685,7 +685,23 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn locked_buf_vm_lck_smaps_flags_and_no_fd_leak() -> Result<(), Box<dyn std::error::Error>> {
-        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        const CHILD: &str = "KMS_TEST_LOCKED_BUF_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // VmLck and the descriptor table are shared with other tests in this process.
+            let status = std::process::Command::new(std::env::current_exe()?)
+                .args([
+                    "--exact",
+                    "locked_buf::tests::locked_buf_vm_lck_smaps_flags_and_no_fd_leak",
+                ])
+                .env(CHILD, "1")
+                .status()?;
+            assert!(
+                status.success(),
+                "locked buffer subprocess failed: {status}"
+            );
+            return Ok(());
+        }
+
         let before_lck = read_vm_lck_kib()?;
         let page_kib = (os_page_size() / 1024) as u64;
 
