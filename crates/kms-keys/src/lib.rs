@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
+use kms_core::serde_zeroizing::SecretBuffer;
 use kms_core::{
     AlgId, CoreError, EncryptionContext, KmsEnvelopeV1, StoredKemSecret, StoredSigningSecret,
     ct_eq, fill_random, generate_kem_keypair, generate_signing_keypair, hkdf_sha384_derive,
@@ -38,6 +39,8 @@ pub const DEFAULT_SIGNING_RATE_LIMIT: usize = 10;
 pub const DEFAULT_SIGNING_RATE_WINDOW_SECS: u64 = 60;
 /// Maximum un-flushed `(key_uuid, version, principal)` deltas before collapsing into overflow.
 const MAX_PENDING_USAGE_DELTAS: usize = 10_000;
+/// Covers the encoded provider key material, public key and verification canary.
+const MAX_KEY_VERSION_BYTES: usize = 64 * 1024;
 
 /// KDF algorithm selector for `POST /v1/derive-key` (`COMP-08`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -169,6 +172,14 @@ struct KeyVersionRecord {
     material: KeyMaterialPayload,
     #[serde(skip_serializing_if = "Option::is_none")]
     canary: Option<VersionCanary>,
+}
+
+impl KeyVersionRecord {
+    fn encode(&self) -> Result<SecretBuffer, serde_json::Error> {
+        let mut encoded = SecretBuffer::new(MAX_KEY_VERSION_BYTES);
+        serde_json::to_writer(&mut encoded, self)?;
+        Ok(encoded)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -901,12 +912,11 @@ impl KeyManager {
         };
 
         let key_pt = serde_json::to_vec(&key_rec)?;
-        let ver_pt = Zeroizing::new(serde_json::to_vec(&ver_rec)?);
         let key_blob = self.store.seal_value("keys", uuid.as_bytes(), &key_pt)?;
         let ver_key = encode_uuid_version_key(uuid.as_bytes(), 1);
-        let ver_blob = self
-            .store
-            .seal_value("key_versions", &ver_key, ver_pt.as_slice())?;
+        let ver_blob =
+            self.store
+                .seal_value("key_versions", &ver_key, ver_rec.encode()?.as_ref())?;
         let alias_blob = self
             .store
             .seal_value("aliases", alias.as_bytes(), uuid.as_bytes())?;
@@ -1264,11 +1274,10 @@ impl KeyManager {
             KeyError::RotationVerifyFailed(format!("candidate v{new_ver} verification failed: {e}"))
         })?;
 
-        let ver_pt = Zeroizing::new(serde_json::to_vec(&new_ver_rec)?);
         let ver_key = encode_uuid_version_key(rec.key_uuid.as_bytes(), new_ver);
-        let ver_blob = self
-            .store
-            .seal_value("key_versions", &ver_key, ver_pt.as_slice())?;
+        let ver_blob =
+            self.store
+                .seal_value("key_versions", &ver_key, new_ver_rec.encode()?.as_ref())?;
 
         // 3. Atomic single-transaction cutover with live reload to close TOCTOU races.
         let mut wtxn = self
@@ -2260,6 +2269,34 @@ mod tests {
     use kms_core::{derive_mek_subkeys, random_locked};
     use redb::ReadableTableMetadata;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn key_version_encoding_preserves_bytes_and_bounds_output()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for algorithm in [
+            AlgId::Aes256Gcm,
+            AlgId::HmacSha512,
+            AlgId::MlKem1024P384,
+            AlgId::MlDsa87,
+        ] {
+            let (record, _) = KeyManager::generate_version_record(algorithm, Uuid::new_v4(), 1)?;
+            let expected = Zeroizing::new(serde_json::to_vec(&record)?);
+            assert!(record.encode()?.as_ref() == expected.as_slice());
+        }
+        let oversized = KeyVersionRecord {
+            alg_id: AlgId::Aes256Gcm,
+            material: KeyMaterialPayload::Symmetric(Zeroizing::new(vec![0; 32])),
+            canary: Some(VersionCanary {
+                blob: vec![0; MAX_KEY_VERSION_BYTES],
+                digest: [0; 48],
+            }),
+        };
+        let Some(error) = oversized.encode().err() else {
+            return Err("serialization accepted an oversized key version".into());
+        };
+        assert_eq!(error.io_error_kind(), Some(std::io::ErrorKind::InvalidData));
+        Ok(())
+    }
 
     fn temp_store() -> Result<(std::path::PathBuf, Arc<KmsStore>), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("rust-kms-keys-test-{}", Uuid::new_v4()));
