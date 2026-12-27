@@ -101,8 +101,15 @@ pub fn private_dir(path: &Path) -> io::Result<()> {
 
 #[derive(Debug)]
 pub struct InstanceLock {
-    _file: File,
+    file: File,
     dir: std::path::PathBuf,
+}
+
+impl Drop for InstanceLock {
+    fn drop(&mut self) {
+        // A Unix child between fork and exec can still share the description.
+        let _ = self.file.unlock();
+    }
 }
 
 impl InstanceLock {
@@ -124,10 +131,14 @@ impl InstanceLock {
             }
             opts.open(&path)?
         };
-        file.try_lock().map_err(|_| {
-            io::Error::other("instance busy, stop daemon or other offline operation")
+        file.try_lock().map_err(|error| match error {
+            fs::TryLockError::WouldBlock => io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "instance busy, stop daemon or other offline operation",
+            ),
+            fs::TryLockError::Error(error) => error,
         })?;
-        Ok(Self { _file: file, dir })
+        Ok(Self { file, dir })
     }
 
     pub fn dir(&self) -> &Path {
@@ -143,5 +154,36 @@ impl InstanceLock {
                 self.dir.display()
             ))),
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instance_lock_release_does_not_wait_for_duplicate() -> io::Result<()> {
+        let dir = std::env::temp_dir().join(format!("kms-instance-lock-{}", std::process::id()));
+        private_dir(&dir)?;
+        let result = (|| {
+            let lock = InstanceLock::acquire(&dir)?;
+            let duplicate = lock.file.try_clone()?;
+            assert_eq!(
+                InstanceLock::acquire(&dir).err().map(|e| e.kind()),
+                Some(io::ErrorKind::WouldBlock)
+            );
+
+            drop(lock);
+            let reopened = InstanceLock::acquire(&dir)?;
+            drop(duplicate);
+            assert_eq!(
+                InstanceLock::acquire(&dir).err().map(|e| e.kind()),
+                Some(io::ErrorKind::WouldBlock)
+            );
+            drop(reopened);
+            Ok(())
+        })();
+        let cleanup = fs::remove_dir_all(dir);
+        result.and(cleanup)
     }
 }
