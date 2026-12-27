@@ -11,6 +11,7 @@ use kms_store::{KmsStore, StoreError, T_LEASES, T_USED_NONCES};
 use redb::{Durability, ReadableDatabase, ReadableTable, ReadableTableMetadata};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 /// Hard server-side default machine/app lease TTL (10 minutes).
@@ -33,6 +34,7 @@ pub const MAX_TOTAL_ACTIVE_LEASES: usize = 4096;
 pub const MAX_PERSISTED_STEP_UP_NONCES: usize = 100_000;
 const MAX_NONCES_PRUNED_PER_ISSUANCE: usize = 256;
 type NonceExpirations = BTreeSet<(u64, [u8; 48])>;
+type LeaseRemoval = ([u8; 48], [u8; 48]);
 /// Maximum allowed length for a lease scope string.
 pub const MAX_LEASE_SCOPE_LEN: usize = 64;
 
@@ -66,8 +68,30 @@ pub enum AuthError {
     Redb(String),
 }
 
+/// Attestation identity and bound target retained with a single-use credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepUpApproval {
+    pub action: String,
+    pub approval_id: Uuid,
+    pub approver_principal: String,
+    pub resource: String,
+}
+
+impl StepUpApproval {
+    pub fn new(approver_principal: &str, action: &str, resource: &str) -> Self {
+        Self {
+            action: action.to_string(),
+            approval_id: Uuid::new_v4(),
+            approver_principal: approver_principal.to_string(),
+            resource: resource.to_string(),
+        }
+    }
+}
+
 /// Persisted lease metadata (keyed in `T_LEASES` by `SHA-384(lease_token)`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LeaseRecord {
     #[serde(with = "kms_core::serde_zeroizing::bytes48")]
     pub token_hash: [u8; 48],
@@ -80,12 +104,7 @@ pub struct LeaseRecord {
     pub expires_at_unix: u64,
     pub is_step_up: bool,
     pub is_admin: bool,
-    /// Action bound to a single-use step-up MFA token.
-    #[serde(default)]
-    pub bound_action: Option<String>,
-    /// Resource bound to a single-use step-up MFA token.
-    #[serde(default)]
-    pub bound_resource: Option<String>,
+    pub approval: Option<StepUpApproval>,
 }
 
 /// Lease handle returned to caller after authentication (raw token shown once).
@@ -168,16 +187,20 @@ pub struct LeaseManager {
     active: DashMap<[u8; 48], LeaseRecord>,
     /// Deduplication index: `dedup_key -> token_hash`.
     dedup: DashMap<[u8; 48], [u8; 48]>,
+    /// Expiry already observed while loading. Swept under `write_guard`.
+    expired_at_load: Mutex<Vec<LeaseRemoval>>,
     dedup_hits: AtomicU64,
     revocations: AtomicU64,
     expirations: AtomicU64,
     cap_rejections: AtomicU64,
     corrupted_rows: AtomicU64,
+    #[cfg(test)]
+    fail_next_lease_deletion: std::sync::atomic::AtomicBool,
 }
 
 impl LeaseManager {
-    /// Creates a new `LeaseManager`, hydrating unexpired leases from `redb` `T_LEASES`,
-    /// purging expired lease rows on boot, and indexing retained nonces from the verified store.
+    /// Hydrates leases and retained nonces from the verified store without writing.
+    /// Expired leases are ineligible and remain indexed for the first authorized sweep.
     pub fn load(store: Arc<KmsStore>) -> Result<Self, AuthError> {
         if store.needs_reopen() {
             return Err(StoreError::OutcomeUnknown.into());
@@ -185,8 +208,8 @@ impl LeaseManager {
         let active: DashMap<[u8; 48], LeaseRecord> = DashMap::new();
         let dedup: DashMap<[u8; 48], [u8; 48]> = DashMap::new();
         let now = kms_os::unix_now_secs();
-        let mut expired_keys: Vec<[u8; 48]> = Vec::new();
         let mut corrupted_count: u64 = 0;
+        let mut expired_at_load = Vec::new();
         let mut nonce_expirations = NonceExpirations::new();
 
         {
@@ -236,8 +259,11 @@ impl LeaseManager {
                         continue;
                     }
                 };
+                if rec.is_step_up != rec.approval.is_some() || rec.token_hash != key_bytes {
+                    return Err(StoreError::StateRootMismatch.into());
+                }
                 if rec.expires_at_unix <= now {
-                    expired_keys.push(key_bytes);
+                    expired_at_load.push((key_bytes, rec.dedup_key));
                 } else {
                     if !rec.is_step_up {
                         dedup.insert(rec.dedup_key, rec.token_hash);
@@ -247,40 +273,19 @@ impl LeaseManager {
             }
         }
 
-        let purged_on_boot = expired_keys.len() as u64;
-        if !expired_keys.is_empty() {
-            let mut delta = [0u8; 48];
-            let mut wtxn = store
-                .db()
-                .begin_write()
-                .map_err(|e| AuthError::Redb(e.to_string()))?;
-            wtxn.set_durability(Durability::Immediate)
-                .map_err(|e| AuthError::Redb(e.to_string()))?;
-            {
-                let mut t = wtxn
-                    .open_table(T_LEASES)
-                    .map_err(|e| AuthError::Redb(e.to_string()))?;
-                for hash in &expired_keys {
-                    if let Some(prev) =
-                        t.remove(hash).map_err(|e| AuthError::Redb(e.to_string()))?
-                    {
-                        xor_digest_into(&mut delta, &store.row_mac("leases", hash, prev.value()));
-                    }
-                }
-            }
-            store.commit_write_txn(wtxn, Some(delta))?;
-        }
-
         Ok(Self {
             store,
             write_guard: Mutex::new(nonce_expirations),
             active,
             dedup,
+            expired_at_load: Mutex::new(expired_at_load),
             dedup_hits: AtomicU64::new(0),
             revocations: AtomicU64::new(0),
-            expirations: AtomicU64::new(purged_on_boot),
+            expirations: AtomicU64::new(0),
             cap_rejections: AtomicU64::new(0),
             corrupted_rows: AtomicU64::new(corrupted_count),
+            #[cfg(test)]
+            fail_next_lease_deletion: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -476,7 +481,6 @@ impl LeaseManager {
         peer_endpoint: &str,
         requested_ttl_secs: Option<u64>,
         is_admin: bool,
-        is_step_up: bool,
     ) -> Result<IssuedLease, AuthError> {
         if principal.trim().is_empty() || principal.contains('\0') {
             return Err(AuthError::Unauthorized);
@@ -485,27 +489,20 @@ impl LeaseManager {
 
         let _guard = self.lock_write()?;
         let now = kms_os::unix_now_secs();
-        let (default_ttl, max_ttl) = if is_step_up {
-            (STEP_UP_TTL_SECS, STEP_UP_TTL_SECS)
-        } else if is_admin {
+        let (default_ttl, max_ttl) = if is_admin {
             (DEFAULT_ADMIN_LEASE_TTL_SECS, MAX_MACHINE_LEASE_TTL_SECS)
         } else {
             (DEFAULT_MACHINE_LEASE_TTL_SECS, MAX_MACHINE_LEASE_TTL_SECS)
         };
-        let ttl = if is_step_up {
-            STEP_UP_TTL_SECS
-        } else {
-            requested_ttl_secs
-                .unwrap_or(default_ttl)
-                .clamp(MIN_MACHINE_LEASE_TTL_SECS, max_ttl)
-        };
+        let ttl = requested_ttl_secs
+            .unwrap_or(default_ttl)
+            .clamp(MIN_MACHINE_LEASE_TTL_SECS, max_ttl);
         let dedup_key = Self::compute_dedup_key(principal, scope, peer_endpoint, is_admin);
 
         // Deterministic deduplication: atomically rotate to a fresh random token on hit,
         // deleting the old hash and inserting the new hash in one ACID redb transaction.
         let mut stale_hash: Option<[u8; 48]> = None;
-        if !is_step_up
-            && let Some(existing_hash) = self.dedup.get(&dedup_key).map(|r| *r.value())
+        if let Some(existing_hash) = self.dedup.get(&dedup_key).map(|r| *r.value())
             && let Some(existing_rec) = self.active.get(&existing_hash).map(|r| r.value().clone())
         {
             if existing_rec.expires_at_unix > now {
@@ -520,8 +517,7 @@ impl LeaseManager {
                     expires_at_unix: now.saturating_add(ttl),
                     is_step_up: false,
                     is_admin,
-                    bound_action: None,
-                    bound_resource: None,
+                    approval: None,
                 };
                 self.replace_lease_in_db(Some(&existing_hash), &updated)?;
                 self.active.remove(&existing_hash);
@@ -543,22 +539,19 @@ impl LeaseManager {
         for e in self.active.iter() {
             if e.value().expires_at_unix > now {
                 total_live += 1;
-                if e.value().principal == principal && e.value().is_step_up == is_step_up {
+                if e.value().principal == principal && !e.value().is_step_up {
                     live_count += 1;
                 }
             }
         }
-        let cap = if is_step_up {
-            MAX_STEP_UP_TOKENS_PER_PRINCIPAL
-        } else {
-            MAX_CONCURRENT_LEASES_PER_PRINCIPAL
-        };
-        if live_count >= cap || total_live >= MAX_TOTAL_ACTIVE_LEASES {
+        if live_count >= MAX_CONCURRENT_LEASES_PER_PRINCIPAL
+            || total_live >= MAX_TOTAL_ACTIVE_LEASES
+        {
             self.cap_rejections.fetch_add(1, Ordering::Relaxed);
             return Err(AuthError::LeaseCapExceeded(principal.to_string()));
         }
 
-        let (token, token_hash) = Self::mint_token(is_step_up)?;
+        let (token, token_hash) = Self::mint_token(false)?;
         let rec = LeaseRecord {
             token_hash,
             dedup_key,
@@ -567,10 +560,9 @@ impl LeaseManager {
             peer_endpoint: peer_endpoint.to_string(),
             issued_at_unix: now,
             expires_at_unix: now.saturating_add(ttl),
-            is_step_up,
+            is_step_up: false,
             is_admin,
-            bound_action: None,
-            bound_resource: None,
+            approval: None,
         };
         self.replace_lease_in_db(stale_hash.as_ref(), &rec)?;
         if let Some(old_hash) = stale_hash {
@@ -578,9 +570,7 @@ impl LeaseManager {
             self.expirations.fetch_add(1, Ordering::Relaxed);
         }
         self.active.insert(token_hash, rec.clone());
-        if !is_step_up {
-            self.dedup.insert(dedup_key, token_hash);
-        }
+        self.dedup.insert(dedup_key, token_hash);
         Ok(IssuedLease {
             token,
             record: rec,
@@ -592,16 +582,20 @@ impl LeaseManager {
     pub fn issue_step_up(
         &self,
         principal: &str,
-        action: &str,
-        resource: &str,
+        approval: StepUpApproval,
         peer_endpoint: &str,
     ) -> Result<IssuedLease, AuthError> {
+        let approver = approval.approver_principal.trim();
         if principal.trim().is_empty()
             || principal.contains('\0')
-            || action.trim().is_empty()
-            || action.contains('\0')
-            || resource.trim().is_empty()
-            || resource.contains('\0')
+            || approver.is_empty()
+            || approver == principal.trim()
+            || approval.approver_principal.chars().any(char::is_control)
+            || approval.approval_id.is_nil()
+            || approval.action.trim().is_empty()
+            || approval.action.contains('\0')
+            || approval.resource.trim().is_empty()
+            || approval.resource.contains('\0')
         {
             return Err(AuthError::Unauthorized);
         }
@@ -634,8 +628,7 @@ impl LeaseManager {
             expires_at_unix: now.saturating_add(STEP_UP_TTL_SECS),
             is_step_up: true,
             is_admin: false,
-            bound_action: Some(action.to_string()),
-            bound_resource: Some(resource.to_string()),
+            approval: Some(approval),
         };
         self.replace_lease_in_db(None, &rec)?;
         self.active.insert(token_hash, rec.clone());
@@ -651,6 +644,9 @@ impl LeaseManager {
     /// Strictly rejects step-up MFA tokens (`is_step_up == true`) so single-use step-up tokens
     /// can never be replayed as reusable session leases.
     pub fn validate_token(&self, token: &str) -> Result<LeaseRecord, AuthError> {
+        if self.store.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown.into());
+        }
         let now = kms_os::unix_now_secs();
         let hash = sha384(token.as_bytes());
         let entry = self.active.get(&hash).ok_or(AuthError::InvalidLease)?;
@@ -670,31 +666,88 @@ impl LeaseManager {
         expected_resource: &str,
         expected_peer: &str,
     ) -> Result<LeaseRecord, AuthError> {
+        self.consume_step_up_set(
+            &[token],
+            expected_principal,
+            &[(expected_action, expected_resource)],
+            expected_peer,
+        )?
+        .pop()
+        .ok_or(AuthError::InvalidLease)
+    }
+
+    /// Atomically consumes one or two credentials after matching every token to its distinct target.
+    pub fn consume_step_up_set(
+        &self,
+        tokens: &[&str],
+        principal: &str,
+        targets: &[(&str, &str)],
+        peer: &str,
+    ) -> Result<Vec<LeaseRecord>, AuthError> {
         let _guard = self.lock_write()?;
+        let records = self.match_step_up_set(tokens, principal, targets, peer)?;
+        self.delete_step_up_set_locked(&records)?;
+        Ok(records)
+    }
+
+    /// Retrieves verified attribution for audit before any attempted consumption.
+    pub fn inspect_step_up_set(
+        &self,
+        tokens: &[&str],
+        principal: &str,
+        targets: &[(&str, &str)],
+        peer: &str,
+    ) -> Result<Vec<LeaseRecord>, AuthError> {
+        let _guard = self.lock_write()?;
+        self.match_step_up_set(tokens, principal, targets, peer)
+    }
+
+    fn match_step_up_set(
+        &self,
+        tokens: &[&str],
+        principal: &str,
+        targets: &[(&str, &str)],
+        peer: &str,
+    ) -> Result<Vec<LeaseRecord>, AuthError> {
+        if !(1..=2).contains(&tokens.len()) || tokens.len() != targets.len() {
+            return Err(AuthError::InvalidLease);
+        }
+        if self.store.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown.into());
+        }
         let now = kms_os::unix_now_secs();
-        let hash = sha384(token.as_bytes());
-        let rec = self
-            .active
-            .get(&hash)
-            .map(|e| e.value().clone())
-            .ok_or(AuthError::InvalidLease)?;
-        if !rec.is_step_up {
-            return Err(AuthError::InvalidLease);
-        }
-        if rec.expires_at_unix <= now {
-            return Err(AuthError::InvalidLease);
-        }
-        let rec_peer = normalize_peer_for_dedup(&rec.peer_endpoint);
-        let exp_peer = normalize_peer_for_dedup(expected_peer);
-        if rec.principal != expected_principal
-            || rec.bound_action.as_deref() != Some(expected_action)
-            || rec.bound_resource.as_deref() != Some(expected_resource)
-            || !kms_core::ct_eq(rec_peer.as_bytes(), exp_peer.as_bytes())
-        {
-            return Err(AuthError::InvalidLease);
+        let peer = normalize_peer_for_dedup(peer);
+        let mut matched = [false; 2];
+        let mut records = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            let hash = sha384(token.as_bytes());
+            let record = self.active.get(&hash).ok_or(AuthError::InvalidLease)?;
+            let record_peer = normalize_peer_for_dedup(&record.peer_endpoint);
+            if !record.is_step_up
+                || record.expires_at_unix <= now
+                || record.principal != principal
+                || !kms_core::ct_eq(record_peer.as_bytes(), peer.as_bytes())
+            {
+                return Err(AuthError::InvalidLease);
+            }
+            let approval = record.approval.as_ref().ok_or(AuthError::InvalidLease)?;
+            let target = targets
+                .iter()
+                .position(|(action, resource)| {
+                    approval.action == *action && approval.resource == *resource
+                })
+                .ok_or(AuthError::InvalidLease)?;
+            if std::mem::replace(&mut matched[target], true) {
+                return Err(AuthError::InvalidLease);
+            }
+            records.push(record.value().clone());
         }
 
-        // Delete durably from T_LEASES before dropping from in-memory map (single-use).
+        Ok(records)
+    }
+
+    fn delete_step_up_set_locked(&self, records: &[LeaseRecord]) -> Result<(), AuthError> {
+        // Step-up tokens have no lock-free validator. Keep them indexed until the single commit.
         let mut delta = [0u8; 48];
         let mut wtxn = self
             .store
@@ -707,19 +760,23 @@ impl LeaseManager {
             let mut t = wtxn
                 .open_table(T_LEASES)
                 .map_err(|e| AuthError::Redb(e.to_string()))?;
-            if let Some(prev) = t
-                .remove(&hash)
-                .map_err(|e| AuthError::Redb(e.to_string()))?
-            {
+            for record in records {
+                let hash = &record.token_hash;
+                let prev = t
+                    .remove(hash)
+                    .map_err(|e| AuthError::Redb(e.to_string()))?
+                    .ok_or(StoreError::StateRootMismatch)?;
                 xor_digest_into(
                     &mut delta,
-                    &self.store.row_mac("leases", &hash, prev.value()),
+                    &self.store.row_mac("leases", hash, prev.value()),
                 );
             }
         }
         self.store.commit_write_txn(wtxn, Some(delta))?;
-        self.active.remove(&hash);
-        Ok(rec)
+        for record in records {
+            self.active.remove(&record.token_hash);
+        }
+        Ok(())
     }
 
     /// Lists all unexpired active leases (never includes raw tokens).
@@ -735,7 +792,7 @@ impl LeaseManager {
     /// Immediately revokes all active leases belonging to `principal` in one ACID txn.
     pub fn revoke_principal(&self, principal: &str) -> Result<usize, AuthError> {
         let _guard = self.lock_write()?;
-        let targets: Vec<([u8; 48], [u8; 48])> = self
+        let targets: Vec<LeaseRemoval> = self
             .active
             .iter()
             .filter(|e| e.value().principal == principal)
@@ -758,20 +815,30 @@ impl LeaseManager {
     pub fn sweep_expired(&self) -> Result<usize, AuthError> {
         let _guard = self.lock_write()?;
         let now = kms_os::unix_now_secs();
-        let expired: Vec<([u8; 48], [u8; 48])> = self
+        let mut loaded = self
+            .expired_at_load
+            .lock()
+            .map_err(|_| AuthError::Redb("expiry load index poisoned".into()))?;
+        let mut expired: Vec<LeaseRemoval> = self
             .active
             .iter()
             .filter(|e| e.value().expires_at_unix <= now)
             .map(|e| (e.value().token_hash, e.value().dedup_key))
             .collect();
-        self.delete_leases_locked(&expired, true)
+        expired.extend_from_slice(&loaded);
+        let count = self.delete_leases_locked(&expired, true)?;
+        loaded.clear();
+        Ok(count)
     }
 
     fn delete_leases_locked(
         &self,
-        targets: &[([u8; 48], [u8; 48])],
+        targets: &[LeaseRemoval],
         is_expiration: bool,
     ) -> Result<usize, AuthError> {
+        if self.store.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown.into());
+        }
         if targets.is_empty() {
             return Ok(0);
         }
@@ -779,52 +846,61 @@ impl LeaseManager {
         // fail closed while durable commit runs; restore only if durable commit fails.
         let mut evicted: Vec<([u8; 48], LeaseRecord)> = Vec::new();
         if !is_expiration {
-            for (hash, dk) in targets {
+            for (hash, _) in targets {
                 if let Some((_, rec)) = self.active.remove(hash) {
                     evicted.push((*hash, rec));
                 }
-                self.dedup.remove_if(dk, |_, cur_hash| cur_hash == hash);
             }
         }
 
-        let mut delta = [0u8; 48];
-        let mut wtxn = self
-            .store
-            .db()
-            .begin_write()
-            .map_err(|e| AuthError::Redb(e.to_string()))?;
-        wtxn.set_durability(Durability::Immediate)
-            .map_err(|e| AuthError::Redb(e.to_string()))?;
-        {
-            let mut t = wtxn
-                .open_table(T_LEASES)
+        let deleted = (|| -> Result<(), AuthError> {
+            #[cfg(test)]
+            if self.fail_next_lease_deletion.swap(false, Ordering::AcqRel) {
+                return Err(AuthError::Redb(
+                    "injected failure before transaction".into(),
+                ));
+            }
+            let mut delta = [0u8; 48];
+            let mut wtxn = self
+                .store
+                .db()
+                .begin_write()
                 .map_err(|e| AuthError::Redb(e.to_string()))?;
-            for (hash, _) in targets {
-                if let Some(prev) = t.remove(hash).map_err(|e| AuthError::Redb(e.to_string()))? {
-                    xor_digest_into(
-                        &mut delta,
-                        &self.store.row_mac("leases", hash, prev.value()),
-                    );
+            wtxn.set_durability(Durability::Immediate)
+                .map_err(|e| AuthError::Redb(e.to_string()))?;
+            {
+                let mut t = wtxn
+                    .open_table(T_LEASES)
+                    .map_err(|e| AuthError::Redb(e.to_string()))?;
+                for (hash, _) in targets {
+                    if let Some(prev) =
+                        t.remove(hash).map_err(|e| AuthError::Redb(e.to_string()))?
+                    {
+                        xor_digest_into(
+                            &mut delta,
+                            &self.store.row_mac("leases", hash, prev.value()),
+                        );
+                    }
                 }
             }
+            self.store.commit_write_txn(wtxn, Some(delta))?;
+            Ok(())
+        })();
+        if let Err(error) = deleted {
+            if !self.store.needs_reopen() {
+                for (hash, rec) in evicted {
+                    self.active.insert(hash, rec);
+                }
+            }
+            return Err(error);
         }
-        if let Err(e) = self.store.commit_write_txn(wtxn, Some(delta)) {
-            if self.store.needs_reopen() {
-                return Err(e.into());
+        for (hash, dk) in targets {
+            if is_expiration {
+                self.active.remove(hash);
             }
-            for (hash, rec) in evicted {
-                if !rec.is_step_up {
-                    self.dedup.insert(rec.dedup_key, hash);
-                }
-                self.active.insert(hash, rec);
-            }
-            return Err(e.into());
+            self.dedup.remove_if(dk, |_, cur_hash| cur_hash == hash);
         }
         if is_expiration {
-            for (hash, dk) in targets {
-                self.active.remove(hash);
-                self.dedup.remove_if(dk, |_, cur_hash| cur_hash == hash);
-            }
             self.expirations
                 .fetch_add(targets.len() as u64, Ordering::Relaxed);
         } else {
@@ -966,8 +1042,7 @@ mod tests {
         // Step-up tokens MUST be rejected by validate_token (cannot act as session leases).
         let su = mgr.issue_step_up(
             "svc:cli",
-            "kms:Sign",
-            "prod/app/key",
+            StepUpApproval::new("svc:fixture-approver", "kms:Sign", "prod/app/key"),
             "unix:uid=1001,gid=1001,pid=Some(9)",
         )?;
         assert!(!su.record.is_admin);
@@ -980,14 +1055,7 @@ mod tests {
             "unix:uid=1001,gid=1001,pid=Some(99)",
         )?;
 
-        let first = mgr.issue_lease(
-            "svc:cli",
-            "default",
-            "unix:uid=1001,pid=100",
-            None,
-            false,
-            false,
-        )?;
+        let first = mgr.issue_lease("svc:cli", "default", "unix:uid=1001,pid=100", None, false)?;
         assert!(!first.deduplicated);
         assert!(first.token.starts_with("rkmst_"));
         assert!(!first.token.starts_with("rkmst_dedup_"));
@@ -999,7 +1067,6 @@ mod tests {
             "default",
             "unix:uid=1001,pid=999",
             Some(999_999),
-            false,
             false,
         )?;
         assert!(second.deduplicated);
@@ -1014,29 +1081,22 @@ mod tests {
         assert_eq!(mgr.list_active().len(), 1);
 
         // `is_admin` is part of dedup_key so admin and non-admin leases never collide.
-        let admin = mgr.issue_lease(
-            "svc:cli",
-            "default",
-            "unix:uid=1001,pid=999",
-            None,
-            true,
-            false,
-        )?;
+        let admin = mgr.issue_lease("svc:cli", "default", "unix:uid=1001,pid=999", None, true)?;
         assert!(!admin.deduplicated);
         assert_eq!(mgr.list_active().len(), 2);
 
         // Scope validation rejects empty, NUL, and >64 bytes.
         assert!(matches!(
-            mgr.issue_lease("svc:cli", "", "unix:uid=1", None, false, false),
+            mgr.issue_lease("svc:cli", "", "unix:uid=1", None, false),
             Err(AuthError::InvalidScope(_))
         ));
         assert!(matches!(
-            mgr.issue_lease("svc:cli", "a\0b", "unix:uid=1", None, false, false),
+            mgr.issue_lease("svc:cli", "a\0b", "unix:uid=1", None, false),
             Err(AuthError::InvalidScope(_))
         ));
         let too_long = "s".repeat(MAX_LEASE_SCOPE_LEN + 1);
         assert!(matches!(
-            mgr.issue_lease("svc:cli", &too_long, "unix:uid=1", None, false, false),
+            mgr.issue_lease("svc:cli", &too_long, "unix:uid=1", None, false),
             Err(AuthError::InvalidScope(_))
         ));
 
@@ -1251,12 +1311,16 @@ mod tests {
         let leases = LeaseManager::load(store.clone())?;
         let (principal, action, resource, peer) =
             ("svc:test", "kms:Sign", "prod/app/key", "unix:uid=1");
-        let lease = leases.issue_lease(principal, "test", peer, None, false, false)?;
-        let active = leases.issue_step_up(principal, action, resource, peer)?;
+        let lease = leases.issue_lease(principal, "test", peer, None, false)?;
+        let active = leases.issue_step_up(
+            principal,
+            StepUpApproval::new("svc:fixture-approver", action, resource),
+            peer,
+        )?;
         let expires = kms_os::unix_now_secs() + STEP_UP_TTL_SECS;
         assert!(leases.consume_step_up_nonce("before-backup-test", expires)?);
         let generation = store.approval_generation();
-        kms_store::create_encrypted_backup_with_options(
+        let created = kms_store::create_encrypted_backup_with_options(
             &store,
             &db,
             &sealed,
@@ -1275,8 +1339,13 @@ mod tests {
         let leases = LeaseManager::load(store)?;
         assert!(!leases.consume_step_up_nonce("before-backup-test", expires)?);
         assert!(!leases.consume_step_up_nonce("after-backup-test", expires)?);
-        let (_, restored) =
-            kms_store::restore_encrypted_backup_verified(&archive, derive()?, &target, None)?;
+        let (_, restored) = kms_store::restore_encrypted_backup_verified(
+            &archive,
+            derive()?,
+            &target,
+            None,
+            &created.identity,
+        )?;
         let fresh_generation = restored.approval_generation();
         assert_ne!(fresh_generation, generation);
         let restored = LeaseManager::load(Arc::new(restored))?;
@@ -1289,7 +1358,7 @@ mod tests {
                 .consume_step_up(&active.token, principal, action, resource, peer)
                 .is_err()
         );
-        let fresh = restored.issue_lease(principal, "test", peer, None, false, false)?;
+        let fresh = restored.issue_lease(principal, "test", peer, None, false)?;
         restored.validate_token(&fresh.token)?;
         drop(restored);
         let restored = KmsStore::open(&target.join("state.redb"), derive()?)?;
@@ -1302,8 +1371,8 @@ mod tests {
         let (path, store) = temp_store()?;
         let mgr = LeaseManager::load(store)?;
 
-        let l1 = mgr.issue_lease("svc:a", "s1", "unix:uid=1", None, false, false)?;
-        let l2 = mgr.issue_lease("svc:a", "s2", "unix:uid=1", None, false, false)?;
+        let l1 = mgr.issue_lease("svc:a", "s1", "unix:uid=1", None, false)?;
+        let l2 = mgr.issue_lease("svc:a", "s2", "unix:uid=1", None, false)?;
         assert_eq!(mgr.list_active().len(), 2);
 
         let revoked = mgr.revoke_by_hash(&l1.record.token_hash)?;
@@ -1316,8 +1385,7 @@ mod tests {
         // Step-up token is bound to (principal, action, resource) and single-use.
         let su = mgr.issue_step_up(
             "svc:admin",
-            "kms:Sign",
-            "prod/ca/root-signing",
+            StepUpApproval::new("svc:fixture-approver", "kms:Sign", "prod/ca/root-signing"),
             "unix:uid=0",
         )?;
         assert!(
@@ -1369,7 +1437,13 @@ mod tests {
             "prod/ca/root-signing",
             "unix:uid=0,pid=Some(42)",
         )?;
-        assert_eq!(consumed.bound_action.as_deref(), Some("kms:Sign"));
+        assert_eq!(
+            consumed
+                .approval
+                .as_ref()
+                .map(|approval| approval.action.as_str()),
+            Some("kms:Sign")
+        );
         assert!(
             mgr.consume_step_up(
                 &su.token,
@@ -1399,7 +1473,7 @@ mod tests {
                 for iter in 0..200usize {
                     let peer = format!("{base_peer},pid={}", 10_000 + iter);
                     let issued = mgr_c
-                        .issue_lease(&principal, "default", &peer, Some(999_999), false, false)
+                        .issue_lease(&principal, "default", &peer, Some(999_999), false)
                         .map_err(|e| format!("issue failed: {e}"))?;
                     if issued.token.starts_with("rkmst_dedup_") {
                         return Err("saw forbidden synthetic dedup token".into());
@@ -1484,7 +1558,7 @@ mod tests {
             let mgr_c = mgr.clone();
             cap_handles.push(std::thread::spawn(move || {
                 let peer = format!("mtls:cn=node-{i}");
-                mgr_c.issue_lease("svc:capped", "default", &peer, None, false, false)
+                mgr_c.issue_lease("svc:capped", "default", &peer, None, false)
             }));
         }
         let mut ok_count = 0usize;
@@ -1507,6 +1581,111 @@ mod tests {
     }
 
     #[test]
+    fn lease_revocation_recovers_proven_abort_and_requires_reopen_on_lost_ack()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let instance = Uuid::new_v4();
+        let directory = std::env::temp_dir().join(format!("kms-revoke-test-{instance}"));
+        std::fs::create_dir(&directory)?;
+        kms_os::set_private_path_permissions(&directory, 0o700)?;
+        let mek = random_locked::<32>(true)?;
+        let derive = || derive_mek_subkeys(&mek, instance.as_bytes());
+        let path = directory.join("state.redb");
+        let store = Arc::new(KmsStore::create(&path, instance, derive()?, "pq-hybrid")?);
+        let manager = LeaseManager::load(store.clone())?;
+        let lease = manager.issue_lease("svc:app", "default", "unix:uid=1", None, false)?;
+        let hash = lease.record.token_hash;
+        let dedup = lease.record.dedup_key;
+        manager
+            .fail_next_lease_deletion
+            .store(true, Ordering::Release);
+        assert!(matches!(
+            manager.revoke_by_hash(&hash),
+            Err(AuthError::Redb(_))
+        ));
+        manager.validate_token(&lease.token)?;
+        assert_eq!(manager.dedup.get(&dedup).as_deref(), Some(&hash));
+        assert_eq!(manager.revocations(), 0);
+        drop(manager);
+        drop(store);
+
+        let store = Arc::new(KmsStore::open(&path, derive()?)?);
+        let manager = LeaseManager::load(store.clone())?;
+        manager.validate_token(&lease.token)?;
+        assert_eq!(manager.dedup.get(&dedup).as_deref(), Some(&hash));
+        store.lose_next_commit_ack_for_test();
+        assert!(matches!(
+            manager.revoke_principal("svc:app"),
+            Err(AuthError::Store(StoreError::OutcomeUnknown))
+        ));
+        assert!(store.needs_reopen());
+        assert!(matches!(
+            manager.validate_token(&lease.token),
+            Err(AuthError::Store(StoreError::OutcomeUnknown))
+        ));
+        drop(manager);
+        drop(store);
+
+        let reopened = LeaseManager::load(Arc::new(KmsStore::open(&path, derive()?)?))?;
+        assert!(matches!(
+            reopened.validate_token(&lease.token),
+            Err(AuthError::InvalidLease)
+        ));
+        assert!(!reopened.dedup.contains_key(&dedup));
+        drop(reopened);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
+    fn step_up_set_requires_verified_reopen_when_commit_ack_is_lost()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let instance = Uuid::new_v4();
+        let directory = std::env::temp_dir().join(format!("kms-step-up-test-{instance}"));
+        kms_os::offline::private_dir(&directory)?;
+        let mek = random_locked::<32>(true)?;
+        let derive = || derive_mek_subkeys(&mek, instance.as_bytes());
+        let path = directory.join("state.redb");
+        let store = Arc::new(KmsStore::create(&path, instance, derive()?, "pq-hybrid")?);
+        let manager = LeaseManager::load(store.clone())?;
+        let principal = "svc:app";
+        let peer = "unix:uid=1";
+        let targets = [
+            ("kms:Decrypt", "prod/app/src"),
+            ("kms:ReEncrypt", "prod/app/dst"),
+        ];
+        let src = manager.issue_step_up(
+            principal,
+            StepUpApproval::new("svc:fixture-approver", targets[0].0, targets[0].1),
+            peer,
+        )?;
+        let dst = manager.issue_step_up(
+            principal,
+            StepUpApproval::new("svc:fixture-approver", targets[1].0, targets[1].1),
+            peer,
+        )?;
+        let tokens = [src.token.as_str(), dst.token.as_str()];
+        store.lose_next_commit_ack_for_test();
+        for _ in 0..2 {
+            assert!(matches!(
+                manager.consume_step_up_set(&tokens, principal, &targets, peer),
+                Err(AuthError::Store(StoreError::OutcomeUnknown))
+            ));
+        }
+        drop(manager);
+        drop(store);
+        let reopened = LeaseManager::load(Arc::new(KmsStore::open(&path, derive()?)?))?;
+        for (token, (action, resource)) in tokens.into_iter().zip(targets) {
+            assert!(matches!(
+                reopened.consume_step_up(token, principal, action, resource, peer),
+                Err(AuthError::InvalidLease)
+            ));
+        }
+        drop(reopened);
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn sweep_boot_purge_corruption_and_escaped_metrics() -> Result<(), Box<dyn std::error::Error>> {
         let (path, store) = temp_store()?;
         let mgr = LeaseManager::load(store.clone())?;
@@ -1517,7 +1696,6 @@ mod tests {
             "default",
             "unix:uid=2000",
             None,
-            false,
             false,
         )?;
         let metrics = mgr.render_metrics();
@@ -1538,8 +1716,7 @@ mod tests {
             expires_at_unix: 2,
             is_step_up: false,
             is_admin: false,
-            bound_action: None,
-            bound_resource: None,
+            approval: None,
         };
         let expired_blob =
             store.seal_value("leases", &expired_hash, &serde_json::to_vec(&expired_rec)?)?;
@@ -1553,10 +1730,16 @@ mod tests {
             wtxn.commit()?;
         }
 
-        // Reloading purges the expired row and counts/logs the corrupted row.
+        // Loading keeps the expired row for the authorized sweep and denies its token.
         drop(mgr);
         let reloaded = LeaseManager::load(store.clone())?;
-        assert_eq!(reloaded.expirations(), 1);
+        // The load decision holds even if the wall clock moves backwards.
+        assert!(!reloaded.active.contains_key(&expired_hash));
+        assert!(matches!(
+            reloaded.validate_token("expired-tok"),
+            Err(AuthError::InvalidLease)
+        ));
+        assert_eq!(reloaded.expirations(), 0);
         assert_eq!(reloaded.revocations(), 0);
         assert_eq!(reloaded.corrupted_rows(), 1);
         assert!(
@@ -1567,8 +1750,10 @@ mod tests {
         {
             let rtxn = store.db().begin_read()?;
             let t = rtxn.open_table(T_LEASES)?;
-            assert!(t.get(&expired_hash)?.is_none());
+            assert!(t.get(&expired_hash)?.is_some());
         }
+        assert_eq!(reloaded.sweep_expired()?, 1);
+        assert_eq!(reloaded.expirations(), 1);
 
         // Also verify `sweep_expired` removes from `T_LEASES`, `active`, and `dedup` and counts expirations.
         let active_rec = LeaseRecord {
@@ -1581,8 +1766,7 @@ mod tests {
             expires_at_unix: 2,
             is_step_up: false,
             is_admin: false,
-            bound_action: None,
-            bound_resource: None,
+            approval: None,
         };
         reloaded.replace_lease_in_db(None, &active_rec)?;
         reloaded.active.insert(expired_hash, active_rec);

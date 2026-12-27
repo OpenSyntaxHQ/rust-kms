@@ -6,7 +6,7 @@ pub mod pqc_preset;
 
 pub use engine::{
     EvalDecision, EvalRequest, PolicyDoc, PolicyError, PolicyRule, RuleConditions, RuleEffect,
-    evaluate_policies, validate_policy_set,
+    evaluate_policies, has_collection_grant, validate_policy_set,
 };
 pub use path::{
     PathError, RESOURCE_PATH_PATTERN, resource_matches, validate_resource_path,

@@ -8,7 +8,11 @@ use std::process::{Command, Stdio};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Args, Parser, Subcommand};
-use kms_audit::{verify_audit_dir, verify_audit_dir_with_hmac_key};
+use kms_audit::{
+    verify_audit_dir, verify_audit_dir_with_checkpoint,
+    verify_audit_dir_with_checkpoint_and_hmac_key, verify_audit_dir_with_hmac_key,
+};
+use kms_core::envelope::{MAX_CIPHERTEXT_LEN, MAX_ENVELOPE_BASE64_BYTES, MAX_ENVELOPE_BYTES};
 use kms_core::serde_zeroizing::{
     Base64Ref, MAX_RPC_REQUEST_BYTES, SecretBuffer, SecretText, b64_decode_zeroizing,
 };
@@ -27,7 +31,9 @@ use kms_seal::{
 };
 use kms_store::backup::{BACKUP_MODE_PQ_HPKE, BackupReader};
 use kms_store::install::{Install, Kind};
-use kms_store::{MAX_RECOVERY_EVIDENCE_BYTES, RecoveryEvidence, RecoveryReceipt, StoreError};
+use kms_store::{
+    BackupIdentity, MAX_RECOVERY_EVIDENCE_BYTES, RecoveryEvidence, RecoveryReceipt, StoreError,
+};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -121,6 +127,9 @@ enum Commands {
     Backup {
         #[arg(long)]
         output: PathBuf,
+        /// Save the origin's backup identity to a new file for independent retention.
+        #[arg(long)]
+        identity_output_file: Option<PathBuf>,
         #[command(flatten)]
         step_up: StepUpInput,
     },
@@ -163,6 +172,9 @@ enum Commands {
     Restore {
         #[arg(long)]
         input: PathBuf,
+        /// The independently retained identity and audit checkpoint for this archive.
+        #[arg(long)]
+        backup_identity_file: PathBuf,
         #[arg(long)]
         audit_dir: PathBuf,
         #[arg(long)]
@@ -282,8 +294,13 @@ enum AuditCmd {
         dir: PathBuf,
         #[arg(long)]
         instance_uuid: Uuid,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "checkpoint_seq")]
         expected_tip: Option<String>,
+        /// Verify a retained checkpoint, allowing later records in the same chain.
+        #[arg(long, requires = "checkpoint_hash")]
+        checkpoint_seq: Option<u64>,
+        #[arg(long, requires = "checkpoint_seq")]
+        checkpoint_hash: Option<String>,
         /// Optional `0600` file containing 96 hex chars (48-byte audit HMAC-SHA-384 key).
         #[arg(long)]
         audit_hmac_key_file: Option<PathBuf>,
@@ -346,19 +363,25 @@ enum PolicyCmd {
 enum KvCmd {
     Put {
         path: String,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "step_up_token_stdin")]
         value_stdin: bool,
         #[arg(long)]
         file: Option<PathBuf>,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Get {
         path: String,
         #[arg(long)]
         version: Option<u32>,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
-    List,
+    List(PageInput),
     Delete {
         path: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
 }
 
@@ -370,16 +393,24 @@ enum KeyCmd {
         alg: String,
         #[arg(long, default_value = "encrypt-decrypt")]
         usage: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     List {
         #[arg(long)]
         search: Option<String>,
+        #[command(flatten)]
+        page: PageInput,
     },
     Describe {
         alias: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Usage {
         alias: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Pubkey {
         alias: String,
@@ -387,19 +418,29 @@ enum KeyCmd {
         version: Option<u32>,
         #[arg(long)]
         out: Option<PathBuf>,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Rotate {
         alias: String,
+        #[arg(long)]
+        expected_active_version: u32,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Enable {
         alias: String,
         #[arg(long)]
         version: u32,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Retire {
         alias: String,
         #[arg(long)]
         version: u32,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Disable {
         alias: String,
@@ -450,27 +491,36 @@ enum KeyCmd {
         input: PathBuf,
         #[arg(long, default_value = "")]
         ctx: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Decrypt {
-        #[arg(long)]
-        envelope_b64: String,
+        #[command(flatten)]
+        envelope: EnvelopeInput,
         #[arg(long, default_value = "")]
         ctx: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     ReEncrypt {
-        #[arg(long)]
-        envelope_b64: String,
+        #[command(flatten)]
+        envelope: EnvelopeInput,
         #[arg(long)]
         dest: String,
         #[arg(long, default_value = "")]
         source_ctx: String,
         #[arg(long, default_value = "")]
         dest_ctx: String,
+        /// Read each required step-up token from its own private file, at most two.
+        #[arg(long = "step-up-token-file")]
+        step_up_token_files: Vec<PathBuf>,
     },
     GenDek {
         alias: String,
         #[arg(long, default_value = "")]
         ctx: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Sign {
         alias: String,
@@ -491,11 +541,15 @@ enum KeyCmd {
         message_b64: String,
         #[arg(long)]
         signature_b64: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Mac {
         alias: String,
         #[arg(long)]
         message_b64: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Derive {
         alias: String,
@@ -503,9 +557,13 @@ enum KeyCmd {
         info_b64: String,
         #[arg(long)]
         out_len: usize,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Encap {
         alias: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
     Decap {
         alias: String,
@@ -513,6 +571,8 @@ enum KeyCmd {
         version: u32,
         #[arg(long)]
         ciphertext_b64: String,
+        #[command(flatten)]
+        step_up: StepUpInput,
     },
 }
 
@@ -550,6 +610,14 @@ enum LeaseCmd {
         #[arg(long)]
         token_output_file: PathBuf,
     },
+}
+
+#[derive(Debug, Args)]
+struct PageInput {
+    #[arg(long)]
+    page_size: Option<usize>,
+    #[arg(long)]
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -641,6 +709,40 @@ fn read_capped_string(
             let _scrub = Zeroizing::new(e.into_bytes());
             Err(format!("{label} contains invalid UTF-8").into())
         }
+    }
+}
+
+#[derive(Args, Debug)]
+#[group(required = true, multiple = false)]
+struct EnvelopeInput {
+    /// Supply the Base64 envelope as an argument.
+    #[arg(long)]
+    envelope_b64: Option<String>,
+    /// Read the Base64 envelope from a file.
+    #[arg(long)]
+    envelope_file: Option<PathBuf>,
+}
+
+impl EnvelopeInput {
+    fn read(self) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+        let input = match (self.envelope_b64, self.envelope_file) {
+            (Some(encoded), None) => Zeroizing::new(encoded),
+            (None, Some(path)) => read_capped_string(
+                std::fs::File::open(path)?,
+                (MAX_ENVELOPE_BASE64_BYTES + 2) as u64,
+                "envelope file",
+            )?,
+            _ => return Err("choose one envelope source".into()),
+        };
+        let encoded = input.trim();
+        if encoded.len() > MAX_ENVELOPE_BASE64_BYTES {
+            return Err("encoded envelope exceeds its size limit".into());
+        }
+        let envelope = B64.decode(encoded)?;
+        if envelope.len() > MAX_ENVELOPE_BYTES {
+            return Err("envelope exceeds its size limit".into());
+        }
+        Ok(envelope)
     }
 }
 
@@ -977,6 +1079,9 @@ enum RecoveryCmd {
     Status,
     Rollback,
     Resume {
+        /// Required when resuming an archive restore or extraction.
+        #[arg(long)]
+        backup_identity_file: Option<PathBuf>,
         #[arg(long)]
         audit_hmac_key_file: Option<PathBuf>,
         #[arg(long)]
@@ -1211,7 +1316,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let res = client.seal(token.as_deref().map(String::as_str)).await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
         }
-        Commands::Backup { output, step_up } => {
+        Commands::Backup {
+            output,
+            identity_output_file,
+            step_up,
+        } => {
+            if let Some(path) = &identity_output_file {
+                match path.symlink_metadata() {
+                    Ok(_) => return Err("backup identity output already exists".into()),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
             let client = client_for();
             let token = step_up.read()?;
             let res = client
@@ -1221,6 +1337,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 )
                 .await?;
             println!("{}", serde_json::to_string_pretty(&res)?);
+            if let Some(path) = identity_output_file {
+                let identity: BackupIdentity = serde_json::from_value(res["identity"].clone())
+                    .map_err(|_| "backup completed but returned an invalid backup identity")?;
+                kms_os::offline::create_private(&path, &serde_json::to_vec(&identity)?)
+                    .map_err(|error| format!("backup completed but the backup identity file was not acknowledged: {error}"))?;
+            }
         }
         Commands::BackupEvidence { sub } => match sub {
             BackupEvidenceCmd::Prepare {
@@ -1273,17 +1395,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 dir,
                 instance_uuid,
                 expected_tip,
+                checkpoint_seq,
+                checkpoint_hash,
                 audit_hmac_key_file,
             } => {
                 let hmac_key = load_audit_hmac_key(audit_hmac_key_file.as_deref())?;
-                let tip = match hmac_key.as_ref() {
-                    Some(k) => verify_audit_dir_with_hmac_key(
+                let tip = match (
+                    hmac_key.as_deref(),
+                    checkpoint_seq.zip(checkpoint_hash.as_deref()),
+                ) {
+                    (Some(key), Some((seq, hash))) => {
+                        verify_audit_dir_with_checkpoint_and_hmac_key(
+                            &dir,
+                            instance_uuid,
+                            seq,
+                            hash,
+                            key,
+                        )?
+                    }
+                    (None, Some((seq, hash))) => {
+                        verify_audit_dir_with_checkpoint(&dir, instance_uuid, seq, hash)?
+                    }
+                    (Some(key), None) => verify_audit_dir_with_hmac_key(
                         &dir,
                         instance_uuid,
                         expected_tip.as_deref(),
-                        k,
+                        key,
                     )?,
-                    None => verify_audit_dir(&dir, instance_uuid, expected_tip.as_deref())?,
+                    (None, None) => verify_audit_dir(&dir, instance_uuid, expected_tip.as_deref())?,
                 };
                 println!(
                     "VERIFIED: segments={} records={} tip_seq={} tip_hash={}",
@@ -1391,28 +1530,48 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Key { sub } => {
             let client = client_for();
             match sub {
-                KeyCmd::Create { path, alg, usage } => {
-                    let res = client.create_key(&path, &alg, &usage).await?;
+                KeyCmd::Create {
+                    path,
+                    alg,
+                    usage,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
+                    let res = client
+                        .create_key(&path, &alg, &usage, token.as_deref().map(String::as_str))
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::List { search } => {
-                    let res = client.list_keys(search.as_deref()).await?;
+                KeyCmd::List { search, page } => {
+                    let res = client
+                        .list_keys(search.as_deref(), page.page_size, page.cursor.as_deref())
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::Describe { alias } => {
-                    let res = client.describe_key(&alias).await?;
+                KeyCmd::Describe { alias, step_up } => {
+                    let token = step_up.read()?;
+                    let res = client
+                        .describe_key(&alias, token.as_deref().map(String::as_str))
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::Usage { alias } => {
-                    let res = client.get_usage(&alias).await?;
+                KeyCmd::Usage { alias, step_up } => {
+                    let token = step_up.read()?;
+                    let res = client
+                        .get_usage(&alias, token.as_deref().map(String::as_str))
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
                 KeyCmd::Pubkey {
                     alias,
                     version,
                     out,
+                    step_up,
                 } => {
-                    let res = client.get_public_key(&alias, version).await?;
+                    let token = step_up.read()?;
+                    let res = client
+                        .get_public_key(&alias, version, token.as_deref().map(String::as_str))
+                        .await?;
                     if let Some(path) = out {
                         write_file_0600_atomic(
                             &path,
@@ -1421,28 +1580,50 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::Rotate { alias } => {
-                    let res = client.rotate_key(&alias, None).await?;
+                KeyCmd::Rotate {
+                    alias,
+                    expected_active_version,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
+                    let res = client
+                        .rotate_key(
+                            &alias,
+                            expected_active_version,
+                            None,
+                            token.as_deref().map(String::as_str),
+                        )
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::Enable { alias, version } => {
+                KeyCmd::Enable {
+                    alias,
+                    version,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
                     let res = client
                         .update_key_state(
                             &serde_json::json!({
                                 "key_ref": alias, "version": version, "state": "Enabled"
                             }),
-                            None,
+                            token.as_deref().map(String::as_str),
                         )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::Retire { alias, version } => {
+                KeyCmd::Retire {
+                    alias,
+                    version,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
                     let res = client
                         .update_key_state(
                             &serde_json::json!({
                                 "key_ref": alias, "version": version, "state": "RetiredDecryptOnly"
                             }),
-                            None,
+                            token.as_deref().map(String::as_str),
                         )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
@@ -1517,38 +1698,90 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::Encrypt { alias, input, ctx } => {
-                    let data = std::fs::read(&input)?;
-                    let env = client.encrypt(&alias, &data, &parse_ctx(&ctx)?).await?;
+                KeyCmd::Encrypt {
+                    alias,
+                    input,
+                    ctx,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
+                    let data = read_capped_bytes(
+                        std::fs::File::open(input)?,
+                        MAX_CIPHERTEXT_LEN as u64,
+                        "plaintext file",
+                    )?;
+                    let env = client
+                        .encrypt(
+                            &alias,
+                            &data,
+                            &parse_ctx(&ctx)?,
+                            token.as_deref().map(String::as_str),
+                        )
+                        .await?;
                     println!("{}", B64.encode(env));
                 }
-                KeyCmd::Decrypt { envelope_b64, ctx } => {
+                KeyCmd::Decrypt {
+                    envelope,
+                    ctx,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
                     harden_process_memory_and_dumps()?;
-                    let env = B64.decode(envelope_b64.trim())?;
-                    let pt = client.decrypt(&env, &parse_ctx(&ctx)?).await?;
+                    let env = envelope.read()?;
+                    let pt = client
+                        .decrypt(
+                            &env,
+                            &parse_ctx(&ctx)?,
+                            token.as_deref().map(String::as_str),
+                        )
+                        .await?;
                     std::io::stdout().write_all(pt.as_slice())?;
                 }
                 KeyCmd::ReEncrypt {
-                    envelope_b64,
+                    envelope,
                     dest,
                     source_ctx,
                     dest_ctx,
+                    step_up_token_files,
                 } => {
-                    let env = B64.decode(envelope_b64.trim())?;
+                    if step_up_token_files.len() > 2 {
+                        return Err("re-encryption accepts at most two step-up token files".into());
+                    }
+                    let tokens = step_up_token_files
+                        .iter()
+                        .map(|path| read_step_up_token(false, Some(path)))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let tokens: Vec<_> = tokens
+                        .iter()
+                        .flatten()
+                        .map(|token| token.as_str())
+                        .collect();
+                    let env = envelope.read()?;
                     let re = client
                         .re_encrypt(
                             &env,
                             &parse_ctx(&source_ctx)?,
                             &dest,
                             &parse_ctx(&dest_ctx)?,
+                            &tokens,
                         )
                         .await?;
                     println!("{}", B64.encode(re));
                 }
-                KeyCmd::GenDek { alias, ctx } => {
+                KeyCmd::GenDek {
+                    alias,
+                    ctx,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
                     harden_process_memory_and_dumps()?;
-                    let (dek, wrapped) =
-                        client.generate_data_key(&alias, &parse_ctx(&ctx)?).await?;
+                    let (dek, wrapped) = client
+                        .generate_data_key(
+                            &alias,
+                            &parse_ctx(&ctx)?,
+                            token.as_deref().map(String::as_str),
+                        )
+                        .await?;
                     #[derive(serde::Serialize)]
                     struct Output<'a> {
                         plaintext_dek_b64: Base64Ref<'a>,
@@ -1592,20 +1825,37 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     version,
                     message_b64,
                     signature_b64,
+                    step_up,
                 } => {
+                    let token = step_up.read()?;
                     let message_b64 = Zeroizing::new(message_b64);
                     let msg = b64_decode_zeroizing(message_b64.trim())?;
                     let sig = B64.decode(signature_b64.trim())?;
-                    let ok = client.verify(&alias, version, &msg, &sig).await?;
+                    let ok = client
+                        .verify(
+                            &alias,
+                            version,
+                            &msg,
+                            &sig,
+                            token.as_deref().map(String::as_str),
+                        )
+                        .await?;
                     println!("{}", serde_json::json!({ "valid": ok }));
                     if !ok {
                         std::process::exit(1);
                     }
                 }
-                KeyCmd::Mac { alias, message_b64 } => {
+                KeyCmd::Mac {
+                    alias,
+                    message_b64,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
                     let message_b64 = Zeroizing::new(message_b64);
                     let msg = b64_decode_zeroizing(message_b64.trim())?;
-                    let (tag, ver) = client.mac_generate(&alias, &msg).await?;
+                    let (tag, ver) = client
+                        .mac_generate(&alias, &msg, token.as_deref().map(String::as_str))
+                        .await?;
                     println!(
                         "{}",
                         serde_json::json!({ "mac_b64": B64.encode(tag), "key_version": ver })
@@ -1615,11 +1865,15 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     alias,
                     info_b64,
                     out_len,
+                    step_up,
                 } => {
+                    let token = step_up.read()?;
                     harden_process_memory_and_dumps()?;
                     let info_b64 = Zeroizing::new(info_b64);
                     let info = b64_decode_zeroizing(info_b64.trim())?;
-                    let (dk, ver) = client.derive_key(&alias, &info, out_len).await?;
+                    let (dk, ver) = client
+                        .derive_key(&alias, &info, out_len, token.as_deref().map(String::as_str))
+                        .await?;
                     #[derive(serde::Serialize)]
                     struct Output<'a> {
                         derived_key_b64: Base64Ref<'a>,
@@ -1633,8 +1887,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         false,
                     )?;
                 }
-                KeyCmd::Encap { alias } => {
-                    let (ct, ss, ver) = client.encapsulate(&alias).await?;
+                KeyCmd::Encap { alias, step_up } => {
+                    let token = step_up.read()?;
+                    let (ct, ss, ver) = client
+                        .encapsulate(&alias, token.as_deref().map(String::as_str))
+                        .await?;
                     #[derive(serde::Serialize)]
                     struct Output<'a> {
                         kem_ciphertext_b64: Base64Ref<'a>,
@@ -1654,9 +1911,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     alias,
                     version,
                     ciphertext_b64,
+                    step_up,
                 } => {
+                    let token = step_up.read()?;
                     let ct = B64.decode(ciphertext_b64.trim())?;
-                    let ss = client.decapsulate(&alias, version, &ct).await?;
+                    let ss = client
+                        .decapsulate(&alias, version, &ct, token.as_deref().map(String::as_str))
+                        .await?;
                     #[derive(serde::Serialize)]
                     struct Output<'a> {
                         shared_secret_b64: Base64Ref<'a>,
@@ -1677,7 +1938,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     path,
                     value_stdin,
                     file,
+                    step_up,
                 } => {
+                    let token = step_up.read()?;
                     harden_process_memory_and_dumps()?;
                     let val = if value_stdin {
                         read_capped_bytes(
@@ -1694,20 +1957,34 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     } else {
                         return Err("pass --value-stdin or --file <path>".into());
                     };
-                    let res = client.kv_put(&path, val.as_slice()).await?;
+                    let res = client
+                        .kv_put(&path, val.as_slice(), token.as_deref().map(String::as_str))
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KvCmd::Get { path, version } => {
+                KvCmd::Get {
+                    path,
+                    version,
+                    step_up,
+                } => {
+                    let token = step_up.read()?;
                     harden_process_memory_and_dumps()?;
-                    let val = client.kv_get_version(&path, version).await?;
+                    let val = client
+                        .kv_get_version(&path, version, token.as_deref().map(String::as_str))
+                        .await?;
                     std::io::stdout().write_all(val.as_slice())?;
                 }
-                KvCmd::List => {
-                    let res = client.kv_list().await?;
+                KvCmd::List(page) => {
+                    let res = client
+                        .kv_list(page.page_size, page.cursor.as_deref())
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KvCmd::Delete { path } => {
-                    let res = client.kv_delete(&path).await?;
+                KvCmd::Delete { path, step_up } => {
+                    let token = step_up.read()?;
+                    let res = client
+                        .kv_delete(&path, token.as_deref().map(String::as_str))
+                        .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
             }
@@ -1790,13 +2067,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     drop(approval);
                     kms_os::offline::create_private(&token_output_file, issued.token.as_bytes())
                         .map_err(|e| format!(
-                            "token delivery failed after issuance (trace {}). Obtain a fresh approval. {e}",
-                            issued.trace_id
+                            "token delivery failed after issuance (approval {}, trace {}). Obtain a fresh approval. {e}",
+                            issued.approval_id, issued.trace_id
                         ))?;
                     println!(
                         "{}",
                         serde_json::json!({
                             "trace_id": issued.trace_id,
+                            "approval_id": issued.approval_id,
                             "expires_at_unix": issued.expires_at_unix,
                         })
                     );
@@ -1805,6 +2083,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Restore {
             input,
+            backup_identity_file,
             audit_dir,
             target_dir,
             shamir_shares_stdin,
@@ -1866,15 +2145,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Ok((alg, B64.decode(text.trim())?))
                 })
                 .transpose()?;
+            let identity = recovery::read_backup_identity(&backup_identity_file)?;
             let reader = BackupReader::open(
                 &input,
                 pin.as_ref().map(|(alg, key)| (*alg, key.as_slice())),
             )?;
+            reader.verify_identity(&identity)?;
             let manifest = reader.manifest();
-            let receipt_identity = recovery_receipt_output_file
-                .as_ref()
-                .map(|_| reader.identity())
-                .transpose()?;
             let is_recipient = manifest.backup_mode == BACKUP_MODE_PQ_HPKE;
             if is_recipient != recipient_key_file.is_some()
                 || is_recipient
@@ -1931,8 +2208,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 lock,
                 uuid,
                 Kind::Restore {
-                    seq: manifest.audit_seq,
-                    tip: manifest.audit_tip_hash.clone(),
+                    backup: identity.clone(),
                 },
                 Some(&audit_dir),
                 audit_key.is_some(),
@@ -1973,11 +2249,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 .map_err(|e| {
                     format!("restore published, audit or cleanup reconciliation required: {e}")
                 })?;
-            if let Some(path) = recovery_receipt_output_file
-                && let Some(backup) = receipt_identity
-            {
+            if let Some(path) = recovery_receipt_output_file {
                 let receipt = RecoveryReceipt {
-                    backup,
+                    backup: identity,
                     restore_id: restore_generation,
                 };
                 kms_os::offline::create_private(&path, &serde_json::to_vec(&receipt)?)
@@ -2046,6 +2320,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 RecoveryCmd::Rollback => op.rollback()?,
                 RecoveryCmd::Resume {
+                    backup_identity_file,
                     audit_hmac_key_file,
                     shamir_shares_file,
                     passphrase_file,
@@ -2054,6 +2329,24 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } => {
                     op.check_published()?;
                     let j = op.journal();
+                    match (j.kind.backup(), backup_identity_file.as_deref()) {
+                        (Some(expected), Some(path)) => {
+                            if recovery::read_backup_identity(path)? != *expected {
+                                return Err(StoreError::BackupIdentityMismatch.into());
+                            }
+                        }
+                        (Some(_), None) => {
+                            return Err(
+                                "resume requires the independently retained backup identity".into(),
+                            );
+                        }
+                        (None, Some(_)) => {
+                            return Err(
+                                "initialization resume does not use a backup identity".into()
+                            );
+                        }
+                        (None, None) => {}
+                    }
                     if usize::from(shamir_shares_file.is_some())
                         + usize::from(passphrase_file.is_some())
                         + usize::from(tpm)
@@ -2081,7 +2374,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let keys = derive_mek_subkeys(&mek, j.instance.as_bytes())?;
                     let restore_generation = (!matches!(j.kind, Kind::Init)).then_some(j.id);
                     recovery::verify_target(op.target(), keys, j.instance, restore_generation)?;
-                    if matches!(j.kind, Kind::Extract) {
+                    if matches!(j.kind, Kind::Extract { .. }) {
                         op.finish()?;
                         return Ok(());
                     }
@@ -2268,7 +2561,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let client = client_for();
             let mut values = std::collections::BTreeMap::new();
             for (name, path) in selectors {
-                let value = client.kv_get(path).await?;
+                let value = client.kv_get(path, None).await?;
                 values.insert(name, value);
             }
             let (program, args) = command.split_first().ok_or("missing command after --")?;
@@ -2288,6 +2581,49 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
+    fn envelope_input_supports_maximum_files_and_enforces_a_single_source()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!("kms-cli-envelope-{}", Uuid::new_v4()));
+        kms_os::offline::private_dir(&directory)?;
+        let file = directory.join("envelope");
+        let contents = vec![0; MAX_ENVELOPE_BYTES];
+        std::fs::write(&file, format!("{}\r\n", B64.encode(&contents)))?;
+        let path = file.to_str().ok_or("invalid fixture path")?;
+        let cli = Cli::try_parse_from(["kms-cli", "key", "decrypt", "--envelope-file", path])?;
+        let Some(Commands::Key {
+            sub: KeyCmd::Decrypt { envelope, .. },
+        }) = cli.cmd
+        else {
+            return Err("unexpected command".into());
+        };
+        assert!(envelope.read()? == contents);
+        assert!(Cli::try_parse_from(["kms-cli", "key", "decrypt"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "kms-cli",
+                "key",
+                "decrypt",
+                "--envelope-file",
+                path,
+                "--envelope-b64",
+                "AA==",
+            ])
+            .is_err()
+        );
+        std::fs::write(&file, vec![b'A'; MAX_ENVELOPE_BASE64_BYTES + 3])?;
+        assert!(
+            EnvelopeInput {
+                envelope_b64: None,
+                envelope_file: Some(file)
+            }
+            .read()
+            .is_err()
+        );
+        std::fs::remove_dir_all(directory)?;
+        Ok(())
+    }
+
+    #[test]
     fn step_up_input_requires_a_private_bounded_file() -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("kms-cli-step-up-{}", Uuid::new_v4()));
         kms_os::offline::private_dir(&dir)?;
@@ -2305,6 +2641,34 @@ mod tests {
         assert!(read_step_up_token(false, Some(&oversized)).is_err());
         std::fs::remove_dir_all(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn key_commands_accept_protected_approval_and_require_rotation_version() {
+        assert!(
+            Cli::try_parse_from([
+                "kms-cli",
+                "key",
+                "describe",
+                "prod/app/db",
+                "--step-up-token-file",
+                "token",
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["kms-cli", "key", "rotate", "prod/app/db",]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "kms-cli",
+                "key",
+                "rotate",
+                "prod/app/db",
+                "--expected-active-version",
+                "1",
+                "--step-up-token-stdin",
+            ])
+            .is_ok()
+        );
     }
 
     #[test]

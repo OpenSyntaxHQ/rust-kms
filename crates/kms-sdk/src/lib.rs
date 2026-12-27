@@ -11,8 +11,10 @@ use bytes::Bytes;
 use http::HeaderValue;
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
+use kms_core::envelope::{MAX_CIPHERTEXT_LEN, MAX_ENVELOPE_BYTES};
 use kms_core::serde_zeroizing::{
     Base64Ref, MAX_RPC_REQUEST_BYTES, MAX_RPC_RESPONSE_BYTES, SecretBuffer, SecretText,
+    rpc_request_body_limit,
 };
 use kms_core::{AEAD_NONCE_LEN, aes256_gcm_open_raw, aes256_gcm_seal_raw, fill_random, sha384};
 pub use kms_core::{EncryptionContext, KmsEnvelopeV1};
@@ -81,11 +83,18 @@ impl Reply {
     }
 }
 
-fn request_body(value: &impl Serialize) -> Result<Bytes, SdkError> {
-    let mut body = SecretBuffer::new(MAX_RPC_REQUEST_BYTES);
+fn request_body(value: &impl Serialize, limit: usize) -> Result<Bytes, SdkError> {
+    let mut body = SecretBuffer::new(limit);
     serde_json::to_writer(&mut body, value)
         .map_err(|_| SdkError::InvalidInput("could not encode request within body limit".into()))?;
     Ok(Bytes::from_owner(body))
+}
+
+fn check_context(context: &EncryptionContext) -> Result<(), SdkError> {
+    context
+        .canonical_len()
+        .map(|_| ())
+        .map_err(|error| SdkError::InvalidInput(error.to_string()))
 }
 
 fn credential_header(token: SecretText) -> Result<HeaderValue, SdkError> {
@@ -108,6 +117,7 @@ struct LeaseReply {
 #[derive(Deserialize)]
 struct StepUpReply {
     step_up_token: SecretText,
+    approval_id: Uuid,
     expires_at_unix: u64,
 }
 
@@ -162,6 +172,7 @@ fn fixed_secret(reply: &Reply, bytes: &[u8]) -> Result<Zeroizing<[u8; 32]>, SdkE
 pub struct IssuedStepUp {
     pub token: Zeroizing<String>,
     pub trace_id: Uuid,
+    pub approval_id: Uuid,
     pub expires_at_unix: u64,
 }
 
@@ -170,6 +181,7 @@ impl std::fmt::Debug for IssuedStepUp {
         f.debug_struct("IssuedStepUp")
             .field("token", &"[REDACTED]")
             .field("trace_id", &self.trace_id)
+            .field("approval_id", &self.approval_id)
             .field("expires_at_unix", &self.expires_at_unix)
             .finish()
     }
@@ -483,7 +495,10 @@ impl KmsClient {
         step_up: Option<&str>,
         payload: Option<&serde_json::Value>,
     ) -> Result<Reply, SdkError> {
-        let bytes = payload.map(request_body).transpose()?.unwrap_or_default();
+        let bytes = payload
+            .map(|value| request_body(value, MAX_RPC_REQUEST_BYTES))
+            .transpose()?
+            .unwrap_or_default();
         self.authenticated(method, path, step_up, bytes, "application/json")
             .await
     }
@@ -496,21 +511,36 @@ impl KmsClient {
         bytes: Bytes,
         content_type: &'static str,
     ) -> Result<Reply, SdkError> {
+        self.authenticated_with_step_up(method, path, step_up.as_slice(), bytes, content_type)
+            .await
+    }
+
+    async fn authenticated_with_step_up(
+        &self,
+        method: &str,
+        path: &str,
+        step_up: &[&str],
+        bytes: Bytes,
+        content_type: &'static str,
+    ) -> Result<Reply, SdkError> {
         let validated = Self::validate_uri_path(path)?;
-        let step_up = step_up.map(borrowed_credential_header).transpose()?;
+        let step_up = step_up
+            .iter()
+            .map(|token| borrowed_credential_header(token))
+            .collect::<Result<Vec<_>, _>>()?;
         let route = validated.split('?').next().unwrap_or_default();
         let mut token = self.ensure_token().await?;
         let trace_id = Uuid::new_v4();
-        let mut refresh = step_up.is_none()
+        let mut refresh = step_up.is_empty()
             // Only handlers whose sole 401 is authenticate_lease before work.
-            && (matches!(route, "/v1/keys"|"/v1/kv"|"/v1/rotate"|"/v1/key-state"|"/v1/seal"|"/v1/encrypt"|"/v1/decrypt"|"/v1/generate-data-key"|"/v1/re-encrypt"|"/v1/sign"|"/v1/verify"|"/v1/encapsulate"|"/v1/decapsulate"|"/v1/hpke-open"|"/v1/mac"|"/v1/mac/verify"|"/v1/derive-key"|"/v1/leases"|"/v1/lease/revoke"|"/v1/lease/revoke-hash"|"/v1/backup"|"/v1/backup/evidence"|"/v1/policy"|"/v1/policy/apply"|"/v1/pqc-preset") || route.starts_with("/v1/keys/") || route.starts_with("/v1/kv/"));
+            && (matches!(route, "/v1/keys"|"/v1/keys/describe"|"/v1/keys/usage"|"/v1/keys/public-key"|"/v1/kv"|"/v1/rotate"|"/v1/key-state"|"/v1/seal"|"/v1/encrypt"|"/v1/decrypt"|"/v1/generate-data-key"|"/v1/re-encrypt"|"/v1/sign"|"/v1/verify"|"/v1/encapsulate"|"/v1/decapsulate"|"/v1/hpke-open"|"/v1/mac"|"/v1/mac/verify"|"/v1/derive-key"|"/v1/leases"|"/v1/lease/revoke"|"/v1/lease/revoke-hash"|"/v1/backup"|"/v1/backup/evidence"|"/v1/policy"|"/v1/policy/apply"|"/v1/pqc-preset") || route.starts_with("/v1/kv/"));
         loop {
             let result = self
                 .dispatch(
                     method,
                     &validated,
                     Some(&token),
-                    step_up.as_ref(),
+                    &step_up,
                     bytes.clone(),
                     content_type,
                     trace_id,
@@ -538,7 +568,7 @@ impl KmsClient {
             "POST",
             path,
             step_up,
-            request_body(payload)?,
+            request_body(payload, rpc_request_body_limit(path))?,
             "application/json",
         )
         .await
@@ -564,11 +594,14 @@ impl KmsClient {
             passphrase: Option<&'a str>,
             hardware: bool,
         }
-        let body = request_body(&UnsealRequest {
-            shamir_shares,
-            passphrase,
-            hardware,
-        })?;
+        let body = request_body(
+            &UnsealRequest {
+                shamir_shares,
+                passphrase,
+                hardware,
+            },
+            MAX_RPC_REQUEST_BYTES,
+        )?;
         self.send_unauthenticated("POST", "/v1/unseal", body)
             .await
             .and_then(|r| r.read())
@@ -618,6 +651,7 @@ impl KmsClient {
         let issued: StepUpReply = reply.read()?;
         Ok(IssuedStepUp {
             trace_id: reply.trace_id,
+            approval_id: issued.approval_id,
             token: issued.step_up_token.into_inner(),
             expires_at_unix: issued.expires_at_unix,
         })
@@ -628,43 +662,58 @@ impl KmsClient {
         alias: &str,
         alg: &str,
         usage: &str,
+        step_up: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        self.post_json(
+        self.post_json_with_stepup(
             "/v1/keys",
+            step_up,
             &serde_json::json!({ "alias": alias, "alg": alg, "usage": usage }),
         )
         .await
     }
 
-    pub async fn list_keys(&self, search: Option<&str>) -> Result<serde_json::Value, SdkError> {
-        let path = match search {
-            Some(s) if !s.is_empty() => format!("/v1/keys?search={}", url_encode_query(s)),
-            _ => "/v1/keys".to_string(),
-        };
-        self.get_json(&path).await
+    pub async fn list_keys(
+        &self,
+        search: Option<&str>,
+        page_size: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        let path = collection_uri("/v1/keys", search, page_size, cursor);
+        self.get_json(&path, None).await
     }
 
-    pub async fn describe_key(&self, key_ref: &str) -> Result<serde_json::Value, SdkError> {
-        let p = Self::encode_segment_path(key_ref)?;
-        self.get_json(&format!("/v1/keys/{p}")).await
+    pub async fn describe_key(
+        &self,
+        key_ref: &str,
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        let key_ref = url_encode_query(key_ref);
+        self.get_json(&format!("/v1/keys/describe?key_ref={key_ref}"), step_up)
+            .await
     }
 
     pub async fn get_public_key(
         &self,
         key_ref: &str,
         version: Option<u32>,
+        step_up: Option<&str>,
     ) -> Result<PublicKeyResponse, SdkError> {
-        let p = Self::encode_segment_path(key_ref)?;
+        let key_ref = url_encode_query(key_ref);
         let path = match version {
-            Some(v) => format!("/v1/keys/{p}/public-key?version={v}"),
-            None => format!("/v1/keys/{p}/public-key"),
+            Some(v) => format!("/v1/keys/public-key?key_ref={key_ref}&version={v}"),
+            None => format!("/v1/keys/public-key?key_ref={key_ref}"),
         };
-        self.get_json(&path).await
+        self.get_json(&path, step_up).await
     }
 
-    pub async fn get_usage(&self, key_ref: &str) -> Result<serde_json::Value, SdkError> {
-        let p = Self::encode_segment_path(key_ref)?;
-        self.get_json(&format!("/v1/keys/{p}/usage")).await
+    pub async fn get_usage(
+        &self,
+        key_ref: &str,
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        let key_ref = url_encode_query(key_ref);
+        self.get_json(&format!("/v1/keys/usage?key_ref={key_ref}"), step_up)
+            .await
     }
 
     /// Envelope-encrypts a payload via KMS (`POST /v1/encrypt`).
@@ -673,7 +722,14 @@ impl KmsClient {
         key_ref: &str,
         plaintext: &[u8],
         ctx: &EncryptionContext,
+        step_up: Option<&str>,
     ) -> Result<Vec<u8>, SdkError> {
+        if plaintext.len() > MAX_CIPHERTEXT_LEN {
+            return Err(SdkError::InvalidInput(
+                "plaintext exceeds its size limit".into(),
+            ));
+        }
+        check_context(ctx)?;
         #[derive(Serialize)]
         struct Request<'a> {
             key_ref: &'a str,
@@ -685,7 +741,7 @@ impl KmsClient {
             plaintext_b64: Base64Ref(plaintext),
             encryption_context: ctx,
         };
-        let val = self.typed_post("/v1/encrypt", None, &payload).await?;
+        let val = self.typed_post("/v1/encrypt", step_up, &payload).await?;
         val.decode(|val| {
             let env_b64 = val["envelope_b64"]
                 .as_str()
@@ -699,12 +755,24 @@ impl KmsClient {
         &self,
         envelope: &[u8],
         ctx: &EncryptionContext,
+        step_up: Option<&str>,
     ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
-        let payload = serde_json::json!({
-            "envelope_b64": B64.encode(envelope),
-            "encryption_context": ctx.0,
-        });
-        let val = self.typed_post("/v1/decrypt", None, &payload).await?;
+        if envelope.len() > MAX_ENVELOPE_BYTES {
+            return Err(SdkError::InvalidInput(
+                "envelope exceeds its size limit".into(),
+            ));
+        }
+        check_context(ctx)?;
+        #[derive(Serialize)]
+        struct Request<'a> {
+            envelope_b64: Base64Ref<'a>,
+            encryption_context: &'a EncryptionContext,
+        }
+        let payload = Request {
+            envelope_b64: Base64Ref(envelope),
+            encryption_context: ctx,
+        };
+        let val = self.typed_post("/v1/decrypt", step_up, &payload).await?;
         Ok(val.read::<PlaintextReply>()?.plaintext_b64)
     }
 
@@ -715,17 +783,41 @@ impl KmsClient {
         source_ctx: &EncryptionContext,
         dest_key_ref: &str,
         dest_ctx: &EncryptionContext,
+        step_up: &[&str],
     ) -> Result<Vec<u8>, SdkError> {
+        if step_up.len() > 2 {
+            return Err(SdkError::InvalidInput(
+                "re-encryption accepts at most two step-up tokens".into(),
+            ));
+        }
+        if source_envelope.len() > MAX_ENVELOPE_BYTES {
+            return Err(SdkError::InvalidInput(
+                "envelope exceeds its size limit".into(),
+            ));
+        }
+        check_context(source_ctx)?;
+        check_context(dest_ctx)?;
+        #[derive(Serialize)]
+        struct Request<'a> {
+            source_envelope_b64: Base64Ref<'a>,
+            source_ctx: &'a EncryptionContext,
+            dest_key_ref: &'a str,
+            dest_ctx: &'a EncryptionContext,
+        }
+        let route = "/v1/re-encrypt";
+        let payload = Request {
+            source_envelope_b64: Base64Ref(source_envelope),
+            source_ctx,
+            dest_key_ref,
+            dest_ctx,
+        };
         let val = self
-            .typed_post(
-                "/v1/re-encrypt",
-                None,
-                &serde_json::json!({
-                    "source_envelope_b64": B64.encode(source_envelope),
-                    "source_ctx": source_ctx.0,
-                    "dest_key_ref": dest_key_ref,
-                    "dest_ctx": dest_ctx.0,
-                }),
+            .authenticated_with_step_up(
+                "POST",
+                route,
+                step_up,
+                request_body(&payload, rpc_request_body_limit(route))?,
+                "application/json",
             )
             .await?;
         val.decode(|val| {
@@ -741,13 +833,14 @@ impl KmsClient {
         &self,
         key_ref: &str,
         ctx: &EncryptionContext,
+        step_up: Option<&str>,
     ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), SdkError> {
         let payload = serde_json::json!({
             "key_ref": key_ref,
             "encryption_context": ctx.0,
         });
         let val = self
-            .typed_post("/v1/generate-data-key", None, &payload)
+            .typed_post("/v1/generate-data-key", step_up, &payload)
             .await?;
         let issued: DataKeyReply = val.read()?;
         let dek = fixed_secret(&val, &issued.plaintext_dek_b64)?;
@@ -790,7 +883,7 @@ impl KmsClient {
         let (dek_bytes, wrapped) = match cached {
             Some(pair) => pair,
             None => {
-                let (fresh, wrapped) = self.generate_data_key(key_ref, ctx).await?;
+                let (fresh, wrapped) = self.generate_data_key(key_ref, ctx, None).await?;
                 let mut locked = LockedBuf::<32>::zeroed()?;
                 locked.as_bytes_mut().copy_from_slice(fresh.as_slice());
                 let mut guard = self
@@ -839,8 +932,9 @@ impl KmsClient {
         nonce: &[u8; AEAD_NONCE_LEN],
         ciphertext_and_tag: &[u8],
         ctx: &EncryptionContext,
+        step_up: Option<&str>,
     ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
-        let dek_vec = self.decrypt(wrapped_dek, ctx).await?;
+        let dek_vec = self.decrypt(wrapped_dek, ctx, step_up).await?;
         if dek_vec.len() != 32 {
             return Err(SdkError::Http("unwrapped DEK length != 32".into()));
         }
@@ -887,6 +981,7 @@ impl KmsClient {
         key_version: u32,
         message: &[u8],
         signature: &[u8],
+        step_up: Option<&str>,
     ) -> Result<bool, SdkError> {
         #[derive(Serialize)]
         struct Request<'a> {
@@ -898,7 +993,7 @@ impl KmsClient {
         let val = self
             .typed_post(
                 "/v1/verify",
-                None,
+                step_up,
                 &Request {
                     key_ref,
                     key_version,
@@ -917,11 +1012,12 @@ impl KmsClient {
     pub async fn encapsulate(
         &self,
         key_ref: &str,
+        step_up: Option<&str>,
     ) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>, u32), SdkError> {
         let val = self
             .typed_post(
                 "/v1/encapsulate",
-                None,
+                step_up,
                 &serde_json::json!({ "key_ref": key_ref }),
             )
             .await?;
@@ -938,11 +1034,12 @@ impl KmsClient {
         key_ref: &str,
         key_version: u32,
         kem_ciphertext: &[u8],
+        step_up: Option<&str>,
     ) -> Result<Zeroizing<[u8; 32]>, SdkError> {
         let val = self
             .typed_post(
                 "/v1/decapsulate",
-                None,
+                step_up,
                 &serde_json::json!({
                     "key_ref": key_ref,
                     "key_version": key_version,
@@ -959,6 +1056,7 @@ impl KmsClient {
         envelope: &[u8],
         ctx: &EncryptionContext,
         psk: Option<(&[u8], &[u8])>,
+        step_up: Option<&str>,
     ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
         #[derive(Serialize)]
         struct Request<'a> {
@@ -970,7 +1068,7 @@ impl KmsClient {
         let val = self
             .typed_post(
                 "/v1/hpke-open",
-                None,
+                step_up,
                 &Request {
                     envelope_b64: Base64Ref(envelope),
                     encryption_context: ctx,
@@ -986,6 +1084,7 @@ impl KmsClient {
         &self,
         key_ref: &str,
         message: &[u8],
+        step_up: Option<&str>,
     ) -> Result<(Vec<u8>, u32), SdkError> {
         #[derive(Serialize)]
         struct Request<'a> {
@@ -995,7 +1094,7 @@ impl KmsClient {
         let val = self
             .typed_post(
                 "/v1/mac",
-                None,
+                step_up,
                 &Request {
                     key_ref,
                     message_b64: Base64Ref(message),
@@ -1022,6 +1121,7 @@ impl KmsClient {
         key_version: u32,
         message: &[u8],
         mac: &[u8],
+        step_up: Option<&str>,
     ) -> Result<bool, SdkError> {
         #[derive(Serialize)]
         struct Request<'a> {
@@ -1033,7 +1133,7 @@ impl KmsClient {
         let val = self
             .typed_post(
                 "/v1/mac/verify",
-                None,
+                step_up,
                 &Request {
                     key_ref,
                     key_version,
@@ -1054,6 +1154,7 @@ impl KmsClient {
         key_ref: &str,
         info: &[u8],
         out_len: usize,
+        step_up: Option<&str>,
     ) -> Result<(Zeroizing<Vec<u8>>, u32), SdkError> {
         #[derive(Serialize)]
         struct Request<'a> {
@@ -1064,7 +1165,7 @@ impl KmsClient {
         let val = self
             .typed_post(
                 "/v1/derive-key",
-                None,
+                step_up,
                 &Request {
                     key_ref,
                     info_b64: Base64Ref(info),
@@ -1079,12 +1180,16 @@ impl KmsClient {
     pub async fn rotate_key(
         &self,
         key_ref: &str,
+        expected_active_version: u32,
         sample_ciphertext: Option<&[u8]>,
+        step_up_token: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        self.post_json(
+        self.post_json_with_stepup(
             "/v1/rotate",
+            step_up_token,
             &serde_json::json!({
                 "key_ref": key_ref,
+                "expected_active_version": expected_active_version,
                 "sample_ciphertext_b64": sample_ciphertext.map(|b| B64.encode(b)),
             }),
         )
@@ -1206,25 +1311,35 @@ impl KmsClient {
     }
 
     /// Fetches the latest (or specific `version`) KV secret into memory (`GET /v1/kv/{path}`).
-    pub async fn kv_get(&self, path: &str) -> Result<Zeroizing<Vec<u8>>, SdkError> {
-        self.kv_get_version(path, None).await
+    pub async fn kv_get(
+        &self,
+        path: &str,
+        step_up: Option<&str>,
+    ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
+        self.kv_get_version(path, None, step_up).await
     }
 
     pub async fn kv_get_version(
         &self,
         path: &str,
         version: Option<u32>,
+        step_up: Option<&str>,
     ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
         let p = Self::encode_segment_path(path)?;
         let uri = match version {
             Some(v) => format!("/v1/kv/{p}?version={v}"),
             None => format!("/v1/kv/{p}"),
         };
-        let val = self.authed_request("GET", &uri, None, None).await?;
+        let val = self.authed_request("GET", &uri, step_up, None).await?;
         Ok(val.read::<KvReply>()?.value_b64)
     }
 
-    pub async fn kv_put(&self, path: &str, value: &[u8]) -> Result<serde_json::Value, SdkError> {
+    pub async fn kv_put(
+        &self,
+        path: &str,
+        value: &[u8],
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
         let p = Self::encode_segment_path(path)?;
         let uri = Self::validate_uri_path(&format!("/v1/kv/{p}"))?;
         let mut body = SecretBuffer::new(MAX_RPC_REQUEST_BYTES);
@@ -1233,7 +1348,7 @@ impl KmsClient {
         self.authenticated(
             "POST",
             &uri,
-            None,
+            step_up,
             Bytes::from_owner(body),
             "application/octet-stream",
         )
@@ -1241,33 +1356,34 @@ impl KmsClient {
         .read()
     }
 
-    pub async fn kv_list(&self) -> Result<serde_json::Value, SdkError> {
-        self.get_json("/v1/kv").await
-    }
-
-    pub async fn kv_delete(&self, path: &str) -> Result<serde_json::Value, SdkError> {
-        let p = Self::encode_segment_path(path)?;
-        self.delete_json(&format!("/v1/kv/{p}")).await
-    }
-
-    async fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, SdkError> {
-        self.authed_request("GET", path, None, None)
+    pub async fn kv_list(
+        &self,
+        page_size: Option<usize>,
+        cursor: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        self.get_json(&collection_uri("/v1/kv", None, page_size, cursor), None)
             .await
-            .and_then(|r| r.read())
     }
 
-    async fn delete_json(&self, path: &str) -> Result<serde_json::Value, SdkError> {
-        self.authed_request("DELETE", path, None, None)
-            .await
-            .and_then(|r| r.read())
-    }
-
-    async fn post_json(
+    pub async fn kv_delete(
         &self,
         path: &str,
-        payload: &serde_json::Value,
+        step_up: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        self.post_json_with_stepup(path, None, payload).await
+        let p = Self::encode_segment_path(path)?;
+        self.authed_request("DELETE", &format!("/v1/kv/{p}"), step_up, None)
+            .await
+            .and_then(|r| r.read())
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        step_up: Option<&str>,
+    ) -> Result<T, SdkError> {
+        self.authed_request("GET", path, step_up, None)
+            .await
+            .and_then(|r| r.read())
     }
 
     async fn post_json_with_stepup(
@@ -1291,7 +1407,7 @@ impl KmsClient {
             method,
             path,
             None,
-            None,
+            &[],
             bytes,
             "application/json",
             Uuid::new_v4(),
@@ -1305,7 +1421,7 @@ impl KmsClient {
         method: &str,
         path: &str,
         lease: Option<&HeaderValue>,
-        step_up: Option<&HeaderValue>,
+        step_up: &[HeaderValue],
         bytes: Bytes,
         content_type: &'static str,
         trace_id: Uuid,
@@ -1319,7 +1435,7 @@ impl KmsClient {
         if let Some(tok) = lease {
             builder = builder.header("x-kms-lease-token", tok.clone());
         }
-        if let Some(su) = step_up {
+        for su in step_up {
             builder = builder.header("x-kms-stepup-token", su.clone());
         }
         let mut req = builder
@@ -1413,6 +1529,29 @@ impl KmsClient {
                 error: Option<SecretText>,
             }
             let decoded = serde_json::from_slice::<Rejection>(collected.as_ref());
+            if decoded
+                .as_ref()
+                .ok()
+                .and_then(|value| value.error.as_ref())
+                .map(SecretText::as_str)
+                == Some("RequestRejectedBeforeDispatch")
+            {
+                if matches!(status.as_u16(), 400 | 408 | 413 | 415 | 422)
+                    && outcome
+                        == Some((
+                            MutationState::NotApplied,
+                            AuditState::NotRecorded,
+                            CredentialState::Unused,
+                        ))
+                {
+                    return Err(SdkError::Remote {
+                        trace_id,
+                        status: status.as_u16(),
+                        body: "RequestRejectedBeforeDispatch".into(),
+                    });
+                }
+                return Err(unknown(RequestPhase::Server, code));
+            }
             if let Some((mutation, audit, credential)) = outcome
                 && decoded.as_ref().is_ok_and(|value| value.error.is_some())
                 && (status.is_server_error()
@@ -1444,6 +1583,7 @@ impl KmsClient {
                             | "NotFound"
                             | "Conflict"
                             | "RateLimited"
+                            | "PayloadTooLarge"
                     )
                 })
                 .unwrap_or("Rejected");
@@ -1569,6 +1709,29 @@ fn dek_cache_key(key_ref: &str, ctx: &EncryptionContext) -> Result<[u8; 48], Sdk
     buf.extend_from_slice(key_ref.as_bytes());
     buf.extend_from_slice(&ctx.canonical_bytes()?);
     Ok(sha384(&buf))
+}
+
+fn collection_uri(
+    route: &str,
+    search: Option<&str>,
+    page_size: Option<usize>,
+    cursor: Option<&str>,
+) -> String {
+    let mut query = Vec::new();
+    if let Some(search) = search {
+        query.push(format!("search={}", url_encode_query(search)));
+    }
+    if let Some(page_size) = page_size {
+        query.push(format!("page_size={page_size}"));
+    }
+    if let Some(cursor) = cursor {
+        query.push(format!("cursor={}", url_encode_query(cursor)));
+    }
+    if query.is_empty() {
+        route.to_owned()
+    } else {
+        format!("{route}?{}", query.join("&"))
+    }
 }
 
 fn url_encode_query(s: &str) -> String {
@@ -1777,9 +1940,17 @@ mod replay_tests {
     use tokio::net::UnixStream;
 
     async fn read_request(stream: &mut BufReader<UnixStream>) -> std::io::Result<String> {
+        read_request_with_proof(stream, None).await
+    }
+
+    async fn read_request_with_proof(
+        stream: &mut BufReader<UnixStream>,
+        expected: Option<&str>,
+    ) -> std::io::Result<String> {
         let mut line = String::new();
         let mut len = 0;
         let mut trace = String::new();
+        let mut proofs = Vec::new();
         loop {
             line.clear();
             if stream.read_line(&mut line).await? == 0 {
@@ -1792,12 +1963,135 @@ mod replay_tests {
             if let Some(n) = lower.strip_prefix("content-length: ") {
                 len = n.trim().parse().map_err(std::io::Error::other)?;
             }
+            if let Some(value) = line
+                .split_once(": ")
+                .filter(|(name, _)| name.eq_ignore_ascii_case("x-kms-stepup-token"))
+            {
+                proofs.push(value.1.trim().to_owned());
+            }
             if let Some(id) = lower.strip_prefix("x-kms-trace-id: ") {
                 trace = id.trim().into();
             }
         }
+        assert!(proofs.iter().map(String::as_str).eq(expected));
         stream.read_exact(&mut vec![0; len]).await?;
         Ok(trace)
+    }
+
+    #[tokio::test]
+    async fn sdk_accepts_maximum_envelope_requests_and_rejects_oversized_inputs_locally()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let temp = private_socket_test_dir()?;
+        let path = temp.path().join("kms.sock");
+        let listener = tokio::net::UnixListener::bind(&path)?;
+        let server = tokio::spawn(async move {
+            for body in [
+                r#"{"envelope_b64":"AA=="}"#,
+                r#"{"plaintext_b64":"AA=="}"#,
+                r#"{"envelope_b64":"AA=="}"#,
+            ] {
+                let mut socket = BufReader::new(listener.accept().await?.0);
+                read_request(&mut socket).await?;
+                socket.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes()).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let client = KmsClient::with_socket(path.clone());
+        *client.lease.lock().map_err(|_| "lease lock")? = Some(CachedLease {
+            token: borrowed_credential_header("synthetic")?,
+            expires_at_unix: u64::MAX,
+        });
+        let context = EncryptionContext::new().insert(
+            "label",
+            "\0".repeat(kms_core::envelope::MAX_ENCRYPTION_CONTEXT_BYTES - 12 - "label".len()),
+        );
+        let envelope = vec![0; MAX_ENVELOPE_BYTES];
+        assert_eq!(
+            client
+                .encrypt("prod/app/key", &vec![0; MAX_CIPHERTEXT_LEN], &context, None)
+                .await?,
+            [0]
+        );
+        assert_eq!(
+            client.decrypt(&envelope, &context, None).await?.as_slice(),
+            [0]
+        );
+        assert_eq!(
+            client
+                .re_encrypt(&envelope, &context, "prod/app/key", &context, &[])
+                .await?,
+            [0]
+        );
+        server.await??;
+        std::fs::remove_file(path)?;
+        assert!(matches!(
+            client
+                .encrypt(
+                    "prod/app/key",
+                    &vec![0; MAX_CIPHERTEXT_LEN + 1],
+                    &context,
+                    None
+                )
+                .await,
+            Err(SdkError::InvalidInput(_)),
+        ));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pre_dispatch_rejections_require_matching_trace_and_effect_metadata()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (code, correlated, applied) in [
+            (408, true, false),
+            (413, true, false),
+            (422, true, false),
+            (408, false, false),
+            (413, false, false),
+            (422, true, true),
+        ] {
+            let temp = private_socket_test_dir()?;
+            let path = temp.path().join("kms.sock");
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            let server = tokio::spawn(async move {
+                let mut socket = BufReader::new(listener.accept().await?.0);
+                let trace = read_request(&mut socket).await?;
+                let echoed = if correlated {
+                    trace.clone()
+                } else {
+                    Uuid::new_v4().to_string()
+                };
+                let mutation = if applied { "applied" } else { "not_applied" };
+                let body =
+                    r#"{"error":"RequestRejectedBeforeDispatch","message":"synthetic diagnostic"}"#;
+                socket.write_all(format!(
+                    "HTTP/1.1 {code} Rejected\r\nContent-Length: {}\r\nConnection: close\r\nx-kms-trace-id: {echoed}\r\nx-kms-mutation-state: {mutation}\r\nx-kms-audit-state: not_recorded\r\nx-kms-credential-state: unused\r\n\r\n{body}",
+                    body.len(),
+                ).as_bytes()).await?;
+                Ok::<_, std::io::Error>(trace)
+            });
+            let client = KmsClient::with_socket(path.clone());
+            *client.lease.lock().map_err(|_| "lease lock")? = Some(CachedLease {
+                token: borrowed_credential_header("synthetic")?,
+                expires_at_unix: u64::MAX,
+            });
+            let result = client.rotate_key("prod/app/key", 1, None, None).await;
+            let trace = server.await??;
+            std::fs::remove_file(path)?;
+            if correlated && !applied {
+                assert!(
+                    matches!(result, Err(SdkError::Remote { trace_id, status, body })
+                    if trace_id.to_string() == trace && status == code && body == "RequestRejectedBeforeDispatch")
+                );
+            } else {
+                assert!(matches!(result, Err(SdkError::OutcomeUnknown {
+                    trace_id, phase: RequestPhase::Server, status: Some(status),
+                }) if trace_id.to_string() == trace && status == code));
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]
@@ -1823,7 +2117,7 @@ mod replay_tests {
             expires_at_unix: u64::MAX,
         });
         let result = client
-            .decrypt(b"synthetic envelope", &EncryptionContext::new())
+            .decrypt(b"synthetic envelope", &EncryptionContext::new(), None)
             .await;
         let trace = server.await??;
         std::fs::remove_file(path)?;
@@ -1845,7 +2139,7 @@ mod replay_tests {
             let listener = tokio::net::UnixListener::bind(&path)?;
             let server = tokio::spawn(async move {
                 let mut first = BufReader::new(listener.accept().await?.0);
-                let trace = read_request(&mut first).await?;
+                let trace = read_request_with_proof(&mut first, guarded.then_some("bound")).await?;
                 let denial = r#"{"error":"Unauthorized"}"#;
                 first
                     .write_all(
@@ -1889,13 +2183,11 @@ mod replay_tests {
             });
             if guarded {
                 assert!(matches!(
-                    client
-                        .update_key_state(&serde_json::json!({}), Some("bound"))
-                        .await,
+                    client.describe_key("prod/app/db", Some("bound")).await,
                     Err(SdkError::Remote { status: 401, .. })
                 ));
             } else {
-                client.kv_put("prod/app/db", b"value").await?;
+                client.kv_put("prod/app/db", b"value", None).await?;
                 client.invalidate_token(&borrowed_credential_header("old")?);
                 assert_eq!(
                     client
@@ -1980,8 +2272,8 @@ mod replay_tests {
                 expires_at_unix: u64::MAX,
             });
             let result = match case {
-                0 => client.kv_put("prod/app/db", b"value").await,
-                1 => client.rotate_key("prod/app/db", None).await,
+                0 => client.kv_put("prod/app/db", b"value", None).await,
+                1 => client.rotate_key("prod/app/db", 1, None, None).await,
                 2 => client.backup("/synthetic", None).await,
                 _ => client.seal(None).await,
             };

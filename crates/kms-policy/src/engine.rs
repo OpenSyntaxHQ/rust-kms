@@ -178,6 +178,37 @@ fn action_matches(pattern: &str, action: &str) -> bool {
     pattern == action
 }
 
+/// Indicates whether any collection rule can allow an entry with no step-up or context.
+pub fn has_collection_grant(
+    policies: &[PolicyDoc],
+    principal: &str,
+    transport: &str,
+    action: &str,
+) -> bool {
+    policies.iter().any(|policy| {
+        policy.principals.iter().any(|p| p == "*" || p == principal)
+            && policy.rules.iter().any(|rule| {
+                rule.effect == RuleEffect::Allow
+                    && rule
+                        .actions
+                        .iter()
+                        .any(|pattern| action_matches(pattern, action))
+                    && !rule.conditions.step_up_mfa
+                    && rule.conditions.require_encryption_context_keys.is_empty()
+                    && transport_matches(&rule.conditions, transport)
+            })
+    })
+}
+
+fn transport_matches(conditions: &RuleConditions, transport: &str) -> bool {
+    match conditions.transport.as_deref() {
+        None | Some("any") => true,
+        Some("ipc-only") => transport == "ipc",
+        Some("mtls-only") => transport == "mtls",
+        _ => false,
+    }
+}
+
 /// Deny-by-default RBAC/ABAC policy evaluator.
 ///
 /// Explicit `deny` always overrides `allow`. All matching allow rules are inspected so that if
@@ -221,11 +252,8 @@ pub fn evaluate_policies(policies: &[PolicyDoc], req: &EvalRequest<'_>) -> EvalD
             }
 
             // Check ABAC conditions on allow rules (fail closed on unknown transport strings).
-            match rule.conditions.transport.as_deref() {
-                None | Some("any") => {}
-                Some("ipc-only") if req.transport == "ipc" => {}
-                Some("mtls-only") if req.transport == "mtls" => {}
-                _ => continue,
+            if !transport_matches(&rule.conditions, req.transport) {
+                continue;
             }
             if !rule
                 .conditions

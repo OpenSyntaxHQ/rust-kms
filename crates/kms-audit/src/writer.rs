@@ -213,6 +213,7 @@ impl AuditWriter {
             outcome: outcome.to_string(),
             error_code,
             policy_warning: None,
+            approval: None,
         })
         .await
     }
@@ -590,6 +591,7 @@ impl WriterState {
             outcome: "OK".to_string(),
             error_code: None,
             policy_warning: None,
+            approval: None,
         });
         if res.is_err() {
             self.poisoned = true;
@@ -627,6 +629,7 @@ impl WriterState {
             outcome: event.outcome,
             error_code: event.error_code,
             policy_warning: event.policy_warning,
+            approval: event.approval,
             prev_hash: prev_hex,
             entry_hash: String::new(),
             checkpoint_mac: None,
@@ -739,6 +742,7 @@ impl WriterState {
             outcome: "OK".to_string(),
             error_code: None,
             policy_warning: None,
+            approval: None,
         })?;
         // SegmentClose is now durable on disk; any subsequent failure must poison the writer.
         self.segment_id = next_id;
@@ -912,6 +916,7 @@ mod tests {
                     outcome: "ALLOW".into(),
                     error_code: None,
                     policy_warning: None,
+                    approval: None,
                 },
                 reply,
             });
@@ -1194,6 +1199,7 @@ mod tests {
                     outcome: "ALLOW".into(),
                     error_code: None,
                     policy_warning: None,
+                    approval: None,
                 },
                 reply,
             })

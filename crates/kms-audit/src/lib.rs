@@ -5,8 +5,8 @@ pub mod verify;
 pub mod writer;
 
 pub use event::{
-    AuditEventInput, AuditRecord, SERVER_AUDIT_PRINCIPAL, canonical_event_json, compute_entry_hash,
-    genesis_hash,
+    ApprovalEvidence, AuditEventInput, AuditRecord, SERVER_AUDIT_PRINCIPAL, canonical_event_json,
+    compute_entry_hash, genesis_hash,
 };
 pub use verify::{
     AuditTip, verify_audit_dir, verify_audit_dir_with_checkpoint,
@@ -19,6 +19,76 @@ mod tests {
     use super::*;
     use tempfile::tempdir;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn acknowledged_prefix_reconciles_only_matching_durable_events()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let audit_dir = dir.path().join("audit");
+        let instance_uuid = Uuid::new_v4();
+        let key = [29; 48];
+        let writer = AuditWriter::open_with_hmac_key(
+            audit_dir.clone(),
+            instance_uuid,
+            DEFAULT_SEGMENT_MAX_BYTES,
+            &key,
+        )?;
+        let first = AuditEventInput {
+            trace_id: Uuid::new_v4().to_string(),
+            user: SERVER_AUDIT_PRINCIPAL.into(),
+            peer: "internal:daemon".into(),
+            action: "kms:PurgeExpiredKeyVersion".into(),
+            resource: "test/purge".into(),
+            key_uuid: Some(Uuid::new_v4().to_string()),
+            key_version: Some(1),
+            alg_id: Some("AES-256-GCM".into()),
+            outcome: "APPLIED".into(),
+            error_code: None,
+            policy_warning: None,
+            approval: None,
+        };
+        writer.append(first.clone()).await?;
+        let (seq, hash) = writer
+            .append_server("kms:ReconcilePurgeEvidence", "*", "ALLOW", None)
+            .await?;
+        let mut later = first.clone();
+        later.trace_id = Uuid::new_v4().to_string();
+        writer.append(later.clone()).await?;
+        assert_eq!(
+            verify::verify_events_in_acknowledged_prefix(
+                &audit_dir,
+                instance_uuid,
+                (seq, &hash),
+                Some(&key),
+                &[first.clone(), later],
+            )?,
+            [true, false]
+        );
+        let mut different = first.clone();
+        different.key_version = Some(2);
+        assert!(
+            verify::verify_events_in_acknowledged_prefix(
+                &audit_dir,
+                instance_uuid,
+                (seq, &hash),
+                Some(&key),
+                &[different],
+            )
+            .is_err()
+        );
+        let (duplicate_seq, duplicate_hash) = writer.append(first.clone()).await?;
+        assert!(
+            verify::verify_events_in_acknowledged_prefix(
+                &audit_dir,
+                instance_uuid,
+                (duplicate_seq, &duplicate_hash),
+                Some(&key),
+                &[first],
+            )
+            .is_err()
+        );
+        Ok(())
+    }
 
     fn copy_dir_files(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
         for e in std::fs::read_dir(src)? {
@@ -38,6 +108,7 @@ mod tests {
         let instance = Uuid::new_v4();
         let key = [42; 48];
         let trace = Uuid::new_v4().to_string();
+        let rotated_key = Uuid::new_v4().to_string();
         let writer =
             AuditWriter::open_with_hmac_key(audit_dir.clone(), instance, 1024 * 1024, &key)?;
         let event = |outcome: &str| AuditEventInput {
@@ -46,12 +117,13 @@ mod tests {
             peer: "synthetic:peer".into(),
             action: "kms:RotateKey".into(),
             resource: "test/key".into(),
-            key_uuid: None,
+            key_uuid: Some(rotated_key.clone()),
             key_version: Some(2),
             alg_id: None,
             outcome: outcome.into(),
             error_code: None,
             policy_warning: None,
+            approval: None,
         };
         let lookup = || {
             verify::reconcile_trace(
@@ -74,9 +146,32 @@ mod tests {
         writer.append(event("APPLIED")).await?;
         let result = lookup()?;
         assert_eq!(result.status, "applied");
+        assert_eq!(result.key_uuid.as_deref(), Some(rotated_key.as_str()));
         assert_eq!(result.key_version, Some(2));
         writer.append(event("APPLIED")).await?;
         assert_eq!(lookup()?.status, "inconclusive");
+        let mut generic = event("ATTEMPT");
+        generic.trace_id = Uuid::new_v4().to_string();
+        generic.key_uuid = None;
+        generic.key_version = None;
+        writer.append(generic.clone()).await?;
+        generic.outcome = "APPLIED".into();
+        writer.append(generic.clone()).await?;
+        let generic_evidence = verify::reconcile_trace(
+            &audit_dir,
+            instance,
+            Some(&key),
+            None,
+            None,
+            verify::TraceQuery {
+                trace_id: &generic.trace_id,
+                principal: &generic.user,
+                peer: &generic.peer,
+                action: &generic.action,
+                resource: &generic.resource,
+            },
+        )?;
+        assert_eq!(generic_evidence.status, "inconclusive");
         drop(writer);
         let file = audit_dir.join("audit-00000001.ndjson");
         let content = std::fs::read_to_string(&file)?.replacen("alice", "other", 1);

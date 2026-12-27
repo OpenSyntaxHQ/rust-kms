@@ -8,9 +8,32 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::Zeroizing;
 
+use crate::envelope::{
+    MAX_CIPHERTEXT_LEN, MAX_ENCRYPTION_CONTEXT_BYTES, MAX_ENVELOPE_BASE64_BYTES,
+};
+
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 pub const MAX_RPC_REQUEST_BYTES: usize = 256 * 1024;
 pub const MAX_RPC_RESPONSE_BYTES: usize = 1024 * 1024;
+const JSON_CONTEXT_BYTES: usize = 6 * MAX_ENCRYPTION_CONTEXT_BYTES;
+// Covers JSON field syntax, a canonical key reference and whitespace.
+const JSON_ENVELOPE_FIELDS_BYTES: usize = 1024;
+pub const MAX_RPC_ENVELOPE_REQUEST_BYTES: usize =
+    MAX_ENVELOPE_BASE64_BYTES + 2 * JSON_CONTEXT_BYTES + JSON_ENVELOPE_FIELDS_BYTES;
+
+/// The JSON envelope routes have room for their Base64 payload and escaped contexts.
+pub fn rpc_request_body_limit(path: &str) -> usize {
+    match path {
+        "/v1/encrypt" => {
+            MAX_CIPHERTEXT_LEN.div_ceil(3) * 4 + JSON_CONTEXT_BYTES + JSON_ENVELOPE_FIELDS_BYTES
+        }
+        "/v1/decrypt" => {
+            MAX_ENVELOPE_BASE64_BYTES + JSON_CONTEXT_BYTES + JSON_ENVELOPE_FIELDS_BYTES
+        }
+        "/v1/re-encrypt" => MAX_RPC_ENVELOPE_REQUEST_BYTES,
+        _ => MAX_RPC_REQUEST_BYTES,
+    }
+}
 
 fn b64_encode_zeroizing(input: &[u8]) -> Zeroizing<String> {
     let cap = input.len().div_ceil(3) * 4;

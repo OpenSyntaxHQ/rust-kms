@@ -95,6 +95,32 @@ fn removed_secret_arguments_are_rejected() -> Result<(), Box<dyn Error>> {
 
 #[tokio::test]
 async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn Error>> {
+    verify_restore_atomicity(None).await
+}
+
+#[cfg(all(target_os = "linux", feature = "tpm2"))]
+#[tokio::test]
+#[ignore = "requires a disposable loopback swtpm, tpm2_pcrextend, and matching daemon binary"]
+async fn swtpm_direct_and_escrow_restore() -> Result<(), Box<dyn Error>> {
+    let tcti = std::env::var("KMS_TEST_RECOVERY_SWTPM")?;
+    let port: u16 = tcti
+        .strip_prefix("swtpm:host=127.0.0.1,port=")
+        .ok_or("expected a disposable IPv4 loopback simulator")?
+        .parse()?;
+    assert!((1024..u16::MAX).contains(&port));
+    verify_restore_atomicity(Some(&tcti)).await
+}
+
+async fn verify_restore_atomicity(simulator: Option<&str>) -> Result<(), Box<dyn Error>> {
+    const POLICY: &[u8] = br#"
+policy_version = 1
+name = "fixture"
+principals = ["svc:fixture"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:Unseal"]
+"#;
     let work = Scratch::new()?;
     let source = work.join("source");
     let audit = work.join("audit");
@@ -115,13 +141,8 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         .arg("--shares-output-file")
         .arg(&shares_output)
         .args(["--threshold", "2", "--shares", "3"]);
-    #[cfg(all(target_os = "linux", feature = "tpm2"))]
-    let simulator = std::env::var("KMS_TEST_RECOVERY_SWTPM").ok();
-    #[cfg(not(all(target_os = "linux", feature = "tpm2")))]
-    let simulator: Option<String> = None;
     if let Some(tcti) = simulator {
-        assert!(tcti.starts_with("swtpm:host=127.0.0.1,port="));
-        init.args(["--tpm", "--tpm-tcti", &tcti]);
+        init.args(["--tpm", "--tpm-tcti", tcti]);
     } else {
         init.arg("--passphrase-file").arg(&pass);
     }
@@ -129,7 +150,8 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
     let text = zeroize::Zeroizing::new(fs::read_to_string(&shares_output)?);
     let shares: Vec<&str> = text.lines().take(2).collect();
     assert_eq!(shares.len(), 2);
-    let escrow = source.join("sealed.mek.shamir-escrow");
+    let escrow = work.join("custody-escrow");
+    fs::rename(source.join("sealed.mek.shamir-escrow"), &escrow)?;
     let sealed: SealedMekFile = serde_json::from_slice(&fs::read(&escrow)?)?;
     let shamir: ShamirMetadata = serde_json::from_slice(&sealed.provider_metadata)?;
     let mek = ShamirSealProvider::new(shamir.threshold_m, shamir.total_n)?
@@ -138,7 +160,7 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
     let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
     let db = source.join("state.redb");
     let store = KmsStore::open(&db, derive()?)?;
-    store.put_str_encrypted(T_POLICIES, "policies", "fixture", b"retained policy")?;
+    store.put_str_encrypted(T_POLICIES, "policies", "fixture", POLICY)?;
     let signing = generate_signing_keypair(AlgId::MlDsa65)?;
     let pin = work.join("pin");
     let wrong_pin = work.join("wrong-pin");
@@ -183,9 +205,11 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
             },
         )
     };
-    make_archive(&archive, audit_tip.tip_hash.clone())?;
+    let created = make_archive(&archive, audit_tip.tip_hash.clone())?;
+    let identity_file = work.join("backup.identity");
+    create_private(&identity_file, &serde_json::to_vec(&created.identity)?)?;
     let seed_archive = work.join("seed.rkmsbak");
-    create_encrypted_backup_with_options(
+    let seed = create_encrypted_backup_with_options(
         &store,
         &db,
         &source.join("sealed.mek"),
@@ -198,12 +222,20 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
             ..BackupOptions::default()
         },
     )?;
+    let seed_identity_file = work.join("seed.identity");
+    create_private(&seed_identity_file, &serde_json::to_vec(&seed.identity)?)?;
     let source_generation = store.approval_generation();
     let wrong_checkpoint = work.join("wrong-checkpoint.rkmsbak");
-    make_archive(&wrong_checkpoint, "00".repeat(48))?;
+    let wrong_checkpoint_backup = make_archive(&wrong_checkpoint, "00".repeat(48))?;
+    let wrong_checkpoint_identity = work.join("wrong-checkpoint.identity");
+    create_private(
+        &wrong_checkpoint_identity,
+        &serde_json::to_vec(&wrong_checkpoint_backup.identity)?,
+    )?;
     drop(store);
     let restore = |target: &Path,
                    archive: &Path,
+                   identity: &Path,
                    pin: &Path,
                    recipient: &Path,
                    force: bool|
@@ -212,6 +244,8 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         cmd.arg("restore")
             .arg("--input")
             .arg(archive)
+            .arg("--backup-identity-file")
+            .arg(identity)
             .arg("--target-dir")
             .arg(target)
             .arg("--audit-dir")
@@ -247,7 +281,14 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         Ok(output)
     };
     let target = work.join("restored");
-    ok(restore(&target, &archive, &pin, &recipient, false)?)?;
+    ok(restore(
+        &target,
+        &archive,
+        &identity_file,
+        &pin,
+        &recipient,
+        false,
+    )?)?;
     assert!(target.join("sealed.mek.original").exists());
     let restored_seal: SealedMekFile =
         serde_json::from_slice(&fs::read(target.join("sealed.mek"))?)?;
@@ -259,20 +300,33 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
     assert_ne!(first_generation, source_generation);
     drop(first);
     let before = fs::read(target.join("state.redb"))?;
-    for (input, pin, key_file) in [
-        (&archive, &wrong_pin, &recipient),
-        (&archive, &pin, &wrong_recipient),
-        (&wrong_checkpoint, &pin, &recipient),
+    for (input, identity, pin, key_file) in [
+        (&archive, &identity_file, &wrong_pin, &recipient),
+        (&archive, &identity_file, &pin, &wrong_recipient),
+        (&archive, &seed_identity_file, &pin, &recipient),
+        (
+            &wrong_checkpoint,
+            &wrong_checkpoint_identity,
+            &pin,
+            &recipient,
+        ),
     ] {
         assert!(
-            !restore(&target, input, pin, key_file, true)?
+            !restore(&target, input, identity, pin, key_file, true)?
                 .status
                 .success()
         );
         assert_eq!(fs::read(target.join("state.redb"))?, before);
         assert!(!target.join(kms_os::offline::JOURNAL).exists());
     }
-    ok(restore(&target, &archive, &pin, &recipient, true)?)?;
+    ok(restore(
+        &target,
+        &archive,
+        &identity_file,
+        &pin,
+        &recipient,
+        true,
+    )?)?;
     assert_ne!(
         KmsStore::open(&target.join("state.redb"), derive()?)?.approval_generation(),
         first_generation,
@@ -284,8 +338,7 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         kms_os::offline::InstanceLock::acquire(&interrupted)?,
         uuid,
         kms_store::install::Kind::Restore {
-            seq: audit_tip.tip_seq,
-            tip: audit_tip.tip_hash.clone(),
+            backup: seed.identity,
         },
         Some(&audit),
         true,
@@ -296,7 +349,8 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         Some((signing.alg_id, &signing.public_key)),
     )?;
     let staged = reader.stage_verified(&op, derive()?, None)?;
-    assert_eq!(staged.approval_generation(), op.journal().id);
+    let generation = op.journal().id;
+    assert_eq!(staged.approval_generation(), generation);
     drop(staged);
     // Install the independently verified escrow as the primary seal, as the CLI does.
     fs::copy(target.join("sealed.mek"), op.stage().join("sealed.mek"))?;
@@ -308,9 +362,9 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
         kms_audit::DEFAULT_SEGMENT_MAX_BYTES,
         &key,
     )?;
-    event
+    let (expected_seq, expected_hash) = event
         .append(kms_audit::AuditEventInput {
-            trace_id: op.journal().id.to_string(),
+            trace_id: generation.to_string(),
             user: "server".into(),
             peer: "internal:daemon".into(),
             action: "kms:RestoreVerified".into(),
@@ -321,34 +375,237 @@ async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn
             outcome: "ALLOW".into(),
             error_code: None,
             policy_warning: None,
+            approval: None,
         })
         .await?;
     drop(event);
     drop(op);
     let share_file = work.join("shares");
     create_private(&share_file, shares.join("\n").as_bytes())?;
-    ok(cli()
-        .arg("recover-operation")
-        .arg("--data-dir")
-        .arg(&interrupted)
-        .arg("resume")
-        .arg("--audit-hmac-key-file")
-        .arg(&audit_key)
-        .arg("--shamir-shares-file")
-        .arg(&share_file)
-        .output()?)?;
+    let resume = |identity: Option<&Path>| {
+        let mut cmd = cli();
+        cmd.arg("recover-operation")
+            .arg("--data-dir")
+            .arg(&interrupted)
+            .arg("resume")
+            .arg("--audit-hmac-key-file")
+            .arg(&audit_key)
+            .arg("--shamir-shares-file")
+            .arg(&share_file);
+        if let Some(path) = identity {
+            cmd.arg("--backup-identity-file").arg(path);
+        }
+        cmd.output()
+    };
+    for identity in [None, Some(identity_file.as_path())] {
+        assert!(!resume(identity)?.status.success());
+        assert!(interrupted.join(kms_os::offline::JOURNAL).exists());
+    }
+    ok(resume(Some(&seed_identity_file))?)?;
     assert!(!interrupted.join(kms_os::offline::JOURNAL).exists());
-    let reopened = KmsStore::open(&target.join("state.redb"), derive()?)?;
+    let resumed_seal: SealedMekFile =
+        serde_json::from_slice(&fs::read(interrupted.join("sealed.mek"))?)?;
+    let resumed_mek = ShamirSealProvider::new(shamir.threshold_m, shamir.total_n)?
+        .unseal_mek(&resumed_seal, UnsealInput::ShamirShares(&shares))?;
+    assert_eq!(resumed_mek.as_bytes(), mek.as_bytes());
+    let resumed_keys = || derive_mek_subkeys(&resumed_mek, uuid.as_bytes());
+    let resumed_db = interrupted.join("state.redb");
+    assert_eq!(
+        KmsStore::verify_restored_offline(&resumed_db, &resumed_keys()?, generation)?,
+        uuid
+    );
+    let reopened = KmsStore::open(&resumed_db, resumed_keys()?)?;
     assert_eq!(
         reopened
             .get_str_encrypted(T_POLICIES, "policies", "fixture")?
             .ok_or("missing policy")?
             .as_slice(),
-        b"retained policy"
+        POLICY
     );
-    assert_eq!(
-        verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?.total_records,
-        4
-    );
+    let verified = verify_audit_dir_with_hmac_key(&audit, uuid, Some(&expected_hash), &key)?;
+    assert_eq!(verified.tip_seq, expected_seq);
+    assert_eq!(verified.total_records, 4);
+    drop(reopened);
+
+    #[cfg(all(target_os = "linux", feature = "tpm2"))]
+    if let Some(tcti) = simulator {
+        use kms_seal::linux_tpm2::{Tpm2SealProvider, TpmPcrPolicyMode};
+
+        let restore_seed = |target: &Path| {
+            let mut cmd = cli();
+            cmd.arg("restore")
+                .arg("--input")
+                .arg(&seed_archive)
+                .arg("--backup-identity-file")
+                .arg(&seed_identity_file)
+                .arg("--target-dir")
+                .arg(target)
+                .arg("--audit-dir")
+                .arg(&audit)
+                .arg("--audit-hmac-key-file")
+                .arg(&audit_key)
+                .arg("--verify-signing-pubkey")
+                .arg(&pin);
+            cmd
+        };
+        let direct = work.join("tpm-primary");
+        let restore_direct = || {
+            let mut cmd = restore_seed(&direct);
+            cmd.args(["--tpm", "--tpm-tcti", tcti]);
+            cmd
+        };
+        ok(restore_direct().output()?)?;
+        assert!(!direct.join("sealed.mek.original").exists());
+        assert_eq!(
+            fs::read(direct.join("sealed.mek"))?,
+            fs::read(source.join("sealed.mek"))?,
+        );
+        let direct_seal: SealedMekFile =
+            serde_json::from_slice(&fs::read(direct.join("sealed.mek"))?)?;
+        let tpm_provider = Tpm2SealProvider::new(Some(tcti.into()), TpmPcrPolicyMode::default());
+        let direct_mek = tpm_provider.unseal_mek(&direct_seal, UnsealInput::Hardware)?;
+        let store = KmsStore::open(
+            &direct.join("state.redb"),
+            derive_mek_subkeys(&direct_mek, uuid.as_bytes())?,
+        )?;
+        assert_ne!(store.approval_generation(), source_generation);
+        assert_eq!(
+            store
+                .get_str_encrypted(T_POLICIES, "policies", "fixture")?
+                .ok_or("missing policy in TPM restore")?
+                .as_slice(),
+            POLICY,
+        );
+        drop(store);
+        assert_eq!(
+            verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?.total_records,
+            5
+        );
+        verify_tpm_daemon_start(&work, &direct, &audit, &audit_key, uuid, tcti).await?;
+        let ready = verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?;
+        assert_eq!(
+            ready.total_records, 7,
+            "startup must durably record intent and result"
+        );
+
+        let digest = "ab".repeat(32);
+        ok(Command::new("tpm2_pcrextend")
+            .args(["-T", tcti, &format!("7:sha256={digest}")])
+            .output()?)?;
+        let before_db = fs::read(direct.join("state.redb"))?;
+        let before_seal = fs::read(direct.join("sealed.mek"))?;
+        let failed = restore_direct().arg("--force").output()?;
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("TPM2_Unseal failed"));
+        assert_eq!(fs::read(direct.join("state.redb"))?, before_db);
+        assert_eq!(fs::read(direct.join("sealed.mek"))?, before_seal);
+        assert!(!direct.join(kms_os::offline::JOURNAL).exists());
+
+        let recover_escrow = |seal: &Path, share_path: &Path| {
+            let mut cmd = restore_seed(&direct);
+            cmd.arg("--force")
+                .arg("--shamir-escrow-file")
+                .arg(seal)
+                .arg("--shamir-shares-file")
+                .arg(share_path);
+            cmd
+        };
+        let escrow_provider = ShamirSealProvider::new(shamir.threshold_m, shamir.total_n)?;
+        let (foreign_seal, foreign_shares) = escrow_provider
+            .seal_and_split(Uuid::new_v4(), &kms_core::random_locked::<32>(true)?)?;
+        let wrong_escrow = work.join("wrong-escrow");
+        create_private(&wrong_escrow, &serde_json::to_vec(&foreign_seal)?)?;
+        let wrong_proof = work.join("wrong-shares");
+        create_private(
+            &wrong_proof,
+            foreign_shares
+                .iter()
+                .map(|s| s.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .as_bytes(),
+        )?;
+        for (seal, proof) in [(&wrong_escrow, &share_file), (&escrow, &wrong_proof)] {
+            assert!(!recover_escrow(seal, proof).output()?.status.success());
+            assert_eq!(fs::read(direct.join("state.redb"))?, before_db);
+            assert_eq!(fs::read(direct.join("sealed.mek"))?, before_seal);
+            assert!(!direct.join(kms_os::offline::JOURNAL).exists());
+        }
+        verify_audit_dir_with_hmac_key(&audit, uuid, Some(&ready.tip_hash), &key)?;
+
+        ok(recover_escrow(&escrow, &share_file).output()?)?;
+        assert_eq!(fs::read(direct.join("sealed.mek.original"))?, before_seal);
+        assert_eq!(fs::read(direct.join("sealed.mek"))?, fs::read(escrow)?);
+        let restored: SealedMekFile =
+            serde_json::from_slice(&fs::read(direct.join("sealed.mek"))?)?;
+        let restored_mek =
+            escrow_provider.unseal_mek(&restored, UnsealInput::ShamirShares(&shares))?;
+        let recovered = KmsStore::open(
+            &direct.join("state.redb"),
+            derive_mek_subkeys(&restored_mek, uuid.as_bytes())?,
+        )?;
+        assert_eq!(
+            recovered
+                .get_str_encrypted(T_POLICIES, "policies", "fixture")?
+                .ok_or("missing policy in recovered escrow restore")?
+                .as_slice(),
+            POLICY,
+        );
+        assert_eq!(
+            verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?.total_records,
+            8
+        );
+    }
     Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "tpm2"))]
+async fn verify_tpm_daemon_start(
+    work: &Scratch,
+    data: &Path,
+    audit: &Path,
+    audit_key: &Path,
+    uuid: Uuid,
+    tcti: &str,
+) -> Result<(), Box<dyn Error>> {
+    struct Daemon(std::process::Child);
+    impl Drop for Daemon {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    let config = work.join("config.toml");
+    let socket = work.join("tpm.sock");
+    create_private(
+        &config,
+        format!(
+            "data_dir = {:?}\naudit_dir = {:?}\naudit_hmac_key_file = {:?}\nsocket_path = {:?}\n\
+             unseal_mode = \"tpm2\"\ntpm_tcti = {tcti:?}\nallow_root_cli = true\n",
+            data, audit, audit_key, socket,
+        )
+        .as_bytes(),
+    )?;
+    let mut daemon = Daemon(
+        Command::new(std::env::var_os("KMS_TEST_RECOVERY_DAEMON").ok_or("missing daemon path")?)
+            .arg("--config")
+            .arg(config)
+            .spawn()?,
+    );
+    for _ in 0..100 {
+        if let Some(status) = daemon.0.try_wait()? {
+            return Err(format!("daemon exited during startup: {status}").into());
+        }
+        if socket.exists() {
+            let output = ok(cli().arg("--socket").arg(&socket).arg("status").output()?)?;
+            let health: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+            assert_eq!(health["lifecycle"], "unsealed");
+            assert_eq!(health["instance_uuid"], uuid.to_string());
+            assert_eq!(health["fips_mode"], cfg!(feature = "fips"));
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err("daemon did not publish the TPM-restored instance within ten seconds".into())
 }

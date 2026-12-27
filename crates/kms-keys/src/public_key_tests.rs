@@ -111,7 +111,7 @@ fn signing_challenge_rejects_invalid_and_different_private_keys()
         }
         store.commit_write_txn(txn, Some(delta))?;
         assert!(matches!(
-            manager.rotate_key_verified(alias),
+            manager.rotate_key_verified(alias, 1),
             Err(KeyError::RotationVerifyFailed(_))
         ));
         assert_eq!(manager.get_key_by_ref(alias)?.active_version, 1);
@@ -135,7 +135,7 @@ fn public_rows_follow_rotation_destruction_and_purge() -> Result<(), Box<dyn std
         Some(first.raw_public_key_sha384.as_str())
     );
     let (sig, _, _, _) = manager.sign(alias, b"v1", "test")?;
-    manager.rotate_key_verified(alias)?;
+    manager.rotate_key_verified(alias, 1)?;
     let second = manager.get_public_key(alias, None)?;
     assert_ne!(second.public_key, first.public_key);
     assert_eq!(
@@ -143,7 +143,7 @@ fn public_rows_follow_rotation_destruction_and_purge() -> Result<(), Box<dyn std
         first.public_key
     );
     assert!(manager.verify(alias, 1, b"v1", &sig, "test")?.0);
-    manager.rotate_key_verified(alias)?;
+    manager.rotate_key_verified(alias, 2)?;
     for version in [1, 2] {
         manager.transition_version(alias, version, KeyVersionState::Disabled, None, true)?;
         manager.transition_version(
@@ -177,7 +177,9 @@ fn public_rows_follow_rotation_destruction_and_purge() -> Result<(), Box<dyn std
         xor_digest_into(&mut delta, &store.row_mac("keys", key, previous.value()));
     }
     store.commit_write_txn(txn, Some(delta))?;
-    assert_eq!(manager.purge_expired_deletions()?, 1);
+    let receipts = manager.purge_expired_deletions()?;
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].version, 2);
     {
         let read = store.db().begin_read()?;
         let public = read.open_table(T_PUBLIC_KEYS)?;

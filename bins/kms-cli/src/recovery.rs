@@ -6,7 +6,7 @@ use kms_core::{DerivedSubkeys, derive_mek_subkeys};
 use kms_os::offline::{InstanceLock, create_private};
 use kms_seal::SealedMekFile;
 use kms_store::{
-    KmsStore,
+    BackupIdentity, KmsStore, MAX_RECOVERY_EVIDENCE_BYTES,
     install::{Install, Kind, Phase},
 };
 use std::io;
@@ -15,6 +15,15 @@ use std::path::PathBuf;
 use uuid::Uuid;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+pub(super) fn read_backup_identity(path: &Path) -> Result<BackupIdentity> {
+    let bytes = super::read_capped_bytes(
+        kms_os::open_verified_private_file(path)?,
+        MAX_RECOVERY_EVIDENCE_BYTES as u64,
+        "backup identity",
+    )?;
+    Ok(serde_json::from_slice(&bytes).map_err(|_| "invalid retained backup identity")?)
+}
 
 pub(super) fn read_seal(path: &Path) -> Result<SealedMekFile> {
     let bytes = super::read_capped_bytes(
@@ -107,8 +116,13 @@ pub(super) fn audit_check(op: &Install, key: Option<&[u8; 48]>) -> Result<bool> 
         .ok_or("operation has no audit directory")?;
     let (action, cp) = match &j.kind {
         Kind::Init => ("kms:Init", None),
-        Kind::Restore { seq, tip } => ("kms:RestoreVerified", Some((*seq, tip.as_str()))),
-        Kind::Extract => return Err("library extraction does not have a CLI audit event".into()),
+        Kind::Restore { backup } => (
+            "kms:RestoreVerified",
+            Some((backup.audit_seq, backup.audit_tip_hash.as_str())),
+        ),
+        Kind::Extract { .. } => {
+            return Err("library extraction does not have a CLI audit event".into());
+        }
     };
     Ok(verify_operation_event(
         dir, j.instance, key, cp, j.id, action,
@@ -125,7 +139,7 @@ pub(super) async fn finish_audited(
     let action = match j.kind {
         Kind::Init => "kms:Init",
         Kind::Restore { .. } => "kms:RestoreVerified",
-        Kind::Extract => return Err("unexpected extraction journal".into()),
+        Kind::Extract { .. } => return Err("unexpected extraction journal".into()),
     };
     let found = audit_check(&op, key)?;
     if !found {
@@ -145,6 +159,7 @@ pub(super) async fn finish_audited(
                 outcome: "ALLOW".into(),
                 error_code: None,
                 policy_warning: None,
+                approval: None,
             })
             .await?;
     }

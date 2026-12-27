@@ -1,7 +1,7 @@
 use redb::TableDefinition;
 
 /// On-disk schema version bound into every record's AEAD AAD.
-pub const SCHEMA_VERSION: u32 = 2;
+pub const SCHEMA_VERSION: u32 = 3;
 
 /// Plaintext structural metadata authenticated with HMAC-SHA-384 under `meta_mac_key`.
 pub const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -20,9 +20,13 @@ pub const T_PUBLIC_KEYS: TableDefinition<(&[u8; 16], u32), &[u8]> =
 /// Atomic human-friendly aliases: `"prod/payments/db-kek" -> EncryptedRecordBlob(key_uuid)`.
 pub const T_ALIASES: TableDefinition<&str, &[u8]> = TableDefinition::new("aliases");
 
-/// Reverse usage index: `(key_uuid, version_u32, caller_principal) -> EncryptedRecordBlob`.
+/// Usage index keyed by UUID, version and principal. An empty principal stores version totals.
 pub const T_USAGE_INDEX: TableDefinition<(&[u8; 16], u32, &str), &[u8]> =
     TableDefinition::new("usage_index");
+
+/// Authenticated receipts awaiting durable automatic-destruction audit acknowledgement.
+pub const T_PURGE_OUTBOX: TableDefinition<(&[u8; 16], u32), &[u8]> =
+    TableDefinition::new("purge_outbox");
 
 /// Declarative policies keyed by policy name: `policy_name -> EncryptedRecordBlob`.
 pub const T_POLICIES: TableDefinition<&str, &[u8]> = TableDefinition::new("policies");

@@ -1,5 +1,6 @@
 //! Restartable offline installation. A live journal excludes daemon startup.
 //! All filenames are fixed here, never interpreted from untrusted journal paths.
+use crate::BackupIdentity;
 use kms_os::offline::{InstanceLock, JOURNAL, create_private, private_dir, sync_dir};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -26,8 +27,17 @@ pub enum Phase {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Kind {
     Init,
-    Restore { seq: u64, tip: String },
-    Extract,
+    Restore { backup: BackupIdentity },
+    Extract { backup: BackupIdentity },
+}
+
+impl Kind {
+    pub fn backup(&self) -> Option<&BackupIdentity> {
+        match self {
+            Self::Init => None,
+            Self::Restore { backup } | Self::Extract { backup } => Some(backup),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -287,6 +297,16 @@ impl Install {
 mod tests {
     use super::*;
 
+    fn backup_fixture(instance_uuid: Uuid) -> BackupIdentity {
+        BackupIdentity {
+            instance_uuid,
+            archive_sha384: "aa".repeat(48),
+            created_at_unix: 1,
+            audit_seq: 1,
+            audit_tip_hash: "bb".repeat(48),
+        }
+    }
+
     #[test]
     fn recovery_journal_interrupted_replacement() -> Result<(), Box<dyn std::error::Error>> {
         for moved in 0..=4 {
@@ -297,15 +317,24 @@ mod tests {
             }
             let other = dir.path().join("unrelated");
             create_private(&other, b"untouched")?;
+            let uuid = Uuid::new_v4();
             let mut op = Install::begin(
-                InstanceLock::acquire(dir.path())?,
-                Uuid::new_v4(),
-                Kind::Extract,
+                InstanceLock::acquire(dir.path())
+                    .map_err(|error| format!("lock before replacement at move {moved}: {error}"))?,
+                uuid,
+                Kind::Extract {
+                    backup: backup_fixture(uuid),
+                },
                 None,
                 false,
                 true,
             )?;
-            assert!(InstanceLock::acquire(dir.path()).is_err());
+            assert_eq!(
+                InstanceLock::acquire(dir.path())
+                    .err()
+                    .map(|error| error.kind()),
+                Some(io::ErrorKind::WouldBlock)
+            );
             for name in &FILES[..2] {
                 create_private(&op.stage().join(name), b"new")?;
             }
@@ -321,10 +350,13 @@ mod tests {
                 move_file(from, to, name)?;
             }
             drop(op);
-            let lock = InstanceLock::acquire(dir.path())?;
+            let lock = InstanceLock::acquire(dir.path())
+                .map_err(|error| format!("lock after interruption at move {moved}: {error}"))?;
             assert!(lock.require_clean().is_err());
             Install::load(lock)?.rollback()?;
-            InstanceLock::acquire(dir.path())?.require_clean()?;
+            InstanceLock::acquire(dir.path())
+                .map_err(|error| format!("lock after rollback at move {moved}: {error}"))?
+                .require_clean()?;
             for name in &FILES[..2] {
                 assert_eq!(fs::read(dir.path().join(name))?, b"old");
             }
@@ -341,12 +373,12 @@ mod tests {
         const CASE: &str = "KMS_TEST_OFFLINE_INSTALL";
         if let Some(dir) = std::env::var_os(CASE) {
             let dir = PathBuf::from(dir);
+            let uuid = Uuid::new_v4();
             let mut op = Install::begin(
                 InstanceLock::acquire(&dir)?,
-                Uuid::new_v4(),
+                uuid,
                 Kind::Restore {
-                    seq: 0,
-                    tip: "test".into(),
+                    backup: backup_fixture(uuid),
                 },
                 None,
                 false,

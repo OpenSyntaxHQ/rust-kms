@@ -7,10 +7,11 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
+use kms_audit::event::UNSEAL_READY;
 use kms_audit::{AuditEventInput, AuditWriter};
-use kms_core::serde_zeroizing::SecretBuffer;
+use kms_core::serde_zeroizing::{SecretBuffer, rpc_request_body_limit};
 
-use super::{Access, ApiError, Gate, MAX_BODY_BYTES, trace_id_from};
+use super::{Access, ApiError, Gate, trace_id_from};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Effect {
@@ -95,14 +96,8 @@ struct Progress {
 pub(crate) enum AuditFault {
     Intent,
     Outcome,
-    SealFlush,
-}
-
-#[cfg(all(test, unix))]
-pub(super) fn fail_seal_flush() -> bool {
-    PROGRESS
-        .try_with(|progress| matches!(progress.borrow().fault, Some(AuditFault::SealFlush)))
-        .unwrap_or(false)
+    UnsealReadyAckLost,
+    CredentialOutcome,
 }
 
 #[cfg(all(test, unix))]
@@ -112,6 +107,7 @@ pub(crate) struct AuditPause {
     pub resume: tokio::sync::Notify,
     pub finished: tokio::sync::Notify,
     pub after_allow: bool,
+    pub after_ready: bool,
 }
 
 tokio::task_local! {
@@ -146,7 +142,7 @@ pub(super) fn pending() -> bool {
 pub(super) async fn append(
     writer: &AuditWriter,
     mut entry: AuditEventInput,
-) -> Result<(), ApiError> {
+) -> Result<(u64, String), ApiError> {
     let _ = PROGRESS.try_with(|p| {
         let mut p = p.borrow_mut();
         if p.pending.as_ref().is_some_and(|(_, intent)| {
@@ -162,6 +158,9 @@ pub(super) async fn append(
                     p.effect = Effect::Partial;
                     p.pending = None;
                 }
+                // A READY record can survive a failed acknowledgement. It
+                // authorizes later publication and never attests admission.
+                UNSEAL_READY => p.pending = None,
                 _ => {}
             }
         }
@@ -172,7 +171,9 @@ pub(super) async fn append(
             let mut p = p.borrow_mut();
             if matches!(
                 (p.fault, entry.outcome.as_str()),
-                (Some(AuditFault::Intent), "ATTEMPT") | (Some(AuditFault::Outcome), "APPLIED")
+                (Some(AuditFault::Intent), "ATTEMPT")
+                    | (Some(AuditFault::Outcome), "APPLIED" | UNSEAL_READY)
+                    | (Some(AuditFault::CredentialOutcome), "CREDENTIAL_CONSUMED")
             ) {
                 p.fault = None;
                 p.audit = AuditState::Unconfirmed;
@@ -190,6 +191,8 @@ pub(super) async fn append(
     let intent = (entry.outcome == "ATTEMPT").then(|| entry.clone());
     #[cfg(all(test, unix))]
     let allowed = entry.outcome == "ALLOW";
+    #[cfg(all(test, unix))]
+    let ready = entry.outcome == UNSEAL_READY;
     let result = writer.append(entry).await;
     let _ = PROGRESS.try_with(|p| {
         let mut p = p.borrow_mut();
@@ -203,6 +206,25 @@ pub(super) async fn append(
         }
     });
     #[cfg(all(test, unix))]
+    if ready
+        && result.is_ok()
+        && PROGRESS
+            .try_with(|p| {
+                let mut p = p.borrow_mut();
+                if matches!(p.fault, Some(AuditFault::UnsealReadyAckLost)) {
+                    p.audit = AuditState::Unconfirmed;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false)
+    {
+        return Err(ApiError::audit_unavailable(
+            "injected lost unseal acknowledgement",
+        ));
+    }
+    #[cfg(all(test, unix))]
     if result.is_ok()
         && let Some(pause) = PROGRESS
             .try_with(|p| {
@@ -210,7 +232,9 @@ pub(super) async fn append(
                 p.pause
                     .as_ref()
                     .filter(|pause| {
-                        if pause.after_allow {
+                        if pause.after_ready {
+                            ready
+                        } else if pause.after_allow {
                             allowed
                         } else {
                             p.pending.is_some()
@@ -223,21 +247,26 @@ pub(super) async fn append(
         pause.reached.notify_one();
         pause.resume.notified().await;
     }
-    result
-        .map(|_| ())
-        .map_err(|_| ApiError::audit_unavailable("audit acknowledgement unavailable"))
+    result.map_err(|_| ApiError::audit_unavailable("audit acknowledgement unavailable"))
+}
+
+pub(super) async fn finish_pending(status: StatusCode) -> Result<(), ApiError> {
+    let pending = PROGRESS.with(|p| p.borrow_mut().pending.take());
+    if let Some((writer, mut entry)) = pending {
+        let effect = PROGRESS.with(|p| p.borrow().effect);
+        entry.outcome = effect.terminal().into();
+        entry.error_code = Some(format!("Http{}", status.as_u16()));
+        append(&writer, entry).await?;
+    }
+    Ok(())
 }
 
 async fn finish(mut response: Response) -> Response {
-    let pending = PROGRESS.with(|p| p.borrow_mut().pending.take());
-    if let Some((writer, mut entry)) = pending {
+    if pending() {
         if response.status().is_success() {
             response = ApiError::internal("operation outcome was not acknowledged").into_response();
         }
-        let effect = PROGRESS.with(|p| p.borrow().effect);
-        entry.outcome = effect.terminal().into();
-        entry.error_code = Some(format!("Http{}", response.status().as_u16()));
-        if let Err(error) = append(&writer, entry).await {
+        if let Err(error) = finish_pending(response.status()).await {
             response = error.into_response();
         }
     }
@@ -288,7 +317,7 @@ pub(super) async fn run(State(gate): State<Arc<Gate>>, req: Request, next: Next)
     };
     let (parts, mut incoming) = req.into_parts();
     let collect = async {
-        let mut bytes = SecretBuffer::new(MAX_BODY_BYTES);
+        let mut bytes = SecretBuffer::new(rpc_request_body_limit(parts.uri.path()));
         while let Some(frame) = incoming.frame().await {
             if let Ok(data) = frame.map_err(|_| StatusCode::BAD_REQUEST)?.into_data() {
                 bytes
@@ -301,10 +330,13 @@ pub(super) async fn run(State(gate): State<Arc<Gate>>, req: Request, next: Next)
     let body = match tokio::time::timeout(std::time::Duration::from_secs(15), collect).await {
         Ok(Ok(bytes)) => Bytes::from_owner(bytes),
         Ok(Err(status)) => {
-            return rejected((status, "request body could not be read"));
+            return rejected(ApiError::pre_dispatch(
+                status,
+                "request body could not be read",
+            ));
         }
         Err(_) => {
-            return rejected((
+            return rejected(ApiError::pre_dispatch(
                 StatusCode::REQUEST_TIMEOUT,
                 "request body deadline exceeded",
             ));

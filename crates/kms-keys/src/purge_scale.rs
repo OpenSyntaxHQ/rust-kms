@@ -22,6 +22,7 @@ enum Workload {
     Idle,
     Late,
     HalfDue,
+    AllDue,
 }
 
 impl Workload {
@@ -30,6 +31,7 @@ impl Workload {
             Self::Idle => false,
             Self::Late => index == count,
             Self::HalfDue => index.is_multiple_of(2),
+            Self::AllDue => true,
         }
     }
 }
@@ -123,8 +125,89 @@ fn latency_summary(samples: &[Duration]) -> [u128; 3] {
 }
 
 #[test]
+fn bounded_pages_recheck_and_recover_unconfirmed_destruction()
+-> Result<(), Box<dyn std::error::Error>> {
+    let path = Scratch(std::env::temp_dir().join(format!("kms-purge-{}", Uuid::new_v4())));
+    kms_os::offline::private_dir(&path.0)?;
+    let db = path.0.join("state.redb");
+    let uuid = Uuid::new_v4();
+    let mek = random_locked::<32>(true)?;
+    let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
+    let store = Arc::new(KmsStore::create(&db, uuid, derive()?, "pq-hybrid")?);
+    seed(&store, 129, Workload::AllDue)?;
+    let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
+    let (next, candidates) = mgr.scan_deletions(None, kms_os::unix_now_secs())?;
+    assert!(next.is_some());
+    assert_eq!(candidates.len(), 64);
+
+    let recent = Uuid::from_u128(1);
+    let cancelled = Uuid::from_u128(2);
+    mgr.record_usage(&[(recent, 1)], "svc:recent")?;
+    mgr.transition_version(
+        &cancelled.to_string(),
+        1,
+        KeyVersionState::Disabled,
+        None,
+        false,
+    )?;
+    let lifecycle = mgr.lifecycle_write()?;
+    store.lose_next_commit_ack_for_test();
+    assert!(matches!(
+        mgr.destroy_expired_candidates(&candidates),
+        Err(KeyError::Store(StoreError::OutcomeUnknown))
+    ));
+    drop(lifecycle);
+    assert!(mgr.pending_purge_receipts().is_err());
+    drop(mgr);
+    drop(store);
+
+    let store = Arc::new(KmsStore::open(&db, derive()?)?);
+    let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
+    let receipts = mgr.pending_purge_receipts()?;
+    assert_eq!(receipts.len(), 62);
+    assert!(
+        receipts
+            .iter()
+            .all(|receipt| receipt.key_uuid != recent && receipt.key_uuid != cancelled)
+    );
+    assert!(mgr.purge_expired_deletions()?.is_empty());
+    let following = mgr.purge_expired_deletions()?;
+    assert_eq!(following.len(), 64);
+    let final_page = mgr.purge_expired_deletions()?;
+    assert_eq!(final_page.len(), 1);
+    assert_eq!(mgr.pending_purge_receipts()?.len(), 127);
+
+    let all = mgr.pending_purge_receipts()?;
+    store.lose_next_commit_ack_for_test();
+    assert!(matches!(
+        mgr.acknowledge_purge_receipts(&all),
+        Err(KeyError::Store(StoreError::OutcomeUnknown))
+    ));
+    drop(mgr);
+    drop(store);
+    let mgr = KeyManager::new(
+        Arc::new(KmsStore::open(&db, derive()?)?),
+        PqcPreset::PqHybrid,
+    );
+    assert!(mgr.pending_purge_receipts()?.is_empty());
+    assert_eq!(
+        KeyManager::version_state(&mgr.get_key_by_uuid(recent)?, 1)?,
+        KeyVersionState::PendingDeletion
+    );
+    assert_eq!(
+        KeyManager::version_state(&mgr.get_key_by_uuid(cancelled)?, 1)?,
+        KeyVersionState::Disabled
+    );
+    assert_eq!(
+        KeyManager::version_state(&mgr.get_key_by_uuid(Uuid::from_u128(129))?, 1)?,
+        KeyVersionState::Destroyed
+    );
+    Ok(())
+}
+
+#[test]
 #[ignore = "synthetic scale measurement with up to 200,000 version records per fixture"]
-fn measure_existing_deletion_purge() -> Result<(), Box<dyn std::error::Error>> {
+fn measure_bounded_deletion_purge() -> Result<(), Box<dyn std::error::Error>> {
     for keys in [1_000, 10_000, 100_000] {
         for workload in [Workload::Idle, Workload::Late, Workload::HalfDue] {
             let scratch =
@@ -159,7 +242,18 @@ fn measure_existing_deletion_purge() -> Result<(), Box<dyn std::error::Error>> {
                 });
                 ready.wait();
                 let start = Instant::now();
-                let result = mgr.purge_expired_deletions();
+                let mut purged = 0;
+                let mut held = Duration::ZERO;
+                let result = (|| -> Result<usize, KeyError> {
+                    for _ in 0..(2 * keys).div_ceil(super::lifecycle_purge::PURGE_BATCH_SIZE) {
+                        LOCK_HELD.set(Duration::ZERO);
+                        let receipts = mgr.purge_expired_deletions()?;
+                        purged += receipts.len();
+                        held = held.max(LOCK_HELD.get());
+                    }
+                    Ok(purged)
+                })();
+                LOCK_HELD.set(held);
                 let elapsed = start.elapsed();
                 finished.store(true, Ordering::Release);
                 let samples = client.join().map_err(|_| "foreground worker panicked")??;

@@ -15,6 +15,16 @@ pub const MAX_KEM_CT_LEN: usize = 4096;
 pub const MAX_CIPHERTEXT_LEN: usize = 256 * 1024;
 pub const AEAD_NONCE_LEN: usize = 12;
 pub const AEAD_TAG_LEN: usize = 16;
+pub const MAX_ENCRYPTION_CONTEXT_BYTES: usize = 64 * 1024;
+const FIXED_HEADER_BYTES: usize = 35;
+pub const MAX_ENVELOPE_BYTES: usize = FIXED_HEADER_BYTES
+    + MAX_SPEC_REV_LEN
+    + MAX_KEM_CT_LEN
+    + AEAD_NONCE_LEN
+    + std::mem::size_of::<u32>()
+    + MAX_CIPHERTEXT_LEN
+    + AEAD_TAG_LEN;
+pub const MAX_ENVELOPE_BASE64_BYTES: usize = MAX_ENVELOPE_BYTES.div_ceil(3) * 4;
 
 /// Envelope encryption mode indicator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -55,16 +65,25 @@ impl EncryptionContext {
         self.0.contains_key(key)
     }
 
+    /// Returns the canonical size without allocating the encoded context.
+    pub fn canonical_len(&self) -> Result<usize, CoreError> {
+        self.0.iter().try_fold(4usize, |len, (key, value)| {
+            let len = len
+                .saturating_add(8)
+                .saturating_add(key.len())
+                .saturating_add(value.len());
+            if len > MAX_ENCRYPTION_CONTEXT_BYTES {
+                return Err(CoreError::InvalidEnvelope(
+                    "encryption context exceeds 64 KiB cap".into(),
+                ));
+            }
+            Ok(len)
+        })
+    }
+
     /// Deterministic length-prefixed canonical byte encoding (collision-free across splits).
     pub fn canonical_bytes(&self) -> Result<Vec<u8>, CoreError> {
-        const MAX_CONTEXT_BYTES: usize = 64 * 1024;
-        let estimated: usize = self
-            .0
-            .iter()
-            .map(|(k, v)| 8usize.saturating_add(k.len()).saturating_add(v.len()))
-            .fold(4usize, usize::saturating_add)
-            .min(MAX_CONTEXT_BYTES);
-        let mut out = Vec::with_capacity(estimated);
+        let mut out = Vec::with_capacity(self.canonical_len()?);
         let count = u32::try_from(self.0.len())
             .map_err(|_| CoreError::InvalidEnvelope("encryption context too large".into()))?;
         out.extend_from_slice(&count.to_be_bytes());
@@ -73,17 +92,6 @@ impl EncryptionContext {
                 .map_err(|_| CoreError::InvalidEnvelope("context key too long".into()))?;
             let vl = u32::try_from(v.len())
                 .map_err(|_| CoreError::InvalidEnvelope("context value too long".into()))?;
-            let next_len = out
-                .len()
-                .checked_add(8)
-                .and_then(|n| n.checked_add(k.len()))
-                .and_then(|n| n.checked_add(v.len()))
-                .ok_or_else(|| CoreError::InvalidEnvelope("encryption context overflow".into()))?;
-            if next_len > MAX_CONTEXT_BYTES {
-                return Err(CoreError::InvalidEnvelope(
-                    "encryption context exceeds 64 KiB cap".into(),
-                ));
-            }
             out.extend_from_slice(&kl.to_be_bytes());
             out.extend_from_slice(k.as_bytes());
             out.extend_from_slice(&vl.to_be_bytes());
@@ -129,7 +137,9 @@ impl KmsEnvelopeV1 {
         let kem_len = u16::try_from(self.kem_ciphertext.len())
             .map_err(|_| CoreError::InvalidEnvelope("kem_ct length overflow".into()))?;
 
-        let mut buf = Vec::with_capacity(35 + self.spec_rev.len() + self.kem_ciphertext.len());
+        let mut buf = Vec::with_capacity(
+            FIXED_HEADER_BYTES + self.spec_rev.len() + self.kem_ciphertext.len(),
+        );
         buf.extend_from_slice(&ENVELOPE_MAGIC);
         buf.push(ENVELOPE_FORMAT_VERSION);
         buf.push(self.mode as u8);

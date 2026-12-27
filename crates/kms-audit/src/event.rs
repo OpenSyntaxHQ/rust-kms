@@ -5,6 +5,21 @@ use uuid::Uuid;
 /// Principal label used for internal daemon operational/recovery audit events.
 pub const SERVER_AUDIT_PRINCIPAL: &str = "server";
 
+/// Terminal authorization to publish an unsealed generation after acknowledgement.
+pub const UNSEAL_READY: &str = "READY";
+
+pub const PURGE_EXPIRED_KEY_VERSION: &str = "kms:PurgeExpiredKeyVersion";
+
+/// Verified approval attribution, included in the canonical audit hash.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ApprovalEvidence {
+    pub action: String,
+    pub approval_id: Uuid,
+    pub approver_principal: String,
+    pub resource: String,
+}
+
 /// Event input submitted by API handlers or internal daemon lifecycle routines.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,6 +36,8 @@ pub struct AuditEventInput {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalEvidence>,
 }
 
 /// Persisted chained audit record written as one NDJSON line.
@@ -44,6 +61,8 @@ pub struct AuditRecord {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_warning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ApprovalEvidence>,
     pub prev_hash: String,
     pub entry_hash: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,6 +83,8 @@ pub fn genesis_hash(instance_uuid: Uuid) -> [u8; 48] {
 struct CanonicalAuditView<'a> {
     action: &'a str,
     alg_id: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    approval: Option<&'a ApprovalEvidence>,
     error_code: Option<&'a str>,
     instance_uuid: &'a str,
     key_uuid: Option<&'a str>,
@@ -87,6 +108,7 @@ pub fn canonical_event_json(rec: &AuditRecord) -> Result<String, serde_json::Err
     let view = CanonicalAuditView {
         action: &rec.action,
         alg_id: rec.alg_id.as_deref(),
+        approval: rec.approval.as_ref(),
         error_code: rec.error_code.as_deref(),
         instance_uuid: &rec.instance_uuid,
         key_uuid: rec.key_uuid.as_deref(),

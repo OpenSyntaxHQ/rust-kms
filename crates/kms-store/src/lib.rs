@@ -24,7 +24,7 @@ pub use schema::{
     META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID, META_POLICIES_MANAGED,
     META_PQC_PRESET, META_RECORD_EPOCH, META_SCHEMA_VERSION, META_STATE_ROOT, SCHEMA_VERSION,
     T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_PUBLIC_KEYS,
-    T_USAGE_INDEX, T_USED_NONCES,
+    T_PURGE_OUTBOX, T_USAGE_INDEX, T_USED_NONCES,
 };
 pub use store::{KmsStore, StoreError};
 
@@ -273,7 +273,7 @@ mod tests {
         std::fs::remove_file(&db_path)?;
         std::fs::remove_file(&mek_path)?;
         let reader = BackupReader::open(&bak_path, None)?;
-        assert_eq!(reader.identity()?, manifest.identity);
+        reader.verify_identity(&manifest.identity)?;
         assert_eq!(reader.sealed_mek(), fake_sealed_mek);
         assert_eq!(reader.manifest().instance_uuid, uuid);
 
@@ -283,6 +283,7 @@ mod tests {
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             dst_dir.path(),
             None,
+            &manifest.identity,
         )?;
         assert_eq!(
             reopened
@@ -307,6 +308,7 @@ mod tests {
                 derive_mek_subkeys(&mek, uuid.as_bytes())?,
                 empty_tamper_dst.path(),
                 None,
+                &manifest.identity,
             )
             .is_err()
         );
@@ -321,6 +323,7 @@ mod tests {
                 derive_mek_subkeys(&mek, uuid.as_bytes())?,
                 dst_dir.path(),
                 None,
+                &manifest.identity,
             )
             .is_err()
         );
@@ -337,6 +340,7 @@ mod tests {
                     derive_mek_subkeys(&mek, uuid.as_bytes())?,
                     open_dir.path(),
                     None,
+                    &manifest.identity,
                 )
                 .is_err()
             );
@@ -410,7 +414,8 @@ mod tests {
                 &kem_sk,
                 derive_mek_subkeys(&mek, uuid.as_bytes())?,
                 pq_dst.path(),
-                Some((AlgId::MlDsa65, &wrong_sign.public_key))
+                Some((AlgId::MlDsa65, &wrong_sign.public_key)),
+                &pq_manifest.identity,
             )
             .is_err()
         );
@@ -421,6 +426,7 @@ mod tests {
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             pq_dst.path(),
             Some((AlgId::MlDsa65, &sign_sk.public_key)),
+            &pq_manifest.identity,
         )?;
         assert_eq!(restored_pq.audit_seq, 99);
         Ok(())
@@ -448,7 +454,7 @@ mod tests {
             let recipient = generate_kem_keypair(alg)?;
             let public = recipient.public_key_bytes();
             let backup = dir.path().join(format!("{}.rkmsbak", alg.as_str()));
-            create_encrypted_backup_with_options(
+            let created = create_encrypted_backup_with_options(
                 &store,
                 &path,
                 &seal,
@@ -470,6 +476,7 @@ mod tests {
                 derive()?,
                 target.path(),
                 Some((sign.alg_id, &sign.public_key)),
+                &created.identity,
             )?;
             assert_eq!(manifest.recipient_kem_alg.as_deref(), Some(alg.as_str()));
             assert_eq!(recovered.instance_uuid(), uuid);

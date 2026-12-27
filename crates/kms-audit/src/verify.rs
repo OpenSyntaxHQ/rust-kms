@@ -1,10 +1,13 @@
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use kms_core::hmac_sha384_verify;
 use uuid::Uuid;
 
-use crate::event::{AuditRecord, canonical_event_json, compute_entry_hash, genesis_hash};
+use crate::event::{
+    AuditEventInput, AuditRecord, canonical_event_json, compute_entry_hash, genesis_hash,
+};
 use crate::writer::{AuditError, MAX_AUDIT_LINE_BYTES, list_segments};
 
 /// Verified chain tip summary returned by [`verify_audit_dir`].
@@ -60,6 +63,7 @@ pub fn verify_audit_dir_with_checkpoint(
         None,
         Some((checkpoint_seq, checkpoint_hash)),
         None,
+        false,
         |_| {},
     )?;
     Ok(tip)
@@ -80,6 +84,7 @@ pub fn verify_audit_dir_with_checkpoint_and_hmac_key(
         None,
         Some((checkpoint_seq, checkpoint_hash)),
         Some(audit_hmac_key),
+        false,
         |_| {},
     )?;
     Ok(tip)
@@ -97,6 +102,7 @@ pub(crate) fn verify_audit_dir_internal(
         expected_tip_hash,
         None,
         audit_hmac_key,
+        false,
         |_| {},
     )
 }
@@ -113,7 +119,7 @@ pub fn verify_operation_event(
     let trace = operation.to_string();
     let resource = instance.to_string();
     let mut count = 0usize;
-    verify_audit_dir_internal_with_cp(dir, instance, None, checkpoint, key, |rec| {
+    verify_audit_dir_internal_with_cp(dir, instance, None, checkpoint, key, false, |rec| {
         if rec.trace_id == trace
             && rec.user == crate::SERVER_AUDIT_PRINCIPAL
             && rec.peer == "internal:daemon"
@@ -135,6 +141,67 @@ pub fn verify_operation_event(
     Ok(count == 1)
 }
 
+/// Finds exact prior events in a prefix pinned by a durable writer acknowledgement.
+/// Concurrent appends after the pinned record are outside this lookup.
+pub fn verify_events_in_acknowledged_prefix(
+    dir: &Path,
+    instance: Uuid,
+    checkpoint: (u64, &str),
+    key: Option<&[u8; 48]>,
+    expected: &[AuditEventInput],
+) -> Result<Vec<bool>, AuditError> {
+    let by_trace: HashMap<_, _> = expected
+        .iter()
+        .enumerate()
+        .map(|(index, event)| (event.trace_id.as_str(), (index, event)))
+        .collect();
+    if by_trace.len() != expected.len() {
+        return Err(AuditError::IntegrityViolation {
+            file: dir.display().to_string(),
+            seq: None,
+            reason: "duplicate expected audit trace".into(),
+        });
+    }
+    let mut found = vec![false; expected.len()];
+    let mut conflict = None;
+    verify_audit_dir_internal_with_cp(
+        dir,
+        instance,
+        None,
+        Some(checkpoint),
+        key,
+        true,
+        |record| {
+            if let Some(&(index, event)) = by_trace.get(record.trace_id.as_str()) {
+                if found[index]
+                    || event.user != record.user
+                    || event.peer != record.peer
+                    || event.action != record.action
+                    || event.resource != record.resource
+                    || event.key_uuid != record.key_uuid
+                    || event.key_version != record.key_version
+                    || event.alg_id != record.alg_id
+                    || event.outcome != record.outcome
+                    || event.error_code != record.error_code
+                    || event.policy_warning != record.policy_warning
+                    || event.approval != record.approval
+                {
+                    conflict = Some(record.seq);
+                }
+                found[index] = true;
+            }
+        },
+    )?;
+    if let Some(seq) = conflict {
+        return Err(AuditError::IntegrityViolation {
+            file: dir.display().to_string(),
+            seq: Some(seq),
+            reason: "duplicate or conflicting event for a retained audit trace".into(),
+        });
+    }
+    Ok(found)
+}
+
 /// Exact correlation fields for an online operation in a verified audit chain.
 #[derive(Debug)]
 pub struct TraceQuery<'a> {
@@ -153,6 +220,7 @@ pub struct TraceEvidence {
     pub attempt_seq: Option<u64>,
     pub terminal_seq: Option<u64>,
     pub credential: &'static str,
+    pub approval_id: Option<Uuid>,
     pub key_uuid: Option<String>,
     pub key_version: Option<u32>,
 }
@@ -167,11 +235,13 @@ pub fn reconcile_trace(
     query: TraceQuery<'_>,
 ) -> Result<TraceEvidence, AuditError> {
     let mut attempt = None;
+    let mut approval_attempt = None;
     let mut terminal = None;
     let mut denial = None;
     let mut credential_attempt = None;
     let mut credential_end = None;
     let mut consumed_approval = None;
+    let mut unknown_approval = None;
     let mut ambiguous = false;
     let (tip, _) = verify_audit_dir_internal_with_cp(
         dir,
@@ -179,6 +249,7 @@ pub fn reconcile_trace(
         expected_tip,
         checkpoint,
         key,
+        false,
         |record| {
             if record.trace_id != query.trace_id
                 || record.user != query.principal
@@ -189,50 +260,96 @@ pub fn reconcile_trace(
                 return;
             }
             ambiguous |= match record.outcome.as_str() {
-                "ATTEMPT" => attempt.replace(record.seq).is_some(),
+                "ATTEMPT" => {
+                    approval_attempt.clone_from(&record.approval);
+                    attempt.replace(record.seq).is_some()
+                }
                 "APPLIED" | "FAILED" | "PARTIAL" | "UNKNOWN" => {
                     terminal.replace(record.clone()).is_some()
                 }
+                crate::event::UNSEAL_READY if record.action == "kms:Unseal" => {
+                    terminal.replace(record.clone()).is_some()
+                }
                 "DENY" => denial.replace(record.seq).is_some(),
-                "CREDENTIAL_ATTEMPT" => credential_attempt.replace(record.seq).is_some(),
-                "APPROVAL_CONSUMED" => consumed_approval.replace(record.seq).is_some(),
+                "CREDENTIAL_ATTEMPT" => credential_attempt
+                    .replace((record.seq, record.approval.clone()))
+                    .is_some(),
+                "APPROVAL_CONSUMED" => consumed_approval
+                    .replace((record.seq, record.approval.clone()))
+                    .is_some(),
+                "APPROVAL_UNKNOWN" => unknown_approval.replace(record.seq).is_some(),
                 "CREDENTIAL_CONSUMED" | "CREDENTIAL_UNKNOWN" | "CREDENTIAL_FAILED" => {
                     credential_end
-                        .replace((record.seq, record.outcome.clone()))
+                        .replace((record.seq, record.outcome.clone(), record.approval.clone()))
                         .is_some()
                 }
                 _ => false,
             };
         },
     )?;
-    let credential = match (credential_attempt, credential_end) {
-        (Some(start), Some((end, outcome))) if start < end && !ambiguous => {
-            match outcome.as_str() {
+    let (credential, approval_id) = match (credential_attempt, credential_end) {
+        (Some((start, Some(approved))), Some((end, outcome, Some(used))))
+            if start < end && approved == used && !ambiguous =>
+        {
+            let state = match outcome.as_str() {
                 "CREDENTIAL_CONSUMED" => "consumed",
                 "CREDENTIAL_FAILED" => "unused",
                 _ => "inconclusive",
+            };
+            (state, Some(approved.approval_id))
+        }
+        (Some((_, Some(approved))), None) if !ambiguous => {
+            ("inconclusive", Some(approved.approval_id))
+        }
+        (None, None) => match (attempt, approval_attempt.as_ref(), consumed_approval) {
+            (Some(start), Some(approved), Some((end, Some(used))))
+                if start < end && *approved == used && !ambiguous =>
+            {
+                ("consumed", Some(approved.approval_id))
             }
-        }
-        (None, None)
-            if !ambiguous
-                && attempt
-                    .zip(consumed_approval)
-                    .is_some_and(|(start, end)| start < end) =>
-        {
-            "consumed"
-        }
-        (None, None) => "unrecorded",
-        _ => "inconclusive",
+            (_, approved, _) if unknown_approval.is_some() => (
+                "inconclusive",
+                approved.filter(|_| !ambiguous).map(|a| a.approval_id),
+            ),
+            (_, _, None) => ("unrecorded", None),
+            _ => ("inconclusive", None),
+        },
+        _ => ("inconclusive", None),
     };
     let (status, terminal_seq, key_uuid, key_version) = match (attempt, terminal) {
         (Some(start), Some(end)) if !ambiguous && start < end.seq => {
             let status = match end.outcome.as_str() {
+                "APPLIED"
+                    if query.action == "kms:RotateKey"
+                        && (end.key_version.is_none_or(|version| version == 0)
+                            || !end
+                                .key_uuid
+                                .as_deref()
+                                .is_some_and(|id| Uuid::parse_str(id).is_ok())) =>
+                {
+                    "inconclusive"
+                }
                 "APPLIED" => "applied",
                 "FAILED" => "not_applied",
                 "PARTIAL" => "partial",
+                crate::event::UNSEAL_READY => "ready",
                 _ => "inconclusive",
             };
             (status, Some(end.seq), end.key_uuid, end.key_version)
+        }
+        (None, Some(end))
+            if !ambiguous
+                && query.action == crate::event::PURGE_EXPIRED_KEY_VERSION
+                && end.user == crate::event::SERVER_AUDIT_PRINCIPAL
+                && end.peer == "internal:daemon"
+                && end.outcome == "APPLIED"
+                && end.key_version.is_some_and(|version| version != 0)
+                && end
+                    .key_uuid
+                    .as_deref()
+                    .is_some_and(|uuid| Uuid::parse_str(uuid).is_ok()) =>
+        {
+            ("applied", Some(end.seq), end.key_uuid, end.key_version)
         }
         (None, None) if denial.is_some() && !ambiguous => ("denied", denial, None, None),
         _ => ("inconclusive", None, None, None),
@@ -244,6 +361,7 @@ pub fn reconcile_trace(
         attempt_seq: attempt.filter(|_| !ambiguous),
         terminal_seq,
         credential,
+        approval_id,
         key_uuid,
         key_version,
     })
@@ -255,6 +373,7 @@ fn verify_audit_dir_internal_with_cp(
     expected_tip_hash: Option<&str>,
     checkpoint: Option<(u64, &str)>,
     audit_hmac_key: Option<&[u8; 48]>,
+    stop_at_checkpoint: bool,
     mut visit: impl FnMut(&crate::AuditRecord),
 ) -> Result<(AuditTip, String), AuditError> {
     let dir_meta = std::fs::symlink_metadata(dir)?;
@@ -294,7 +413,7 @@ fn verify_audit_dir_internal_with_cp(
     let mut saw_unverified_checkpoint_mac = false;
     let uuid_str = instance_uuid.to_string();
 
-    for (seg_idx, (seg_id, path)) in segments.iter().enumerate() {
+    'segments: for (seg_idx, (seg_id, path)) in segments.iter().enumerate() {
         let expected_seg_id = base_seg_id + seg_idx as u64;
         if *seg_id != expected_seg_id {
             return Err(AuditError::IntegrityViolation {
@@ -448,6 +567,33 @@ fn verify_audit_dir_internal_with_cp(
                     });
                 }
             }
+            let requires_approval = matches!(
+                rec.outcome.as_str(),
+                "CREDENTIAL_ATTEMPT"
+                    | "CREDENTIAL_CONSUMED"
+                    | "CREDENTIAL_UNKNOWN"
+                    | "APPROVAL_CONSUMED"
+                    | "APPROVAL_UNKNOWN"
+                    | "ISSUANCE_UNKNOWN"
+            ) || (rec.action == "kms:IssueStepUp"
+                && matches!(
+                    rec.outcome.as_str(),
+                    "ATTEMPT" | "APPLIED" | "PARTIAL" | "UNKNOWN"
+                ));
+            let valid_approval = rec.approval.as_ref().is_some_and(|approval| {
+                !approval.approval_id.is_nil()
+                    && !approval.approver_principal.is_empty()
+                    && approval.approver_principal != rec.user
+                    && approval.resource == rec.resource
+                    && (rec.action == "kms:IssueStepUp" || approval.action == rec.action)
+            });
+            if (requires_approval || rec.approval.is_some()) && !valid_approval {
+                return Err(AuditError::IntegrityViolation {
+                    file: path.display().to_string(),
+                    seq: Some(rec.seq),
+                    reason: "missing or invalid verified approval attribution".into(),
+                });
+            }
             let canonical = canonical_event_json(&rec)?;
             let computed = compute_entry_hash(&expected_prev, &canonical);
             let computed_hex = hex::encode(computed);
@@ -508,6 +654,9 @@ fn verify_audit_dir_internal_with_cp(
             expected_seq += 1;
             total_records += 1;
             first_in_seg = false;
+            if stop_at_checkpoint && saw_checkpoint {
+                break 'segments;
+            }
         }
     }
 

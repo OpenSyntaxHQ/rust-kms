@@ -5,9 +5,9 @@ umask 077
 # Runs operational DR drills & crash recovery gate:
 #   Drill A: Encrypted backup, isolated restore and signed evidence recorded by the origin
 #   Drill B: CLI -> Daemon lifecycle, key rotation, KV v1->v2, ML-DSA-65 artifact sign/verify, exec
-#   Drill C: Compromised caller containment (403 denied, instant lease revoke < 10 ms, --expected-tip)
+#   Drill C: Compromised caller containment (denied requests and durable lease revocation)
 #   Drill D: PQC preset cutover (audit-warn -> pq-hybrid -> pq-strict refuses legacy Ed25519)
-#   Gate  3: 20x forced SIGKILL mid-write crash-recovery loop + stale-socket restart + re-decrypt + audit verify
+#   Gate  3: 20x SIGKILL after an acknowledged write, stale-socket restart, and verified recovery
 
 CLI="${KMS_CLI:-target/release/kms-cli}"
 DAEMON="${KMS_DAEMON:-target/release/kms-daemon}"
@@ -259,7 +259,7 @@ SIGNER_FINGERPRINT="$(sed -n 's/^ *"raw_public_key_sha384": "\([0-9a-f]*\)".*$/\
 
 printf "hello-drill-plaintext" > "$WORK/plain.bin"
 ENV_V1="$("$CLI" --socket "$SOCK" key encrypt prod/app/dek --input "$WORK/plain.bin" --ctx tenant=acme)"
-"$CLI" --socket "$SOCK" key rotate prod/app/dek | grep '"new_version": 2' >/dev/null
+"$CLI" --socket "$SOCK" key rotate prod/app/dek --expected-active-version 1 | grep '"new_version": 2' >/dev/null
 DEC_V1="$("$CLI" --socket "$SOCK" key decrypt --envelope-b64 "$ENV_V1" --ctx tenant=acme)"
 [ "$DEC_V1" = "hello-drill-plaintext" ] || { echo "FAIL: v1 decrypt mismatch after rotation"; exit 1; }
 "$CLI" --socket "$SOCK" key usage prod/app/dek | grep "admin:drill" >/dev/null
@@ -330,13 +330,21 @@ else:
 PYTHON
 SOCK="$SOCK" LEASE_PATH="$WORK/recovery.lease" RECOVERY_STAGE=before python3 "$WORK/recovery-check.py"
 echo "=== Drill A: Backup and isolated restore with signed origin evidence ==="
-"$CLI" --socket "$SOCK" backup --output "$BAK" >/dev/null
+"$CLI" --socket "$SOCK" backup --output "$BAK" --identity-output-file "$WORK/backup.identity" >/dev/null
 kill -TERM "$DAEMON_PID"
 wait "$DAEMON_PID"
 DAEMON_PID=""
 DR_AUDIT="$WORK/retained-audit"
 DR_SOCK="$WORK/restored.sock"
 DR_CFG="$WORK/restored.toml"
+ORIGIN_TIP="$("$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID")"
+if [[ "$ORIGIN_TIP" =~ ^VERIFIED:.*tip_seq=([0-9]+)[[:space:]]tip_hash=([0-9a-f]{96})$ ]]; then
+  ORIGIN_SEQ="${BASH_REMATCH[1]}"
+  ORIGIN_HASH="${BASH_REMATCH[2]}"
+else
+  echo "FAIL: verified origin checkpoint is missing" >&2
+  exit 1
+fi
 cp -a "$AUDIT" "$DR_AUDIT"
 mkdir -m 0700 "$WORK/restored-backups"
 sed -e "s|^data_dir = .*|data_dir = \"$RESTORE_DIR\"|" \
@@ -348,7 +356,8 @@ start_daemon
 ORIGIN_PID="$DAEMON_PID"
 DAEMON_PID=""
 "$CLI" --socket "$SOCK" status | grep '"status": "unverified"' >/dev/null
-"$CLI" restore --input "$BAK" --audit-dir "$DR_AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-file "$WORK/recovery.shares" \
+"$CLI" restore --input "$BAK" --backup-identity-file "$WORK/backup.identity" \
+  --audit-dir "$DR_AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-file "$WORK/recovery.shares" \
   --recovery-receipt-output-file "$WORK/restore.receipt" "${RESTORE_ARGS[@]}" \
   | grep "RESTORE VERIFIED" >/dev/null
 start_daemon "$DR_CFG" "$DR_SOCK"
@@ -400,7 +409,7 @@ CFG="$DR_CFG"
 SOCK="$DR_SOCK"
 AUDIT="$DR_AUDIT"
 
-echo "=== Drill C: Lease revocation SLA (< 10 ms) & audit --expected-tip check ==="
+echo "=== Drill C: Revoked leases are rejected ==="
 SOCK="$SOCK" python3 - <<'PY'
 import json, os, socket, sys, time
 
@@ -492,20 +501,17 @@ assert req("PUT", "/v1/pqc-preset", lease=tok, body=json.dumps({"pqc_preset": "p
 print("PASS: Drill D preset cutover verified (audit-warn -> pq-hybrid -> pq-strict)")
 PY
 
-echo "=== Gate 3: 20x forced SIGKILL mid-write crash-recovery loop (stale socket retained) ==="
+echo "=== Gate 3: 20x SIGKILL after an acknowledged write (stale socket retained) ==="
 for i in $(seq 1 20); do
-  (
-    for j in $(seq 1 20); do
-      printf "crash-val-%s-%s" "$i" "$j" | "$CLI" --socket "$SOCK" kv put "prod/crash/k$i" --value-stdin >/dev/null 2>&1 || true
-    done
-  ) &
-  WRITER_PID=$!
-  sleep 0.08
-  kill -9 "$DAEMON_PID" 2>/dev/null || true
+  printf "crash-val-%s" "$i" | "$CLI" --socket "$SOCK" kv put "prod/crash/k$i" --value-stdin >/dev/null
+  kill -KILL "$DAEMON_PID"
   wait "$DAEMON_PID" 2>/dev/null || true
-  wait "$WRITER_PID" 2>/dev/null || true
   DAEMON_PID=""
   start_daemon
+  [ "$("$CLI" --socket "$SOCK" kv get "prod/crash/k$i")" = "crash-val-$i" ] || {
+    echo "FAIL: acknowledged write missing after restart $i" >&2
+    exit 1
+  }
 done
 "$CLI" --socket "$SOCK" key list >/dev/null
 "$CLI" --socket "$SOCK" kv list | grep "prod/crash/" >/dev/null
@@ -515,10 +521,6 @@ kill -TERM "$DAEMON_PID"
 wait "$DAEMON_PID"
 DAEMON_PID=""
 
-TIP_OUT="$("$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID")"
-echo "$TIP_OUT" | grep "VERIFIED:" >/dev/null
-TIP_HASH="$(printf '%s\n' "$TIP_OUT" | sed -n 's/.*tip_hash=\([0-9a-f]*\).*/\1/p' | head -n1)"
-if [ -n "$TIP_HASH" ]; then
-  "$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID" --expected-tip "$TIP_HASH" | grep "VERIFIED:" >/dev/null
-fi
+"$CLI" audit verify --dir "$AUDIT" --instance-uuid "$UUID" \
+  --checkpoint-seq "$ORIGIN_SEQ" --checkpoint-hash "$ORIGIN_HASH" | grep "VERIFIED:" >/dev/null
 echo "ALL DRILLS (A, B, C, D + GATE 3 20x SIGKILL + STALE SOCKET) PASSED."

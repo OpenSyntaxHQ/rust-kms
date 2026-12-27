@@ -1,5 +1,8 @@
 use std::io::{Read, Write};
+use std::ops::Bound;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use kms_core::{
     AEAD_NONCE_LEN, AlgId, DerivedSubkeys, EncryptionContext, KmsEnvelopeV1, StoredKemSecret,
@@ -7,9 +10,10 @@ use kms_core::{
     hkdf_sha384_locked, hpke_open_secret, hpke_seal_to_public, random_locked, sha384,
     sha384_reader, sign_message, verify_signature,
 };
+use redb::backends::FileBackend;
 use redb::{
-    Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, TableDefinition, Value,
-    WriteTransaction,
+    BackendError, Database, Key, ReadTransaction, ReadableDatabase, ReadableTable, StorageBackend,
+    TableDefinition, Value, WriteTransaction,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -17,7 +21,7 @@ use uuid::Uuid;
 use crate::BackupIdentity;
 use crate::schema::{
     SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES,
-    T_PUBLIC_KEYS, T_USAGE_INDEX, T_USED_NONCES,
+    T_PUBLIC_KEYS, T_PURGE_OUTBOX, T_USAGE_INDEX, T_USED_NONCES,
 };
 use crate::store::{KmsStore, StoreError};
 
@@ -429,6 +433,79 @@ impl Drop for TempSnapGuard {
     }
 }
 
+#[derive(Debug)]
+struct SnapshotBackend {
+    file: FileBackend,
+    limit: u64,
+    capacity_reached: Arc<AtomicBool>,
+}
+
+impl SnapshotBackend {
+    fn check_end(&self, end: Option<u64>) -> Result<(), BackendError> {
+        if end.is_some_and(|end| end <= self.limit) {
+            return Ok(());
+        }
+        self.capacity_reached.store(true, Ordering::Relaxed);
+        Err(BackendError::Io(std::io::ErrorKind::FileTooLarge.into()))
+    }
+}
+
+impl StorageBackend for SnapshotBackend {
+    fn len(&self) -> Result<u64, BackendError> {
+        self.file.len()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) -> Result<(), BackendError> {
+        self.file.read(offset, out)
+    }
+
+    fn set_len(&self, len: u64) -> Result<(), BackendError> {
+        self.check_end(Some(len))?;
+        self.file.set_len(len)
+    }
+
+    fn sync_data(&self) -> Result<(), BackendError> {
+        self.file.sync_data()
+    }
+
+    fn write(&self, offset: u64, data: &[u8]) -> Result<(), BackendError> {
+        self.check_end(offset.checked_add(data.len() as u64))?;
+        self.file.write(offset, data)
+    }
+
+    fn close(&self) -> Result<(), BackendError> {
+        self.file.close()
+    }
+
+    fn try_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.file.try_lock_range(start, end)
+    }
+
+    fn try_lock_shared_range(
+        &self,
+        start: Bound<u64>,
+        end: Bound<u64>,
+    ) -> Result<bool, BackendError> {
+        self.file.try_lock_shared_range(start, end)
+    }
+
+    fn lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.lock_range(start, end)
+    }
+
+    fn lock_shared_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.lock_shared_range(start, end)
+    }
+
+    fn unlock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<(), BackendError> {
+        self.file.unlock_range(start, end)
+    }
+
+    fn query_lock_range(&self, start: Bound<u64>, end: Bound<u64>) -> Result<bool, BackendError> {
+        self.file.query_lock_range(start, end)
+    }
+}
+
 fn copy_table<K: Key + 'static, V: Value + 'static>(
     src: &ReadTransaction,
     dst: &WriteTransaction,
@@ -443,16 +520,36 @@ fn copy_table<K: Key + 'static, V: Value + 'static>(
     Ok(())
 }
 
-/// Copies a consistent committed MVCC snapshot into a fresh temp `redb` file, closes it
-/// (releasing Windows `LockFileEx` locks), reads the raw bytes, and deletes the temp file.
-/// This avoids OS Error 33 (`ERROR_LOCK_VIOLATION`) on Windows and compacts out dead pages.
-fn snapshot_db_bytes(store: &KmsStore, snap_parent: &Path) -> Result<Vec<u8>, StoreError> {
+/// Copies one committed redb read transaction into a size-limited, compact temporary database.
+/// Close the temporary database before reading its bytes so Windows has released the file locks.
+fn snapshot_db_bytes(
+    store: &KmsStore,
+    snap_parent: &Path,
+    limit: usize,
+    after_read: impl FnOnce() -> Result<(), StoreError>,
+) -> Result<Vec<u8>, StoreError> {
     let snap_path = snap_parent.join(format!(".rust-kms-snap-{}.redb", Uuid::new_v4()));
-    let _guard = TempSnapGuard(snap_path.clone());
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create_new(true);
+    #[cfg(unix)]
     {
-        let _write_lock = store.db().begin_write()?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts.open(&snap_path)?;
+    let _guard = TempSnapGuard(snap_path.clone());
+    let capacity_reached = Arc::new(AtomicBool::new(false));
+    let copied = (|| -> Result<(), StoreError> {
+        let snap_db = Database::builder().create_with_backend(SnapshotBackend {
+            file: FileBackend::new(file),
+            limit: limit as u64,
+            capacity_reached: capacity_reached.clone(),
+        })?;
+        #[cfg(windows)]
+        kms_os::set_private_path_permissions(&snap_path, 0o600)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
         let rtxn = store.db().begin_read()?;
-        let snap_db = Database::create(&snap_path)?;
+        after_read()?;
         let wtxn = snap_db.begin_write()?;
         copy_table(&rtxn, &wtxn, T_META)?;
         copy_table(&rtxn, &wtxn, T_KEYS)?;
@@ -460,21 +557,27 @@ fn snapshot_db_bytes(store: &KmsStore, snap_parent: &Path) -> Result<Vec<u8>, St
         copy_table(&rtxn, &wtxn, T_PUBLIC_KEYS)?;
         copy_table(&rtxn, &wtxn, T_ALIASES)?;
         copy_table(&rtxn, &wtxn, T_USAGE_INDEX)?;
+        copy_table(&rtxn, &wtxn, T_PURGE_OUTBOX)?;
         copy_table(&rtxn, &wtxn, T_POLICIES)?;
         copy_table(&rtxn, &wtxn, T_LEASES)?;
         copy_table(&rtxn, &wtxn, T_KV_SECRETS)?;
         copy_table(&rtxn, &wtxn, T_USED_NONCES)?;
-        wtxn.commit()?;
         drop(rtxn);
+        wtxn.commit()?;
         snap_db.close()?;
+        Ok(())
+    })();
+    if capacity_reached.load(Ordering::Relaxed) {
+        return Err(StoreError::BackupCapacity {
+            limit_bytes: limit as u64,
+        });
     }
-    read_file_capped(&snap_path, MAX_BACKUP_DB_BYTES)
+    copied?;
+    read_file_capped(&snap_path, limit)
 }
 
 /// Creates a `RKMSBAK2` encrypted backup supporting offline PQ-HPKE recipient encryption and
-/// optional `ML-DSA-65` manifest signing. Snapshots committed state via an MVCC read transaction
-/// while holding the `redb` write lock so concurrent writers cannot tear the snapshot and Windows
-/// `LockFileEx` locks do not block reads.
+/// optional `ML-DSA-65` manifest signing. The snapshot uses a single MVCC read transaction.
 #[allow(clippy::too_many_arguments)]
 pub fn create_encrypted_backup_with_options(
     store: &KmsStore,
@@ -484,6 +587,29 @@ pub fn create_encrypted_backup_with_options(
     audit_seq: u64,
     audit_tip_hash: String,
     options: BackupOptions<'_>,
+) -> Result<CreatedBackup, StoreError> {
+    create_backup(
+        store,
+        db_path,
+        sealed_mek_path,
+        output_path,
+        audit_seq,
+        audit_tip_hash,
+        options,
+        |store, parent| snapshot_db_bytes(store, parent, MAX_BACKUP_DB_BYTES, || Ok(())),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_backup(
+    store: &KmsStore,
+    db_path: &Path,
+    sealed_mek_path: &Path,
+    output_path: &Path,
+    audit_seq: u64,
+    audit_tip_hash: String,
+    options: BackupOptions<'_>,
+    snapshot: impl FnOnce(&KmsStore, &Path) -> Result<Vec<u8>, StoreError>,
 ) -> Result<CreatedBackup, StoreError> {
     let _creation = store
         .backup_creation
@@ -517,7 +643,7 @@ pub fn create_encrypted_backup_with_options(
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| db_path.parent().filter(|p| !p.as_os_str().is_empty()))
         .unwrap_or_else(|| Path::new("."));
-    let db_bytes = snapshot_db_bytes(store, snap_parent)?;
+    let db_bytes = snapshot(store, snap_parent)?;
     let sealed_mek_bytes = read_file_capped(sealed_mek_path, MAX_SEALED_MEK_LEN)?;
     let now = kms_os::unix_now_secs();
 
@@ -739,6 +865,7 @@ pub struct BackupReader {
     bytes: Vec<u8>,
     manifest: BackupManifest,
     sealed: Vec<u8>,
+    identity: BackupIdentity,
 }
 
 impl std::fmt::Debug for BackupReader {
@@ -815,6 +942,7 @@ impl BackupReader {
         }
         Ok(Self {
             sealed: parsed.sealed_mek_bytes.to_vec(),
+            identity: parsed.manifest.identity(sha384(&bytes))?,
             manifest: parsed.manifest,
             bytes,
         })
@@ -823,8 +951,11 @@ impl BackupReader {
     pub fn manifest(&self) -> &BackupManifest {
         &self.manifest
     }
-    pub fn identity(&self) -> Result<BackupIdentity, StoreError> {
-        self.manifest.identity(sha384(&self.bytes))
+    pub fn verify_identity(&self, expected: &BackupIdentity) -> Result<(), StoreError> {
+        if &self.identity != expected {
+            return Err(StoreError::BackupIdentityMismatch);
+        }
+        Ok(())
     }
     pub fn sealed_mek(&self) -> &[u8] {
         &self.sealed
@@ -880,6 +1011,12 @@ impl BackupReader {
         {
             return Err(StoreError::StateRootMismatch);
         }
+        self.verify_identity(
+            op.journal()
+                .kind
+                .backup()
+                .ok_or(StoreError::BackupIdentityMismatch)?,
+        )?;
         let unlock = recipient.map_or(
             Unlock::Seed(keys.backup_kek_seed.as_bytes()),
             Unlock::Recipient,
@@ -894,7 +1031,12 @@ impl BackupReader {
         )
     }
 
-    fn begin(&self, dir: &Path) -> Result<crate::install::Install, StoreError> {
+    fn begin(
+        &self,
+        dir: &Path,
+        expected: &BackupIdentity,
+    ) -> Result<crate::install::Install, StoreError> {
+        self.verify_identity(expected)?;
         let lock = kms_os::offline::InstanceLock::acquire(dir)?;
         for entry in std::fs::read_dir(dir)? {
             if entry?.file_name() != kms_os::offline::LOCK {
@@ -904,7 +1046,9 @@ impl BackupReader {
         Ok(crate::install::Install::begin(
             lock,
             self.manifest.instance_uuid,
-            crate::install::Kind::Extract,
+            crate::install::Kind::Extract {
+                backup: expected.clone(),
+            },
             None,
             false,
             false,
@@ -916,8 +1060,9 @@ impl BackupReader {
         dir: &Path,
         keys: DerivedSubkeys,
         recipient: Option<&StoredKemSecret>,
+        expected: &BackupIdentity,
     ) -> Result<(BackupManifest, KmsStore), StoreError> {
-        let mut op = self.begin(dir)?;
+        let mut op = self.begin(dir, expected)?;
         let staged = match self.stage_verified(&op, keys, recipient) {
             Ok(store) => store,
             Err(error @ StoreError::SchemaMismatch { .. }) => return Err(error),
@@ -951,8 +1096,9 @@ pub fn restore_encrypted_backup_verified(
     keys: DerivedSubkeys,
     dir: &Path,
     pin: Option<(AlgId, &[u8])>,
+    expected: &BackupIdentity,
 ) -> Result<(BackupManifest, KmsStore), StoreError> {
-    BackupReader::open(path, pin)?.restore(dir, keys, None)
+    BackupReader::open(path, pin)?.restore(dir, keys, None, expected)
 }
 
 pub fn restore_encrypted_backup_pq_hpke_verified(
@@ -961,6 +1107,191 @@ pub fn restore_encrypted_backup_pq_hpke_verified(
     keys: DerivedSubkeys,
     dir: &Path,
     pin: Option<(AlgId, &[u8])>,
+    expected: &BackupIdentity,
 ) -> Result<(BackupManifest, KmsStore), StoreError> {
-    BackupReader::open(path, pin)?.restore(dir, keys, Some(secret))
+    BackupReader::open(path, pin)?.restore(dir, keys, Some(secret), expected)
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_capacity_is_enforced_before_exceeding_the_file_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let path = dir.path().join("state.redb");
+        let instance = Uuid::new_v4();
+        let mek = random_locked::<32>(true)?;
+        let keys = kms_core::derive_mek_subkeys(&mek, instance.as_bytes())?;
+        let store = KmsStore::create(&path, instance, keys, "pq-hybrid")?;
+        store.put_str_encrypted(T_POLICIES, "policies", "fixture", b"retained policy")?;
+        let enough = 8 * 1024 * 1024;
+        assert!(!snapshot_db_bytes(&store, dir.path(), enough, || Ok(()))?.is_empty());
+        assert!(matches!(
+            snapshot_db_bytes(&store, dir.path(), 1, || Ok(())),
+            Err(StoreError::BackupCapacity { limit_bytes: 1 })
+        ));
+        let names = std::fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0].path(), path);
+        assert!(
+            store
+                .get_str_encrypted(T_POLICIES, "policies", "fixture")?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_capacity_never_publishes_and_snapshot_allows_a_concurrent_commit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let db = dir.path().join("state.redb");
+        let seal = dir.path().join("sealed.mek");
+        let archive = dir.path().join("backup.rkmsbak");
+        kms_os::offline::create_private(&seal, b"synthetic seal")?;
+        let instance = Uuid::new_v4();
+        let mek = random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
+        let store = Arc::new(KmsStore::create(&db, instance, derive()?, "pq-hybrid")?);
+        let put = |store: &KmsStore, value: &[u8]| {
+            store.put_str_encrypted(T_POLICIES, "policies", "fixture", value)
+        };
+        let get = |store: &KmsStore| store.get_str_encrypted(T_POLICIES, "policies", "fixture");
+        put(&store, b"before")?;
+        let small_limit =
+            snapshot_db_bytes(&store, dir.path(), MAX_BACKUP_DB_BYTES, || Ok(()))?.len();
+        put(&store, &vec![0xA5; small_limit])?;
+        let result = create_backup(
+            &store,
+            &db,
+            &seal,
+            &archive,
+            0,
+            hex::encode([0; 48]),
+            BackupOptions::default(),
+            |store, parent| snapshot_db_bytes(store, parent, small_limit, || Ok(())),
+        );
+        assert!(matches!(
+            result,
+            Err(StoreError::BackupCapacity { limit_bytes }) if limit_bytes == small_limit as u64
+        ));
+        assert!(!archive.exists());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        put(&store, b"before")?;
+
+        let written = create_backup(
+            &store,
+            &db,
+            &seal,
+            &archive,
+            0,
+            hex::encode([0; 48]),
+            BackupOptions::default(),
+            |store_ref, parent| {
+                snapshot_db_bytes(store_ref, parent, MAX_BACKUP_DB_BYTES, || {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let live = store.clone();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(put(&live, b"after"));
+                    });
+                    rx.recv_timeout(std::time::Duration::from_secs(5))
+                        .map_err(std::io::Error::other)?
+                })
+            },
+        )?;
+        let restored = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(restored.path(), 0o700)?;
+        let (_, recovered) = restore_encrypted_backup_verified(
+            &archive,
+            derive()?,
+            restored.path(),
+            None,
+            &written.identity,
+        )?;
+        assert_eq!(
+            get(&store)?.ok_or("live value missing")?.as_slice(),
+            b"after"
+        );
+        assert_eq!(
+            get(&recovered)?.ok_or("snapshot value missing")?.as_slice(),
+            b"before"
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "writes more than 512 MiB of synthetic state"]
+    fn production_backup_over_capacity_leaves_no_archive() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let db = dir.path().join("state.redb");
+        let seal = dir.path().join("sealed.mek");
+        let archive = dir.path().join("backup.rkmsbak");
+        kms_os::offline::create_private(&seal, b"synthetic seal")?;
+        let instance = Uuid::new_v4();
+        let mek = random_locked::<32>(true)?;
+        let store = KmsStore::create(
+            &db,
+            instance,
+            kms_core::derive_mek_subkeys(&mek, instance.as_bytes())?,
+            "pq-hybrid",
+        )?;
+        let row = vec![0xA5; 1024 * 1024];
+        for index in 0..=MAX_BACKUP_DB_BYTES / row.len() {
+            store.put_str_encrypted(
+                T_POLICIES,
+                "policies",
+                &format!("fixture-{index:04}"),
+                &row,
+            )?;
+        }
+        let result = create_encrypted_backup_with_options(
+            &store,
+            &db,
+            &seal,
+            &archive,
+            0,
+            hex::encode([0; 48]),
+            BackupOptions::default(),
+        );
+        assert!(matches!(
+            result,
+            Err(StoreError::BackupCapacity {
+                limit_bytes: 536_870_912,
+            })
+        ));
+        assert!(!archive.exists());
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        store.put_str_encrypted(T_POLICIES, "policies", "live", b"after capacity error")?;
+        assert!(
+            store
+                .get_str_encrypted(T_POLICIES, "policies", "live")?
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn production_snapshot_backend_rejects_growth_past_512_mib() -> Result<(), std::io::Error> {
+        let file = tempfile::tempfile()?;
+        let observed = file.try_clone()?;
+        let capacity_reached = Arc::new(AtomicBool::new(false));
+        let backend = SnapshotBackend {
+            file: FileBackend::new(file),
+            limit: MAX_BACKUP_DB_BYTES as u64,
+            capacity_reached: capacity_reached.clone(),
+        };
+        let boundary = 512 * 1024 * 1024;
+        assert!(backend.check_end(Some(boundary)).is_ok());
+        assert!(backend.set_len(boundary + 1).is_err());
+        assert!(backend.write(boundary, &[0]).is_err());
+        assert!(capacity_reached.load(Ordering::Relaxed));
+        assert_eq!(observed.metadata()?.len(), 0);
+        Ok(())
+    }
 }
