@@ -1277,6 +1277,7 @@ mod integrity_tests {
         store.put_str_encrypted(T_POLICIES, "policies", "rule", b"before")?;
         drop(store);
         std::fs::copy(&current, &earlier)?;
+        kms_os::set_private_path_permissions(&earlier, 0o600)?;
         let store = KmsStore::open(&current, derive()?)?;
         store.put_str_encrypted(T_POLICIES, "policies", "rule", b"after")?;
         drop(store);
