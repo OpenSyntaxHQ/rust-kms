@@ -32,6 +32,11 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Test change classification and the CI gate
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends python3-yaml
+          /usr/bin/python3 -B -m unittest discover -s .github/tests -p test_change_gate.py
       - name: Classify changes
         id: filter
         shell: bash

@@ -9,7 +9,10 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - "bins/*/Cargo.toml"
       - "bins/**/*.rs"
+      - "crates/*/Cargo.toml"
       - "crates/**/*.rs"
       - "fuzz/**/*.rs"
       - "fuzz/Cargo.toml"

@@ -7,9 +7,15 @@ on:
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - ".cargo/**"
+      - ".github/workflows/msrv-and-feature-matrix.yml"
       - "crates/*/Cargo.toml"
+      - "crates/**/*.rs"
       - "bins/*/Cargo.toml"
+      - "bins/**/*.rs"
       - "fuzz/Cargo.toml"
+      - "fuzz/Cargo.lock"
+      - "fuzz/**/*.rs"
   workflow_dispatch:
 
 permissions: {}
