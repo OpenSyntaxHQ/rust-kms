@@ -210,7 +210,8 @@ pub(super) fn apply_windows_protected_dacl(path: &Path) -> Result<(), OsError> {
 }
 
 fn apply_permissions(path: &Path) -> io::Result<()> {
-    let file = open_existing(path, FILE_READ_ATTRIBUTES | WRITE_DAC | WRITE_OWNER, true)?;
+    // The same handle supports inheritance processing and reads back the protected ACL.
+    let file = open_existing(path, FILE_GENERIC_READ | WRITE_DAC | WRITE_OWNER, true)?;
     let metadata = file.metadata()?;
     // SAFETY: The file owns the live handle during inspection and permission setting.
     if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK
@@ -256,7 +257,7 @@ fn apply_permissions(path: &Path) -> io::Result<()> {
     if result != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(result as i32));
     }
-    Ok(())
+    verify_windows_file_handle(&file, path, metadata.is_dir(), false).map_err(io::Error::other)
 }
 
 #[cfg(test)]

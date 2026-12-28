@@ -242,7 +242,15 @@ mod tests {
                 resource: "test/key".into(),
             }),
         };
-        let before = audit_directory_image(&dir)?;
+        // The active writer holds audit.lock. On Windows that lock also excludes
+        // reads through other handles, so compare the audit segments directly.
+        let segment_image = || -> Result<_, AuditError> {
+            crate::writer::list_segments(&dir)?
+                .into_iter()
+                .map(|(id, path)| Ok((id, std::fs::read(path)?)))
+                .collect::<Result<Vec<_>, _>>()
+        };
+        let before = segment_image()?;
         let mut missing = event.clone();
         missing.approval = None;
         let mut mismatched = event.clone();
@@ -252,7 +260,7 @@ mod tests {
                 writer.append(rejected).await,
                 Err(AuditError::IntegrityViolation { .. })
             ));
-            assert_eq!(audit_directory_image(&dir)?, before);
+            assert_eq!(segment_image()?, before);
         }
         let (first_seq, hash) = writer.append(event).await?;
         assert_eq!(first_seq, 0);
@@ -501,25 +509,21 @@ mod tests {
     async fn empty_segment_resumes_at_seq_zero() -> Result<(), Box<dyn std::error::Error>> {
         let key = [17; 48];
         for configured_key in [None, Some(&key)] {
-            let dir = tempdir()?;
-            kms_os::set_private_path_permissions(dir.path(), 0o750)?;
-            kms_os::offline::create_private(&dir.path().join("audit-00000001.ndjson"), b"")?;
+            let base = tempdir()?;
+            let dir = base.path().join("audit");
+            prepare_audit_directory(&dir)?;
+            kms_os::offline::create_private(&dir.join("audit-00000001.ndjson"), b"")?;
             let uuid = Uuid::new_v4();
-            let writer = AuditWriter::open_with_options(
-                dir.path().to_path_buf(),
-                uuid,
-                4096,
-                false,
-                configured_key,
-            )?;
+            let writer =
+                AuditWriter::open_with_options(dir.clone(), uuid, 4096, false, configured_key)?;
             let (seq, tip) = writer
                 .append_server("kms:Init", "system", "OK", None)
                 .await?;
             assert_eq!(seq, 0);
             drop(writer);
             let verified = match configured_key {
-                Some(key) => verify_audit_dir_with_hmac_key(dir.path(), uuid, Some(&tip), key)?,
-                None => verify_audit_dir(dir.path(), uuid, Some(&tip))?,
+                Some(key) => verify_audit_dir_with_hmac_key(&dir, uuid, Some(&tip), key)?,
+                None => verify_audit_dir(&dir, uuid, Some(&tip))?,
             };
             assert_eq!(verified.total_records, 1);
             assert_eq!(verified.tip_seq, 0);
@@ -548,10 +552,10 @@ mod tests {
     #[tokio::test]
     async fn checkpoint_verification_allows_later_records_and_rejects_tamper()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempdir()?;
-        kms_os::set_private_path_permissions(dir.path(), 0o750)?;
+        let base = tempdir()?;
+        let dir = base.path().join("audit");
         let uuid = Uuid::new_v4();
-        let writer = AuditWriter::open(dir.path().to_path_buf(), uuid, 4096)?;
+        let writer = AuditWriter::open(dir.clone(), uuid, 4096)?;
         let (seq0, hash0) = writer
             .append_server("kms:Init", "system", "ALLOW", None)
             .await?;
@@ -564,16 +568,14 @@ mod tests {
         drop(writer);
 
         // Newer records after seq0/seq1 remain valid when checkpoint matches!
-        let tip = verify_audit_dir_with_checkpoint(dir.path(), uuid, seq1, &hash1)?;
+        let tip = verify_audit_dir_with_checkpoint(&dir, uuid, seq1, &hash1)?;
         assert_eq!(tip.total_records, 3);
         assert_eq!(tip.tip_seq, 2);
-        assert!(verify_audit_dir_with_checkpoint(dir.path(), uuid, seq0, &hash0).is_ok());
+        assert!(verify_audit_dir_with_checkpoint(&dir, uuid, seq0, &hash0).is_ok());
         // Wrong hash at checkpoint MUST fail!
-        assert!(
-            verify_audit_dir_with_checkpoint(dir.path(), uuid, seq1, &"00".repeat(48)).is_err()
-        );
+        assert!(verify_audit_dir_with_checkpoint(&dir, uuid, seq1, &"00".repeat(48)).is_err());
         // Checkpoint past end of audit log MUST fail!
-        assert!(verify_audit_dir_with_checkpoint(dir.path(), uuid, 99, &hash1).is_err());
+        assert!(verify_audit_dir_with_checkpoint(&dir, uuid, 99, &hash1).is_err());
         Ok(())
     }
 
