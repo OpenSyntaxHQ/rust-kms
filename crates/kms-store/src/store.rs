@@ -405,11 +405,9 @@ fn verify_store_path(path: &Path) -> Result<(), StoreError> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        kms_os::verify_private_directory(parent)
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        kms_os::verify_private_directory(parent).map_err(std::io::Error::other)?;
     }
-    kms_os::verify_private_file(path)
-        .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+    kms_os::verify_private_file(path).map_err(std::io::Error::other)?;
     Ok(())
 }
 
@@ -1494,10 +1492,30 @@ mod integrity_tests {
             store.read_ledger_watermark(&store.db().begin_read()?)?,
             advanced
         );
-        assert!(matches!(
-            KmsStore::open(&db_path, &ledger_path, derive()?),
-            Err(StoreError::Db(redb::DatabaseError::DatabaseAlreadyOpen))
-        ));
+        let refusal = match KmsStore::open(&db_path, &ledger_path, derive()?) {
+            Ok(_) => return Err("opened a second writer for the same database".into()),
+            Err(error) => error,
+        };
+        let writer_excluded = match &refusal {
+            StoreError::Db(redb::DatabaseError::DatabaseAlreadyOpen) => true,
+            #[cfg(windows)]
+            StoreError::Io(error) => {
+                // The private-file verification handle can conflict with the
+                // existing writable handle before the redb lock is attempted.
+                const ERROR_SHARING_VIOLATION: i32 = 32;
+                let os_error = error
+                    .get_ref()
+                    .and_then(|source| source.downcast_ref::<kms_os::OsError>());
+                matches!(
+                    os_error,
+                    Some(kms_os::OsError::Io { path, source })
+                        if Path::new(path) == db_path
+                            && source.raw_os_error() == Some(ERROR_SHARING_VIOLATION)
+                )
+            }
+            _ => false,
+        };
+        assert!(writer_excluded, "unexpected second-open error: {refusal:?}");
         drop(store);
 
         let original_db = std::fs::read(&db_path)?;
