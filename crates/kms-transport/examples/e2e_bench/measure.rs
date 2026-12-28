@@ -10,6 +10,7 @@ use bytes::Bytes;
 use http::{Method, StatusCode};
 use serde::Serialize;
 use serde_json::{Value, json};
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Instant, MissedTickBehavior, sleep_until};
 
@@ -202,6 +203,8 @@ pub struct Window {
     workers: JoinSet<Samples>,
     sampler: JoinHandle<Result<Telemetry, Error>>,
     begin: Instant,
+    deadline: Instant,
+    max_in_flight: usize,
     stopped: Arc<AtomicBool>,
 }
 
@@ -210,16 +213,20 @@ impl Load {
         &self,
         process: Process,
         concurrency: usize,
+        max_in_flight: usize,
         warmup: Duration,
         limit: Duration,
     ) -> Window {
         let begin = Instant::now() + warmup;
         let deadline = begin + limit;
         let stopped = Arc::new(AtomicBool::new(false));
+        let dispatch =
+            (max_in_flight < concurrency).then(|| Arc::new(Semaphore::new(max_in_flight)));
         let mut workers = JoinSet::new();
         for worker_index in 0..concurrency {
             let load = self.clone();
             let finished = Arc::clone(&stopped);
+            let dispatch = dispatch.clone();
             workers.spawn(async move {
                 let mut samples = Samples::default();
                 let mut connection = None;
@@ -228,6 +235,18 @@ impl Load {
                     let request = &load.requests[request_index];
                     request_index = (request_index + 1) % load.requests.len();
                     let started = Instant::now();
+                    // Include time queued by the client in the observed latency.
+                    let permit = if let Some(dispatch) = &dispatch {
+                        let Ok(permit) = dispatch.acquire().await else {
+                            break;
+                        };
+                        if Instant::now() >= deadline || finished.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        Some(permit)
+                    } else {
+                        None
+                    };
                     let mut connected = false;
                     let reply = async {
                         if connection.is_none() {
@@ -241,6 +260,7 @@ impl Load {
                     if !load.pooled || reply.is_err() {
                         connection = None;
                     }
+                    drop(permit);
                     if started < begin {
                         continue;
                     }
@@ -290,6 +310,8 @@ impl Load {
             workers,
             sampler,
             begin,
+            deadline,
+            max_in_flight,
             stopped,
         }
     }
@@ -301,7 +323,9 @@ impl Window {
     }
 
     pub async fn finish(mut self) -> Result<Value, Error> {
-        let elapsed = Instant::now().saturating_duration_since(self.begin);
+        let elapsed = Instant::now()
+            .min(self.deadline)
+            .saturating_duration_since(self.begin);
         self.stopped.store(true, Ordering::Relaxed);
         let mut samples = Samples::default();
         while let Some(result) = self.workers.join_next().await {
@@ -320,6 +344,7 @@ impl Window {
             .collect();
         Ok(json!({
             "seconds": elapsed.as_secs_f64(),
+            "max_in_flight": self.max_in_flight,
             "successes": samples.latency.count,
             "successes_completed_in_window": samples.completed_in_window,
             "successes_per_second": samples.completed_in_window as f64 / elapsed.as_secs_f64(),

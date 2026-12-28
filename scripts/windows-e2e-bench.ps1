@@ -108,10 +108,11 @@ function Invoke-Child([string] $Executable, [string[]] $Arguments, [int] $Timeou
 
 function Get-ErrorCategory([string] $Diagnostic) {
     switch -Regex ($Diagnostic) {
-        '^Benchmark: (?:GET|POST) \S+ returned ([1-5][0-9]{2}) [^\r\n()]+ \(([A-Za-z0-9]{1,64})\)' {
+        '^Benchmark: (?:DELETE|GET|POST) \S+ returned ([1-5][0-9]{2}) [^\r\n()]+ \(([A-Za-z0-9]{1,64})\)' {
             return 'http-{0}-{1}' -f $Matches[1], $Matches[2].ToLowerInvariant()
         }
         'archive calibration missed target' { return 'archive-size-calibration' }
+        'rotation did not complete successfully during the interval' { return 'rotation-control' }
         'active lease count|return live lease count' { return 'lease-fixture' }
         'without successful requests' { return 'no-successful-requests' }
         'ACL|owner SID|Access is denied|os error 5\b' { return 'permissions' }
@@ -132,7 +133,9 @@ function Get-ErrorCategory([string] $Diagnostic) {
 
 function Get-SafeFailure([string] $Diagnostic) {
     # A child process exit code can accompany an allowlisted diagnostic category.
-    if ($Diagnostic -cmatch '\A[a-z-]+ \((daemon )?exit -?[0-9]+\)\z') { return $Diagnostic }
+    if ($Diagnostic -cmatch '\A(?:[a-z-]+|http-[1-5][0-9]{2}-[a-z0-9]{1,64}) \((daemon )?exit -?[0-9]+\)\z') {
+        return $Diagnostic
+    }
     Get-ErrorCategory $Diagnostic
 }
 

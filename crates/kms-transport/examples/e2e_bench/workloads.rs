@@ -19,6 +19,9 @@ use super::measure::{self, Evidence, Load, Process, Request};
 const MIB: u64 = 1024 * 1024;
 const SIGN_KEY: &str = "dev/bench/sign";
 const ENCRYPT_KEY: &str = "dev/bench/encrypt";
+// Both measured servers admit 64 operations. Leave room for a control call
+// and work that is still draining after a foreground client disconnects.
+const CONTROLLED_LOAD_LIMIT: usize = 60;
 pub const EXTRA_CLIENTS: usize = 250;
 
 #[derive(Copy, Clone)]
@@ -40,6 +43,13 @@ impl Mode {
         match self {
             Self::Smoke => &[1, 8],
             Self::Full => &[1, 8, 32, 64, 128],
+        }
+    }
+
+    fn control_concurrency(self) -> &'static [usize] {
+        match self {
+            Self::Smoke => &[1, 64, 128],
+            Self::Full => self.concurrency(),
         }
     }
 
@@ -75,13 +85,6 @@ impl Mode {
         match self {
             Self::Smoke => 2,
             Self::Full => EXTRA_CLIENTS,
-        }
-    }
-
-    fn archive_sizes(self) -> &'static [u64] {
-        match self {
-            Self::Smoke => &[2 * MIB],
-            Self::Full => &[128 * MIB, 384 * MIB, 500 * MIB],
         }
     }
 }
@@ -269,8 +272,13 @@ impl Matrix<'_> {
         for &concurrency in self.mode.concurrency() {
             for repeat in 1..=self.mode.repeats() {
                 let limit = self.mode.interval();
-                let window =
-                    load.start(self.process.clone(), concurrency, self.mode.warmup(), limit);
+                let window = load.start(
+                    self.process.clone(),
+                    concurrency,
+                    concurrency,
+                    self.mode.warmup(),
+                    limit,
+                );
                 measure::until(window.begin(), limit).await;
                 let samples = window.finish().await?;
                 self.interval(
@@ -393,7 +401,7 @@ impl Matrix<'_> {
     }
 
     async fn rotations(&mut self, session: &Session, coordinator: &Session) -> Result<(), Error> {
-        for &concurrency in self.mode.concurrency() {
+        for &concurrency in self.mode.control_concurrency() {
             for repeat in 1..=self.mode.repeats() {
                 let alias = format!("dev/bench/rotation-{concurrency}-{repeat}");
                 session
@@ -401,10 +409,11 @@ impl Matrix<'_> {
                     .await?;
                 let mut control = coordinator.endpoint.connect().await?;
                 let load = session.load(true, vec![sign(&alias, 64)?]);
-                let interval = self.mode.interval();
+                let interval = self.mode.interval().max(Duration::from_secs(2));
                 let window = load.start(
                     self.process.clone(),
                     concurrency,
+                    concurrency.min(CONTROLLED_LOAD_LIMIT),
                     self.mode.warmup(),
                     interval,
                 );
@@ -462,16 +471,26 @@ impl Matrix<'_> {
             dir,
             kind,
             rows: 0,
+            prefix: &[],
             next_archive: 0,
         };
         let load = session.load(true, vec![sign(SIGN_KEY, 64)?, encrypt(64)?]);
-        for &target in self.mode.archive_sizes() {
-            let bytes = fixture.fill(session, coordinator, target).await?;
+        for point in ARCHIVE_POINTS {
+            let target = point.target_mib * MIB;
+            fixture.fill(session, point).await?;
+            let bytes = fixture.backup(coordinator).await?;
             self.evidence.record(json!({
                 "type": "fixture", "backup_mode": kind, "archive_target_bytes": target,
-                "calibrated_archive_bytes": bytes, "kv_rows": fixture.rows,
+                "calibrated_archive_bytes": bytes, "kv_rows": fixture.rows + fixture.prefix.len(),
+                "prefix_kib": fixture.prefix,
             }))?;
-            for &concurrency in self.mode.concurrency() {
+            if bytes.abs_diff(target) > 10 * MIB {
+                return Err(format!(
+                    "archive calibration missed target {target} bytes (observed {bytes} bytes)"
+                )
+                .into());
+            }
+            for &concurrency in self.mode.control_concurrency() {
                 for repeat in 1..=self.mode.repeats() {
                     let dimensions = |backup| {
                         json!({
@@ -484,6 +503,7 @@ impl Matrix<'_> {
                     let window = load.start(
                         self.process.clone(),
                         concurrency,
+                        concurrency.min(CONTROLLED_LOAD_LIMIT),
                         self.mode.warmup(),
                         self.mode.interval(),
                     );
@@ -499,6 +519,7 @@ impl Matrix<'_> {
                     let window = load.start(
                         self.process.clone(),
                         concurrency,
+                        concurrency.min(CONTROLLED_LOAD_LIMIT),
                         self.mode.warmup(),
                         Duration::from_secs(130),
                     );
@@ -560,8 +581,35 @@ struct BackupFixture<'a> {
     dir: &'a Path,
     kind: &'a str,
     rows: usize,
+    prefix: &'static [usize],
     next_archive: u64,
 }
+
+struct ArchivePoint {
+    target_mib: u64,
+    rows: usize,
+    prefix_kib: &'static [usize],
+}
+
+// The pinned redb snapshots grow in allocation steps. Prefix rows sort
+// before the bulk rows, setting different growth steps for each archive size.
+const ARCHIVE_POINTS: [ArchivePoint; 3] = [
+    ArchivePoint {
+        target_mib: 128,
+        rows: 700,
+        prefix_kib: &[60, 120, 245, 256],
+    },
+    ArchivePoint {
+        target_mib: 384,
+        rows: 2600,
+        prefix_kib: &[15, 15, 30, 120],
+    },
+    ArchivePoint {
+        target_mib: 500,
+        rows: 3200,
+        prefix_kib: &[60, 120, 245, 256],
+    },
+];
 
 impl BackupFixture<'_> {
     async fn backup(&mut self, session: &Session) -> Result<u64, Error> {
@@ -584,43 +632,32 @@ impl BackupFixture<'_> {
         Ok(bytes)
     }
 
-    async fn fill(
-        &mut self,
-        session: &Session,
-        coordinator: &Session,
-        target: u64,
-    ) -> Result<u64, Error> {
-        // Including redb page overhead, these values generally consume a 128 KiB allocation.
-        const VALUE_BYTES: usize = 120 * 1024;
-        let tolerance = (target / 50).clamp(MIB / 2, 6 * MIB);
-        let body = Bytes::from(vec![91; VALUE_BYTES]);
-        let mut size = self.backup(coordinator).await?;
-        for _ in 0..16 {
-            if size.abs_diff(target) <= tolerance {
-                return Ok(size);
-            }
-            if size > target {
-                break;
-            }
-            let remaining = target - size;
-            // Approach the target from below and calibrate on the published archive length.
-            let expected_rows = remaining / (128 * 1024);
-            let count = (expected_rows * 3 / 4).clamp(1, 1024) as usize;
-            let payload = body.clone();
-            seed(session, self.rows, count, move |index| {
-                Ok(Request::new(
-                    Method::POST,
-                    &format!("/v1/kv/dev/bench/fill-{index:06}"),
-                    payload.clone(),
-                ))
-            })
-            .await?;
-            self.rows += count;
-            size = self.backup(coordinator).await?;
+    async fn fill(&mut self, session: &Session, point: ArchivePoint) -> Result<(), Error> {
+        for index in 0..self.prefix.len() {
+            let path = format!("/v1/kv/dev/bench/base-{index:02}");
+            session
+                .checked(&Request::new(Method::DELETE, &path, Bytes::new()))
+                .await?;
         }
-        Err(
-            format!("archive calibration missed target {target} bytes (observed {size} bytes)")
-                .into(),
-        )
+        for (index, &kib) in point.prefix_kib.iter().enumerate() {
+            let path = format!("/v1/kv/dev/bench/base-{index:02}");
+            let body = Bytes::from(vec![91; kib * 1024]);
+            session
+                .checked(&Request::new(Method::POST, &path, body))
+                .await?;
+        }
+        self.prefix = point.prefix_kib;
+
+        let payload = Bytes::from(vec![91; 120 * 1024]);
+        seed(session, self.rows, point.rows - self.rows, move |index| {
+            Ok(Request::new(
+                Method::POST,
+                &format!("/v1/kv/dev/bench/fill-{index:06}"),
+                payload.clone(),
+            ))
+        })
+        .await?;
+        self.rows = point.rows;
+        Ok(())
     }
 }
