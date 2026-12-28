@@ -124,7 +124,7 @@ pub enum UnsealInput<'a> {
     ShamirShares(&'a [&'a str]),
     /// Passphrase bytes for Argon2id (non-FIPS) or PBKDF2-HMAC-SHA-384 (FIPS).
     Passphrase(&'a [u8]),
-    /// No external input required (TPM 2.0 / Windows CNG auto-unseal).
+    /// No external input required for Linux TPM 2.0 auto-unseal.
     Hardware,
 }
 

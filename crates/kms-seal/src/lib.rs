@@ -1,4 +1,4 @@
-//! Master Encryption Key (MEK) sealing providers (Shamir M-of-N, Argon2id/PBKDF2, Linux TPM 2.0, Windows CNG).
+//! Master Encryption Key (MEK) sealing with Shamir M-of-N, Argon2id/PBKDF2, or Linux TPM 2.0.
 
 pub mod passphrase;
 pub mod provider;

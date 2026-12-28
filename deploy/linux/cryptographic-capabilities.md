@@ -12,6 +12,7 @@ The default build uses AWS-LC through `aws-lc-rs`. A build with the `fips` featu
 | Passphrase sealing | Argon2id and PBKDF2-HMAC-SHA-384 can open their respective seals | PBKDF2-HMAC-SHA-384 only. Argon2id seals are rejected |
 | Shamir shares | Available | Available |
 | Linux TPM 2.0 sealing and hardware unseal | Requires the independent `tpm2` build feature | Requires the independent `tpm2` build feature |
+| Windows CNG platform sealing | Unsupported | Unsupported |
 
 The application HPKE suites use the RFC 9180 key schedule and KMS envelope framing. KMS uses fresh encapsulation and its sequence-zero nonce for each envelope. Managed and store AES-GCM seals use fresh random 96-bit nonces, with a durable limit of `2^32` invocations per actual key. The TLS provider's named groups use their TLS wire formats independently of RKME.
 
