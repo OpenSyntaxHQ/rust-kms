@@ -69,6 +69,40 @@ pub struct AuditRecord {
     pub checkpoint_mac: Option<String>,
 }
 
+pub(crate) fn validate_approval_attribution(
+    action: &str,
+    outcome: &str,
+    user: &str,
+    resource: &str,
+    approval: Option<&ApprovalEvidence>,
+) -> Result<(), &'static str> {
+    let requires_approval = matches!(
+        outcome,
+        "CREDENTIAL_ATTEMPT"
+            | "CREDENTIAL_CONSUMED"
+            | "CREDENTIAL_UNKNOWN"
+            | "APPROVAL_CONSUMED"
+            | "APPROVAL_UNKNOWN"
+            | "ISSUANCE_UNKNOWN"
+    ) || (action == "kms:IssueStepUp"
+        && matches!(outcome, "ATTEMPT" | "APPLIED" | "PARTIAL" | "UNKNOWN"));
+    let valid = match approval {
+        None => !requires_approval,
+        Some(approval) => {
+            !approval.approval_id.is_nil()
+                && !approval.approver_principal.is_empty()
+                && approval.approver_principal != user
+                && approval.resource == resource
+                && (action == "kms:IssueStepUp" || approval.action == action)
+        }
+    };
+    if valid {
+        Ok(())
+    } else {
+        Err("missing or invalid verified approval attribution")
+    }
+}
+
 /// Computes the deterministic genesis hash (`SHA-384("rust-kms-audit-genesis-v1:" || uuid)`).
 pub fn genesis_hash(instance_uuid: Uuid) -> [u8; 48] {
     let mut buf = Vec::with_capacity(26 + 16);

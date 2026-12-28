@@ -1,4 +1,6 @@
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,9 +14,9 @@ use uuid::Uuid;
 
 use crate::event::{
     AuditEventInput, AuditRecord, SERVER_AUDIT_PRINCIPAL, canonical_event_json, compute_entry_hash,
-    genesis_hash,
+    genesis_hash, validate_approval_attribution,
 };
-use crate::verify::verify_audit_dir_internal;
+use crate::verify::verify_audit_dir_for_append;
 
 /// Default segment rotation threshold (64 MiB).
 pub const DEFAULT_SEGMENT_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -124,6 +126,7 @@ impl AuditWriter {
     }
 
     /// Opens an [`AuditWriter`] with optional UTC daily rotation and optional keyed checkpoint MAC.
+    /// A nonempty chain must use the configured signing mode on every record.
     pub fn open_with_options(
         dir: PathBuf,
         instance_uuid: Uuid,
@@ -170,7 +173,7 @@ impl AuditWriter {
     /// Appends an audit event and awaits durable `fdatasync` confirmation.
     ///
     /// Rejects reserved internal `audit:*` actions (such as `audit:SegmentClose` /
-    /// `audit:SegmentOpen`) to protect segment-linkage invariants.
+    /// `audit:SegmentOpen`) and missing or invalid required approval attribution.
     pub async fn append(&self, event: AuditEventInput) -> Result<(u64, String), AuditError> {
         if event.action.starts_with("audit:") {
             return Err(AuditError::IntegrityViolation {
@@ -182,6 +185,18 @@ impl AuditWriter {
                 ),
             });
         }
+        validate_approval_attribution(
+            &event.action,
+            &event.outcome,
+            &event.user,
+            &event.resource,
+            event.approval.as_ref(),
+        )
+        .map_err(|reason| AuditError::IntegrityViolation {
+            file: "<append>".into(),
+            seq: None,
+            reason: reason.into(),
+        })?;
         let (reply_tx, reply_rx) = oneshot::channel();
         let tx = self.inner.tx.as_ref().ok_or(AuditError::ChannelClosed)?;
         tx.send(WriteReq {
@@ -330,10 +345,8 @@ fn create_audit_directories(dir: &Path) -> std::io::Result<bool> {
     #[cfg(windows)]
     {
         let staged = windows_staging_path(dir);
-        std::fs::create_dir(&staged)?;
-        let result = kms_os::set_private_path_permissions(&staged, 0o750)
-            .map_err(std::io::Error::other)
-            .and_then(|()| kms_os::offline::rename(&staged, dir, false));
+        kms_os::offline::private_dir(&staged)?;
+        let result = kms_os::offline::rename(&staged, dir, false);
         if result.is_err() {
             let _ = std::fs::remove_dir(staged);
         }
@@ -349,15 +362,19 @@ fn windows_staging_path(destination: &Path) -> PathBuf {
 
 fn acquire_exclusive_lock(dir: &Path) -> Result<AuditLock, AuditError> {
     let lock_path = dir.join(AUDIT_LOCK_FILE);
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(true).create(true);
     #[cfg(unix)]
     let file = {
         use std::os::unix::fs::OpenOptionsExt;
         use std::os::unix::io::AsRawFd;
-        opts.mode(0o640);
-        let f = kms_os::open_file_nofollow(&lock_path, &mut opts)
-            .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
+        let f = kms_os::open_file_nofollow(
+            &lock_path,
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o640),
+        )
+        .map_err(|e| AuditError::Io(std::io::Error::other(e.to_string())))?;
         // SAFETY: `f.as_raw_fd()` is a valid open file descriptor owned by `f`.
         let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -371,9 +388,15 @@ fn acquire_exclusive_lock(dir: &Path) -> Result<AuditLock, AuditError> {
         }
         f
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     let file = {
-        let f = opts.open(&lock_path)?;
+        let f = match kms_os::offline::create_private_file(&lock_path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                kms_os::offline::open_private_file_for_update(&lock_path)?
+            }
+            Err(error) => return Err(error.into()),
+        };
         match f.try_lock() {
             Ok(()) => f,
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -399,7 +422,7 @@ fn load_resume_state(
         return Ok((0, genesis_hash(instance_uuid), 1, false));
     }
     let last_seg = entries.last().map(|(id, _)| *id).unwrap_or(1);
-    let (tip, last_action) = verify_audit_dir_internal(dir, instance_uuid, None, audit_hmac_key)?;
+    let (tip, last_action) = verify_audit_dir_for_append(dir, instance_uuid, audit_hmac_key)?;
     if tip.total_records == 0 {
         return Ok((0, genesis_hash(instance_uuid), last_seg, false));
     }
@@ -491,6 +514,12 @@ impl WriterState {
         raw_audit_hmac_key: Option<&[u8; 48]>,
     ) -> Result<Self, AuditError> {
         prepare_audit_directory(&dir)?;
+        // A retained chain may omit the lock file. Check it without writing so an
+        // invalid history cannot cause lock-file creation. Admission and all resume
+        // state come from the verification under the lock below.
+        if !dir.join(AUDIT_LOCK_FILE).try_exists()? {
+            load_resume_state(&dir, instance_uuid, raw_audit_hmac_key)?;
+        }
         let lock = acquire_exclusive_lock(&dir)?;
         let (next_seq, prev_hash, segment_id, need_segment_open) =
             load_resume_state(&dir, instance_uuid, raw_audit_hmac_key)?;
@@ -545,7 +574,7 @@ impl WriterState {
                 Ok(_) => return Err(std::io::Error::other("invalid audit segment path").into()),
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                     let staged = windows_staging_path(&path);
-                    let pending = File::create_new(&staged)?;
+                    let pending = kms_os::offline::create_private_file(&staged)?;
                     let result = pending.sync_all();
                     drop(pending);
                     let result = result.and_then(|()| {
@@ -560,7 +589,7 @@ impl WriterState {
                 }
                 Err(err) => return Err(err.into()),
             }
-            let mut file = OpenOptions::new().write(true).open(&path)?;
+            let mut file = kms_os::offline::open_private_file_for_update(&path)?;
             file.seek(SeekFrom::End(0))?;
             file
         };

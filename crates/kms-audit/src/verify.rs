@@ -7,8 +7,22 @@ use uuid::Uuid;
 
 use crate::event::{
     AuditEventInput, AuditRecord, canonical_event_json, compute_entry_hash, genesis_hash,
+    validate_approval_attribution,
 };
 use crate::writer::{AuditError, MAX_AUDIT_LINE_BYTES, list_segments};
+
+#[derive(Clone, Copy)]
+enum CheckpointMacVerification<'a> {
+    Inspect,
+    RequireUnkeyed,
+    Keyed(&'a [u8; 48]),
+}
+
+impl<'a> CheckpointMacVerification<'a> {
+    fn for_inspection(key: Option<&'a [u8; 48]>) -> Self {
+        key.map_or(Self::Inspect, Self::Keyed)
+    }
+}
 
 /// Verified chain tip summary returned by [`verify_audit_dir`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,13 +39,18 @@ pub struct AuditTip {
 /// Detects single-byte mutation, deleted lines, blank lines, `\r\n` tampering, truncated lines,
 /// reordered sequence numbers, missing segments, mid-segment `SegmentClose`, segment transitions
 /// lacking `SegmentClose`/`SegmentOpen` linkage, unknown JSON fields, and mismatch against an
-/// optional off-host expected tip.
+/// optional off-host expected tip. Reports any unauthenticated `checkpoint_mac` tags as a warning.
 pub fn verify_audit_dir(
     dir: &Path,
     instance_uuid: Uuid,
     expected_tip_hash: Option<&str>,
 ) -> Result<AuditTip, AuditError> {
-    let (tip, _) = verify_audit_dir_internal(dir, instance_uuid, expected_tip_hash, None)?;
+    let (tip, _) = verify_audit_dir_internal(
+        dir,
+        instance_uuid,
+        expected_tip_hash,
+        CheckpointMacVerification::Inspect,
+    )?;
     Ok(tip)
 }
 
@@ -43,8 +62,12 @@ pub fn verify_audit_dir_with_hmac_key(
     expected_tip_hash: Option<&str>,
     audit_hmac_key: &[u8; 48],
 ) -> Result<AuditTip, AuditError> {
-    let (tip, _) =
-        verify_audit_dir_internal(dir, instance_uuid, expected_tip_hash, Some(audit_hmac_key))?;
+    let (tip, _) = verify_audit_dir_internal(
+        dir,
+        instance_uuid,
+        expected_tip_hash,
+        CheckpointMacVerification::Keyed(audit_hmac_key),
+    )?;
     Ok(tip)
 }
 
@@ -62,7 +85,7 @@ pub fn verify_audit_dir_with_checkpoint(
         instance_uuid,
         None,
         Some((checkpoint_seq, checkpoint_hash)),
-        None,
+        CheckpointMacVerification::Inspect,
         false,
         |_| {},
     )?;
@@ -83,25 +106,41 @@ pub fn verify_audit_dir_with_checkpoint_and_hmac_key(
         instance_uuid,
         None,
         Some((checkpoint_seq, checkpoint_hash)),
-        Some(audit_hmac_key),
+        CheckpointMacVerification::Keyed(audit_hmac_key),
         false,
         |_| {},
     )?;
     Ok(tip)
 }
 
-pub(crate) fn verify_audit_dir_internal(
+pub(crate) fn verify_audit_dir_for_append(
+    dir: &Path,
+    instance_uuid: Uuid,
+    audit_hmac_key: Option<&[u8; 48]>,
+) -> Result<(AuditTip, String), AuditError> {
+    verify_audit_dir_internal(
+        dir,
+        instance_uuid,
+        None,
+        audit_hmac_key.map_or(
+            CheckpointMacVerification::RequireUnkeyed,
+            CheckpointMacVerification::Keyed,
+        ),
+    )
+}
+
+fn verify_audit_dir_internal(
     dir: &Path,
     instance_uuid: Uuid,
     expected_tip_hash: Option<&str>,
-    audit_hmac_key: Option<&[u8; 48]>,
+    checkpoint_macs: CheckpointMacVerification<'_>,
 ) -> Result<(AuditTip, String), AuditError> {
     verify_audit_dir_internal_with_cp(
         dir,
         instance_uuid,
         expected_tip_hash,
         None,
-        audit_hmac_key,
+        checkpoint_macs,
         false,
         |_| {},
     )
@@ -119,18 +158,26 @@ pub fn verify_operation_event(
     let trace = operation.to_string();
     let resource = instance.to_string();
     let mut count = 0usize;
-    verify_audit_dir_internal_with_cp(dir, instance, None, checkpoint, key, false, |rec| {
-        if rec.trace_id == trace
-            && rec.user == crate::SERVER_AUDIT_PRINCIPAL
-            && rec.peer == "internal:daemon"
-            && rec.action == action
-            && rec.resource == resource
-            && checkpoint.is_none_or(|(seq, _)| rec.seq > seq)
-            && rec.outcome == "ALLOW"
-        {
-            count = count.saturating_add(1);
-        }
-    })?;
+    verify_audit_dir_internal_with_cp(
+        dir,
+        instance,
+        None,
+        checkpoint,
+        CheckpointMacVerification::for_inspection(key),
+        false,
+        |rec| {
+            if rec.trace_id == trace
+                && rec.user == crate::SERVER_AUDIT_PRINCIPAL
+                && rec.peer == "internal:daemon"
+                && rec.action == action
+                && rec.resource == resource
+                && checkpoint.is_none_or(|(seq, _)| rec.seq > seq)
+                && rec.outcome == "ALLOW"
+            {
+                count = count.saturating_add(1);
+            }
+        },
+    )?;
     if count > 1 {
         return Err(AuditError::IntegrityViolation {
             file: dir.display().to_string(),
@@ -169,7 +216,7 @@ pub fn verify_events_in_acknowledged_prefix(
         instance,
         None,
         Some(checkpoint),
-        key,
+        CheckpointMacVerification::for_inspection(key),
         true,
         |record| {
             if let Some(&(index, event)) = by_trace.get(record.trace_id.as_str()) {
@@ -248,7 +295,7 @@ pub fn reconcile_trace(
         instance,
         expected_tip,
         checkpoint,
-        key,
+        CheckpointMacVerification::for_inspection(key),
         false,
         |record| {
             if record.trace_id != query.trace_id
@@ -372,7 +419,7 @@ fn verify_audit_dir_internal_with_cp(
     instance_uuid: Uuid,
     expected_tip_hash: Option<&str>,
     checkpoint: Option<(u64, &str)>,
-    audit_hmac_key: Option<&[u8; 48]>,
+    checkpoint_macs: CheckpointMacVerification<'_>,
     stop_at_checkpoint: bool,
     mut visit: impl FnMut(&crate::AuditRecord),
 ) -> Result<(AuditTip, String), AuditError> {
@@ -567,33 +614,18 @@ fn verify_audit_dir_internal_with_cp(
                     });
                 }
             }
-            let requires_approval = matches!(
-                rec.outcome.as_str(),
-                "CREDENTIAL_ATTEMPT"
-                    | "CREDENTIAL_CONSUMED"
-                    | "CREDENTIAL_UNKNOWN"
-                    | "APPROVAL_CONSUMED"
-                    | "APPROVAL_UNKNOWN"
-                    | "ISSUANCE_UNKNOWN"
-            ) || (rec.action == "kms:IssueStepUp"
-                && matches!(
-                    rec.outcome.as_str(),
-                    "ATTEMPT" | "APPLIED" | "PARTIAL" | "UNKNOWN"
-                ));
-            let valid_approval = rec.approval.as_ref().is_some_and(|approval| {
-                !approval.approval_id.is_nil()
-                    && !approval.approver_principal.is_empty()
-                    && approval.approver_principal != rec.user
-                    && approval.resource == rec.resource
-                    && (rec.action == "kms:IssueStepUp" || approval.action == rec.action)
-            });
-            if (requires_approval || rec.approval.is_some()) && !valid_approval {
-                return Err(AuditError::IntegrityViolation {
-                    file: path.display().to_string(),
-                    seq: Some(rec.seq),
-                    reason: "missing or invalid verified approval attribution".into(),
-                });
-            }
+            validate_approval_attribution(
+                &rec.action,
+                &rec.outcome,
+                &rec.user,
+                &rec.resource,
+                rec.approval.as_ref(),
+            )
+            .map_err(|reason| AuditError::IntegrityViolation {
+                file: path.display().to_string(),
+                seq: Some(rec.seq),
+                reason: reason.into(),
+            })?;
             let canonical = canonical_event_json(&rec)?;
             let computed = compute_entry_hash(&expected_prev, &canonical);
             let computed_hex = hex::encode(computed);
@@ -604,29 +636,40 @@ fn verify_audit_dir_internal_with_cp(
                     reason: "entry_hash mismatch (tampered record)".into(),
                 });
             }
-            if let Some(mac_key) = audit_hmac_key {
-                let mac_hex = rec.checkpoint_mac.as_deref().ok_or_else(|| {
-                    AuditError::IntegrityViolation {
+            match (checkpoint_macs, rec.checkpoint_mac.as_deref()) {
+                (CheckpointMacVerification::Keyed(mac_key), Some(mac_hex)) => {
+                    let mac_bytes =
+                        hex::decode(mac_hex).map_err(|_| AuditError::IntegrityViolation {
+                            file: path.display().to_string(),
+                            seq: Some(rec.seq),
+                            reason: "invalid checkpoint_mac hex".into(),
+                        })?;
+                    hmac_sha384_verify(mac_key, &computed, &mac_bytes).map_err(|_| {
+                        AuditError::IntegrityViolation {
+                            file: path.display().to_string(),
+                            seq: Some(rec.seq),
+                            reason: "checkpoint_mac verification failed".into(),
+                        }
+                    })?;
+                }
+                (CheckpointMacVerification::Keyed(_), None) => {
+                    return Err(AuditError::IntegrityViolation {
                         file: path.display().to_string(),
                         seq: Some(rec.seq),
                         reason: "missing checkpoint_mac".into(),
-                    }
-                })?;
-                let mac_bytes =
-                    hex::decode(mac_hex).map_err(|_| AuditError::IntegrityViolation {
+                    });
+                }
+                (CheckpointMacVerification::RequireUnkeyed, Some(_)) => {
+                    return Err(AuditError::IntegrityViolation {
                         file: path.display().to_string(),
                         seq: Some(rec.seq),
-                        reason: "invalid checkpoint_mac hex".into(),
-                    })?;
-                hmac_sha384_verify(mac_key, &computed, &mac_bytes).map_err(|_| {
-                    AuditError::IntegrityViolation {
-                        file: path.display().to_string(),
-                        seq: Some(rec.seq),
-                        reason: "checkpoint_mac verification failed".into(),
-                    }
-                })?;
-            } else if rec.checkpoint_mac.is_some() {
-                saw_unverified_checkpoint_mac = true;
+                        reason: "checkpoint_mac present in existing history; its audit HMAC key is required for append".into(),
+                    });
+                }
+                (CheckpointMacVerification::Inspect, Some(_)) => {
+                    saw_unverified_checkpoint_mac = true;
+                }
+                (_, None) => {}
             }
 
             if let Some((cp_seq, cp_hash)) = checkpoint

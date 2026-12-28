@@ -100,6 +100,182 @@ mod tests {
         Ok(())
     }
 
+    fn audit_directory_image(
+        dir: &std::path::Path,
+    ) -> std::io::Result<std::collections::BTreeMap<std::ffi::OsString, Vec<u8>>> {
+        std::fs::read_dir(dir)?
+            .map(|entry| {
+                let entry = entry?;
+                Ok((entry.file_name(), std::fs::read(entry.path())?))
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn writer_reopen_requires_a_matching_key_across_rotated_segments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = tempdir()?;
+        let dir = base.path().join("audit");
+        let uuid = Uuid::new_v4();
+        let key = [42; 48];
+        let open = |key| AuditWriter::open_with_options(dir.clone(), uuid, 1024, false, key);
+        let writer = open(Some(&key))?;
+        let (seq, hash) = writer
+            .append_server("kms:Test", &"x".repeat(1024), "ALLOW", None)
+            .await?;
+        let (tip_seq, tip_hash) = writer
+            .append_server("kms:Test", "after rollover", "ALLOW", None)
+            .await?;
+        drop(writer);
+
+        let inspected = verify_audit_dir(&dir, uuid, Some(&tip_hash))?;
+        assert_eq!(inspected.segment_count, 2);
+        assert_eq!(inspected.tip_seq, tip_seq);
+        let before = audit_directory_image(&dir)?;
+        let wrong_key = [43; 48];
+        for rejected_key in [Some(&wrong_key), None] {
+            assert!(matches!(
+                open(rejected_key),
+                Err(AuditError::IntegrityViolation { seq: Some(0), .. })
+            ));
+            assert_eq!(audit_directory_image(&dir)?, before);
+        }
+
+        let copy = base.path().join("retained");
+        prepare_audit_directory(&copy)?;
+        copy_dir_files(&dir, &copy)?;
+        std::fs::remove_file(copy.join("audit.lock"))?;
+        let retained = audit_directory_image(&copy)?;
+        assert!(matches!(
+            AuditWriter::open(copy.clone(), uuid, 1024),
+            Err(AuditError::IntegrityViolation { seq: Some(0), .. })
+        ));
+        assert_eq!(audit_directory_image(&copy)?, retained);
+
+        let writer = open(Some(&key))?;
+        let (new_seq, new_hash) = writer
+            .append_server("kms:Test", "after reopen", "ALLOW", None)
+            .await?;
+        drop(writer);
+        let verified = verify_audit_dir_with_checkpoint_and_hmac_key(&dir, uuid, seq, &hash, &key)?;
+        assert!(new_seq > tip_seq);
+        assert_eq!(verified.tip_seq, new_seq);
+        assert_eq!(verified.tip_hash, new_hash);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_reopen_rejects_mixed_checkpoint_tags() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let base = tempdir()?;
+        let dir = base.path().join("audit");
+        let uuid = Uuid::new_v4();
+        let key = [13; 48];
+        let open = |key| AuditWriter::open_with_options(dir.clone(), uuid, 4096, false, key);
+        let writer = open(Some(&key))?;
+        writer
+            .append_server("kms:Test", "first", "ALLOW", None)
+            .await?;
+        let (seq, hash) = writer
+            .append_server("kms:Test", "second", "ALLOW", None)
+            .await?;
+        drop(writer);
+
+        let path = dir.join("audit-00000001.ndjson");
+        let contents = std::fs::read_to_string(&path)?;
+        let (first, second) = contents.split_once('\n').ok_or("missing first record")?;
+        let keyed: [AuditRecord; 2] = [serde_json::from_str(first)?, serde_json::from_str(second)?];
+        for missing in 0..2 {
+            let mut records = keyed.clone();
+            records[missing].checkpoint_mac = None;
+            std::fs::write(
+                &path,
+                format!(
+                    "{}\n{}\n",
+                    serde_json::to_string(&records[0])?,
+                    serde_json::to_string(&records[1])?,
+                ),
+            )?;
+            let inspected = verify_audit_dir(&dir, uuid, Some(&hash))?;
+            assert_eq!(inspected.total_records, 2);
+            assert_eq!(inspected.tip_seq, seq);
+            let before = audit_directory_image(&dir)?;
+            assert!(matches!(
+                open(Some(&key)),
+                Err(AuditError::IntegrityViolation { seq: Some(found), .. })
+                    if found == records[missing].seq
+            ));
+            assert_eq!(audit_directory_image(&dir)?, before);
+            assert!(matches!(
+                open(None),
+                Err(AuditError::IntegrityViolation { seq: Some(found), .. })
+                    if found == records[1 - missing].seq
+            ));
+            assert_eq!(audit_directory_image(&dir)?, before);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn writer_rejects_invalid_approval_attribution_before_append()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let base = tempdir()?;
+        let dir = base.path().join("audit");
+        let uuid = Uuid::new_v4();
+        let writer = AuditWriter::open(dir.clone(), uuid, 1024)?;
+        let event = AuditEventInput {
+            trace_id: Uuid::new_v4().to_string(),
+            user: "requester".into(),
+            peer: "synthetic:peer".into(),
+            action: "kms:RotateKey".into(),
+            resource: "test/key".into(),
+            key_uuid: None,
+            key_version: None,
+            alg_id: None,
+            outcome: "APPROVAL_CONSUMED".into(),
+            error_code: None,
+            policy_warning: None,
+            approval: Some(ApprovalEvidence {
+                action: "kms:RotateKey".into(),
+                approval_id: Uuid::new_v4(),
+                approver_principal: "approver".into(),
+                resource: "test/key".into(),
+            }),
+        };
+        let before = audit_directory_image(&dir)?;
+        let mut missing = event.clone();
+        missing.approval = None;
+        let mut mismatched = event.clone();
+        mismatched.resource = "test/other-key".into();
+        for rejected in [missing, mismatched] {
+            assert!(matches!(
+                writer.append(rejected).await,
+                Err(AuditError::IntegrityViolation { .. })
+            ));
+            assert_eq!(audit_directory_image(&dir)?, before);
+        }
+        let (first_seq, hash) = writer.append(event).await?;
+        assert_eq!(first_seq, 0);
+        drop(writer);
+
+        let before = audit_directory_image(&dir)?;
+        let wrong_mode = AuditWriter::open_with_hmac_key(dir.clone(), uuid, 1024, &[5; 48]);
+        assert!(matches!(
+            wrong_mode,
+            Err(AuditError::IntegrityViolation { .. })
+        ));
+        assert_eq!(audit_directory_image(&dir)?, before);
+        let writer = AuditWriter::open(dir.clone(), uuid, 1024)?;
+        let (seq, _) = writer
+            .append_server("kms:Test", "reopened", "ALLOW", None)
+            .await?;
+        drop(writer);
+        let tip = verify_audit_dir_with_checkpoint(&dir, uuid, first_seq, &hash)?;
+        assert_eq!(tip.tip_seq, seq);
+        assert_eq!(tip.total_records, 2);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn trace_reconciliation_checks_chain_and_rejects_duplicate_evidence()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -323,19 +499,31 @@ mod tests {
 
     #[tokio::test]
     async fn empty_segment_resumes_at_seq_zero() -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempdir()?;
-        kms_os::set_private_path_permissions(dir.path(), 0o750)?;
-        std::fs::write(dir.path().join("audit-00000001.ndjson"), b"")?;
-        let uuid = Uuid::new_v4();
-        let writer = AuditWriter::open(dir.path().to_path_buf(), uuid, 4096)?;
-        let (seq, tip) = writer
-            .append_server("kms:Init", "system", "OK", None)
-            .await?;
-        assert_eq!(seq, 0);
-        drop(writer);
-        let verified = verify_audit_dir(dir.path(), uuid, Some(&tip))?;
-        assert_eq!(verified.total_records, 1);
-        assert_eq!(verified.tip_seq, 0);
+        let key = [17; 48];
+        for configured_key in [None, Some(&key)] {
+            let dir = tempdir()?;
+            kms_os::set_private_path_permissions(dir.path(), 0o750)?;
+            kms_os::offline::create_private(&dir.path().join("audit-00000001.ndjson"), b"")?;
+            let uuid = Uuid::new_v4();
+            let writer = AuditWriter::open_with_options(
+                dir.path().to_path_buf(),
+                uuid,
+                4096,
+                false,
+                configured_key,
+            )?;
+            let (seq, tip) = writer
+                .append_server("kms:Init", "system", "OK", None)
+                .await?;
+            assert_eq!(seq, 0);
+            drop(writer);
+            let verified = match configured_key {
+                Some(key) => verify_audit_dir_with_hmac_key(dir.path(), uuid, Some(&tip), key)?,
+                None => verify_audit_dir(dir.path(), uuid, Some(&tip))?,
+            };
+            assert_eq!(verified.total_records, 1);
+            assert_eq!(verified.tip_seq, 0);
+        }
         Ok(())
     }
 
