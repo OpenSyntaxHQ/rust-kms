@@ -53,3 +53,6 @@ windows-sys.workspace = true
 kms-store = { workspace = true, features = ["test-fault-injection"] }
 rcgen.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_ProcessStatus"] }
