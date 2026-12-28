@@ -1,13 +1,17 @@
+use std::collections::HashMap;
 use std::fmt;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use super::{ApiError, UnsealedServices};
 
 const GENERATION_SLOTS: u32 = u16::MAX as u32;
 const REQUEST_SLOTS: u32 = 64;
+const SESSION_INGRESS_SLOTS: usize = 32;
+const BOOTSTRAP_INGRESS_SLOTS: usize = 16;
+const PEER_INGRESS_SLOTS: usize = 4;
 
 #[derive(Clone)]
 pub(super) struct Access {
@@ -66,11 +70,35 @@ pub(super) enum Phase {
 pub(super) struct Status {
     pub(super) phase: Phase,
     pub(super) stopping: bool,
+    ingress_by_peer: HashMap<String, usize>,
 }
 
 pub(super) struct Gate {
     pub(super) status: Mutex<Status>,
     requests: Arc<Semaphore>,
+    session_ingress: Arc<Semaphore>,
+    bootstrap_ingress: Arc<Semaphore>,
+    stopping: watch::Sender<bool>,
+}
+
+pub(super) struct IngressPermit {
+    gate: Arc<Gate>,
+    peer: Option<String>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for IngressPermit {
+    fn drop(&mut self) {
+        if let Some(peer) = &self.peer
+            && let Ok(mut status) = self.gate.status.lock()
+            && let Some(count) = status.ingress_by_peer.get_mut(peer)
+        {
+            *count -= 1;
+            if *count == 0 {
+                status.ingress_by_peer.remove(peer);
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Gate {
@@ -85,9 +113,71 @@ impl Gate {
             status: Mutex::new(Status {
                 phase,
                 stopping: false,
+                ingress_by_peer: HashMap::new(),
             }),
             requests: Arc::new(Semaphore::new(REQUEST_SLOTS as usize)),
+            session_ingress: Arc::new(Semaphore::new(SESSION_INGRESS_SLOTS)),
+            bootstrap_ingress: Arc::new(Semaphore::new(BOOTSTRAP_INGRESS_SLOTS)),
+            stopping: watch::channel(false).0,
         }
+    }
+
+    pub(super) fn stop_admission(&self) -> Result<(), ApiError> {
+        let mut status = self.lock()?;
+        status.stopping = true;
+        self.stopping.send_replace(true);
+        Ok(())
+    }
+
+    pub(super) async fn ingress_stopped(&self) {
+        let _ = self
+            .stopping
+            .subscribe()
+            .wait_for(|stopping| *stopping)
+            .await;
+    }
+
+    #[cfg(all(test, unix))]
+    pub(super) fn ingress_in_use(&self) -> (usize, usize) {
+        (
+            SESSION_INGRESS_SLOTS - self.session_ingress.available_permits(),
+            BOOTSTRAP_INGRESS_SLOTS - self.bootstrap_ingress.available_permits(),
+        )
+    }
+
+    pub(super) fn ingress(
+        self: &Arc<Self>,
+        peer: Option<String>,
+        session: bool,
+    ) -> Result<IngressPermit, ApiError> {
+        let mut status = self.lock()?;
+        if status.stopping {
+            return Err(ApiError::service_unavailable("KMS is stopping"));
+        }
+        if peer.as_ref().is_some_and(|peer| {
+            status.ingress_by_peer.get(peer).copied() == Some(PEER_INGRESS_SLOTS)
+        }) {
+            return Err(ApiError::too_many_requests(
+                "peer body reader limit reached",
+            ));
+        }
+        let pool = if session {
+            &self.session_ingress
+        } else {
+            &self.bootstrap_ingress
+        };
+        let permit = pool
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::too_many_requests("body reader limit reached"))?;
+        if let Some(peer) = &peer {
+            *status.ingress_by_peer.entry(peer.clone()).or_default() += 1;
+        }
+        Ok(IngressPermit {
+            gate: self.clone(),
+            peer,
+            _permit: permit,
+        })
     }
 
     pub(super) fn lock(&self) -> Result<std::sync::MutexGuard<'_, Status>, ApiError> {

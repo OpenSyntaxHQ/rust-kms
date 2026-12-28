@@ -11,6 +11,7 @@ use zeroize::Zeroizing;
 use crate::envelope::{
     MAX_CIPHERTEXT_LEN, MAX_ENCRYPTION_CONTEXT_BYTES, MAX_ENVELOPE_BASE64_BYTES,
 };
+use crate::hpke::{HPKE_MAX_PSK_ID_LEN, HPKE_MAX_PSK_LEN};
 
 const B64_ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 pub const MAX_RPC_REQUEST_BYTES: usize = 256 * 1024;
@@ -20,6 +21,14 @@ const JSON_CONTEXT_BYTES: usize = 6 * MAX_ENCRYPTION_CONTEXT_BYTES;
 const JSON_ENVELOPE_FIELDS_BYTES: usize = 1024;
 pub const MAX_RPC_ENVELOPE_REQUEST_BYTES: usize =
     MAX_ENVELOPE_BASE64_BYTES + 2 * JSON_CONTEXT_BYTES + JSON_ENVELOPE_FIELDS_BYTES;
+// Every character of a JSON string can occupy six bytes when sent as \uXXXX.
+const JSON_ESCAPED_ENVELOPE_BYTES: usize = 6 * MAX_ENVELOPE_BASE64_BYTES;
+const JSON_ESCAPED_PSK_BYTES: usize =
+    6 * (HPKE_MAX_PSK_LEN.div_ceil(3) + HPKE_MAX_PSK_ID_LEN.div_ceil(3)) * 4;
+pub const MAX_RPC_REQUEST_BODY_BYTES: usize = JSON_ESCAPED_ENVELOPE_BYTES
+    + JSON_ESCAPED_PSK_BYTES
+    + JSON_CONTEXT_BYTES
+    + JSON_ENVELOPE_FIELDS_BYTES;
 
 /// The JSON envelope routes have room for their Base64 payload and escaped contexts.
 pub fn rpc_request_body_limit(path: &str) -> usize {
@@ -31,6 +40,9 @@ pub fn rpc_request_body_limit(path: &str) -> usize {
             MAX_ENVELOPE_BASE64_BYTES + JSON_CONTEXT_BYTES + JSON_ENVELOPE_FIELDS_BYTES
         }
         "/v1/re-encrypt" => MAX_RPC_ENVELOPE_REQUEST_BYTES,
+        "/v1/hpke-open" => MAX_RPC_REQUEST_BODY_BYTES,
+        "/v1/rotate" => JSON_ESCAPED_ENVELOPE_BYTES + JSON_ENVELOPE_FIELDS_BYTES,
+        "/v1/generate-data-key" => JSON_CONTEXT_BYTES + JSON_ENVELOPE_FIELDS_BYTES,
         _ => MAX_RPC_REQUEST_BYTES,
     }
 }

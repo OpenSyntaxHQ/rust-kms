@@ -23,7 +23,7 @@ use kms_core::envelope::{
     MAX_CIPHERTEXT_LEN, MAX_ENVELOPE_BASE64_BYTES, MAX_ENVELOPE_BYTES, MAX_KEM_CT_LEN,
 };
 use kms_core::serde_zeroizing::{
-    Base64Ref, MAX_RPC_ENVELOPE_REQUEST_BYTES, MAX_RPC_RESPONSE_BYTES, SecretBuffer, SecretText,
+    Base64Ref, MAX_RPC_REQUEST_BODY_BYTES, MAX_RPC_RESPONSE_BYTES, SecretBuffer, SecretText,
 };
 use kms_core::{AlgId, EncryptionContext, KmsEnvelopeV1, hmac_sha384_verify};
 use kms_keys::{
@@ -501,8 +501,12 @@ impl AppState {
 
     /// Stop admitting requests and maintenance before stopping the listeners.
     pub fn stop_admission(&self) -> Result<(), String> {
-        self.gate.lock().map_err(|error| error.message)?.stopping = true;
-        Ok(())
+        self.gate.stop_admission().map_err(|error| error.message)
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn ingress_in_use(&self) -> (usize, usize) {
+        self.gate.ingress_in_use()
     }
 
     pub fn is_sealed(&self) -> bool {
@@ -1454,7 +1458,7 @@ async fn echo_trace_id(mut req: Request, next: Next) -> Response {
     }
 }
 
-/// Builds the complete KMS HTTP/IPC `axum::Router` with 256 KiB body cap.
+/// Builds the complete KMS HTTP/IPC router with route-specific request limits.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/v1/health", get(handle_health))
@@ -1508,7 +1512,7 @@ pub fn build_router(state: AppState) -> Router {
             operation::run,
         ))
         .layer(middleware::from_fn(echo_trace_id))
-        .layer(DefaultBodyLimit::max(MAX_RPC_ENVELOPE_REQUEST_BYTES))
+        .layer(DefaultBodyLimit::max(MAX_RPC_REQUEST_BODY_BYTES))
         .with_state(state)
 }
 

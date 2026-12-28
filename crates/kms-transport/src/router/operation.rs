@@ -1,9 +1,9 @@
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use axum::body::{Body, Bytes};
+use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use http_body_util::BodyExt;
@@ -11,7 +11,7 @@ use kms_audit::event::UNSEAL_READY;
 use kms_audit::{AuditEventInput, AuditWriter};
 use kms_core::serde_zeroizing::{SecretBuffer, rpc_request_body_limit};
 
-use super::{Access, ApiError, Gate, trace_id_from};
+use super::{Access, ApiError, Gate, PeerIdentity, trace_id_from};
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum Effect {
@@ -302,19 +302,41 @@ fn rejected(response: impl IntoResponse) -> Response {
     response
 }
 
-// Body collection holds a bounded request slot, but is cancellable before
-// dispatch. Once dispatched, the task keeps any generation permit through audit.
-pub(super) async fn run(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
-    let permit = match gate.request() {
-        Ok(permit) => permit,
-        Err(error)
-            if error.status == StatusCode::SERVICE_UNAVAILABLE
-                && req.uri().path() == "/v1/health" =>
-        {
-            return next.run(req).await;
-        }
-        Err(error) => return rejected(error),
+fn ingress_peer(gate: &Gate, req: &Request) -> (Option<String>, bool) {
+    let Some(peer) = req.extensions().get::<PeerIdentity>() else {
+        return (None, false);
     };
+    let binding = kms_auth::normalize_peer_for_dedup(&peer.canonical_binding_key());
+    let bootstrap = matches!(
+        req.uri().path(),
+        "/v1/unseal" | "/v1/auth/ipc-login" | "/v1/auth/mtls-login"
+    );
+    // This lookup selects ingress capacity. Handler authorization uses the live lease.
+    let session = !bootstrap
+        && req
+            .headers()
+            .get("x-kms-lease-token")
+            .and_then(|value| value.to_str().ok())
+            .filter(|token| token.len() == kms_auth::LEASE_TOKEN_LEN)
+            .is_some_and(|token| {
+                let Ok(services) = gate.access() else {
+                    return false;
+                };
+                services.leases.validate_token(token).is_ok_and(|lease| {
+                    kms_auth::normalize_peer_for_dedup(&lease.peer_endpoint) == binding
+                        && services.auth_bindings.resolve(peer).as_deref()
+                            == Some(lease.principal.as_str())
+                })
+            });
+    (Some(binding), session)
+}
+
+pub(super) async fn collect_body(gate: &Arc<Gate>, req: Request) -> Result<Request, ApiError> {
+    if req.body().is_end_stream() {
+        return Ok(req);
+    }
+    let (peer, session) = ingress_peer(gate, &req);
+    let _ingress = gate.ingress(peer, session)?;
     let (parts, mut incoming) = req.into_parts();
     let collect = async {
         let mut bytes = SecretBuffer::new(rpc_request_body_limit(parts.uri.path()));
@@ -327,23 +349,49 @@ pub(super) async fn run(State(gate): State<Arc<Gate>>, req: Request, next: Next)
         }
         Ok::<_, StatusCode>(bytes)
     };
-    let body = match tokio::time::timeout(std::time::Duration::from_secs(15), collect).await {
+    let result = tokio::select! {
+        biased;
+        () = gate.ingress_stopped() => return Err(ApiError::service_unavailable("KMS is stopping")),
+        result = tokio::time::timeout(std::time::Duration::from_secs(15), collect) => result,
+    };
+    let body = match result {
         Ok(Ok(bytes)) => Bytes::from_owner(bytes),
         Ok(Err(status)) => {
-            return rejected(ApiError::pre_dispatch(
+            return Err(ApiError::pre_dispatch(
                 status,
                 "request body could not be read",
             ));
         }
         Err(_) => {
-            return rejected(ApiError::pre_dispatch(
+            return Err(ApiError::pre_dispatch(
                 StatusCode::REQUEST_TIMEOUT,
                 "request body deadline exceeded",
             ));
         }
     };
-    drop(incoming);
-    let req = Request::from_parts(parts, Body::from(body));
+    Ok(Request::from_parts(parts, Body::from(body)))
+}
+
+// Once dispatched, the task keeps its request and generation permits through audit.
+pub(super) async fn run(State(gate): State<Arc<Gate>>, req: Request, next: Next) -> Response {
+    let health =
+        req.uri().path() == "/v1/health" && matches!(*req.method(), Method::GET | Method::HEAD);
+    let req = if health {
+        let (parts, _) = req.into_parts();
+        Request::from_parts(parts, Body::empty())
+    } else {
+        match collect_body(&gate, req).await {
+            Ok(req) => req,
+            Err(error) => return rejected(error),
+        }
+    };
+    let permit = match gate.request() {
+        Ok(permit) => permit,
+        Err(error) if health && error.status == StatusCode::SERVICE_UNAVAILABLE => {
+            return rejected(next.run(req).await);
+        }
+        Err(error) => return rejected(error),
+    };
     let trace = trace_id_from(req.headers());
     let progress = Progress {
         #[cfg(all(test, unix))]

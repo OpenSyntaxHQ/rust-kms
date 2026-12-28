@@ -843,6 +843,7 @@ impl KmsClient {
         ctx: &EncryptionContext,
         step_up: Option<&str>,
     ) -> Result<(Zeroizing<[u8; 32]>, Vec<u8>), SdkError> {
+        check_context(ctx)?;
         let payload = serde_json::json!({
             "key_ref": key_ref,
             "encryption_context": ctx.0,
@@ -1066,6 +1067,14 @@ impl KmsClient {
         psk: Option<(&[u8], &[u8])>,
         step_up: Option<&str>,
     ) -> Result<Zeroizing<Vec<u8>>, SdkError> {
+        check_context(ctx)?;
+        if envelope.len() > MAX_ENVELOPE_BYTES {
+            return Err(SdkError::InvalidInput(
+                "envelope exceeds its size limit".into(),
+            ));
+        }
+        kms_core::hpke::validate_psk_inputs(psk)
+            .map_err(|error| SdkError::InvalidInput(error.to_string()))?;
         #[derive(Serialize)]
         struct Request<'a> {
             envelope_b64: Base64Ref<'a>,
@@ -1192,16 +1201,28 @@ impl KmsClient {
         sample_ciphertext: Option<&[u8]>,
         step_up_token: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        self.post_json_with_stepup(
+        if sample_ciphertext.is_some_and(|sample| sample.len() > MAX_ENVELOPE_BYTES) {
+            return Err(SdkError::InvalidInput(
+                "rotation sample exceeds its size limit".into(),
+            ));
+        }
+        #[derive(Serialize)]
+        struct Request<'a> {
+            key_ref: &'a str,
+            expected_active_version: u32,
+            sample_ciphertext_b64: Option<Base64Ref<'a>>,
+        }
+        self.typed_post(
             "/v1/rotate",
             step_up_token,
-            &serde_json::json!({
-                "key_ref": key_ref,
-                "expected_active_version": expected_active_version,
-                "sample_ciphertext_b64": sample_ciphertext.map(|b| B64.encode(b)),
-            }),
+            &Request {
+                key_ref,
+                expected_active_version,
+                sample_ciphertext_b64: sample_ciphertext.map(Base64Ref),
+            },
         )
-        .await
+        .await?
+        .read()
     }
 
     pub async fn update_key_state(
@@ -2007,6 +2028,9 @@ mod replay_tests {
                 r#"{"envelope_b64":"AA=="}"#,
                 r#"{"plaintext_b64":"AA=="}"#,
                 r#"{"envelope_b64":"AA=="}"#,
+                r#"{"plaintext_b64":"AA=="}"#,
+                r#"{"new_version":2}"#,
+                r#"{"plaintext_dek_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","wrapped_dek_b64":"AA=="}"#,
             ] {
                 let mut socket = BufReader::new(listener.accept().await?.0);
                 read_request(&mut socket).await?;
@@ -2043,6 +2067,27 @@ mod replay_tests {
                 .await?,
             [0]
         );
+        use kms_core::hpke::{HPKE_MAX_PSK_ID_LEN, HPKE_MAX_PSK_LEN};
+        let psk = [0; HPKE_MAX_PSK_LEN];
+        let psk_id = [0; HPKE_MAX_PSK_ID_LEN];
+        assert_eq!(
+            client
+                .hpke_open(&envelope, &context, Some((&psk, &psk_id)), None)
+                .await?
+                .as_slice(),
+            [0]
+        );
+        assert_eq!(
+            client
+                .rotate_key("prod/app/key", 1, Some(&envelope), None)
+                .await?["new_version"],
+            2
+        );
+        let (dek, wrapped) = client
+            .generate_data_key("prod/app/key", &context, None)
+            .await?;
+        assert_eq!(*dek, [0; 32]);
+        assert_eq!(wrapped, [0]);
         server.await??;
         std::fs::remove_file(path)?;
         assert!(matches!(
@@ -2055,6 +2100,37 @@ mod replay_tests {
                 )
                 .await,
             Err(SdkError::InvalidInput(_)),
+        ));
+        let oversized_envelope = vec![0; MAX_ENVELOPE_BYTES + 1];
+        assert!(matches!(
+            client
+                .hpke_open(&oversized_envelope, &context, None, None)
+                .await,
+            Err(SdkError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            client
+                .rotate_key("prod/app/key", 1, Some(&oversized_envelope), None)
+                .await,
+            Err(SdkError::InvalidInput(_))
+        ));
+        for (key, id) in [
+            (&[0; HPKE_MAX_PSK_LEN + 1][..], &psk_id[..]),
+            (&psk[..], &[0; HPKE_MAX_PSK_ID_LEN + 1][..]),
+        ] {
+            assert!(matches!(
+                client
+                    .hpke_open(&envelope, &context, Some((key, id)), None)
+                    .await,
+                Err(SdkError::InvalidInput(_))
+            ));
+        }
+        let oversized_context = context.insert("excess", "");
+        assert!(matches!(
+            client
+                .generate_data_key("prod/app/key", &oversized_context, None)
+                .await,
+            Err(SdkError::InvalidInput(_))
         ));
         Ok(())
     }

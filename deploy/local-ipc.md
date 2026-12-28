@@ -1,5 +1,11 @@
 # Local IPC deployment
 
+## Request admission
+
+Each verified peer can have four concurrent requests reading bodies. Requests whose session lease matches the verified peer and principal binding share 32 reader slots. Login, unseal, and requests without a matching session share 16 reader slots. Body readers have 15 seconds to finish. Requests with complete bodies compete for 64 dispatch slots, and health reads no request body. Handlers still enforce live session leases and policy and record audit events.
+
+The HPKE open, key rotation, and generate-data-key routes have limits for their encoded envelopes and escaped encryption contexts. HPKE accepts decoded PSKs of 32 to 1,024 bytes and PSK IDs of 1 to 1,024 bytes. Supply both fields together for PSK mode.
+
 ## Unix sockets
 
 The daemon and SDK require an absolute socket path. Every ancestor must be a real directory owned by root or the trusted service UID, with no group or other write access. Root-owned sticky directories such as `/tmp` can occur above a protected socket directory. The socket's direct parent must have group and other writes disabled. The socket path itself must name a socket. Symlinks and parent traversal are rejected.

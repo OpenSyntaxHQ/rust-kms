@@ -2761,6 +2761,279 @@ require_encryption_context_keys = ["purpose"]
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn hpke_rotation_and_data_key_request_budgets_use_field_maxima()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kms_core::envelope::{
+            MAX_CIPHERTEXT_LEN, MAX_ENCRYPTION_CONTEXT_BYTES, MAX_ENVELOPE_BYTES,
+        };
+        use kms_core::hpke::{HPKE_MAX_PSK_ID_LEN, HPKE_MAX_PSK_LEN};
+        use kms_core::{EncryptionContext, hpke_seal_to_public};
+        use serde_json::json;
+
+        let policy = r#"
+policy_version = 1
+name = "request-budget"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:HpkeOpen", "kms:RotateKey", "kms:GenerateDataKey"]
+"#;
+        let (_directory, state, keys, leases) = make_fixture(policy, PqcPreset::PqHybrid)?;
+        let app = build_router(state);
+        let symmetric = "prod/test/symmetric";
+        let recipient = "prod/test/recipient";
+        keys.create_key(symmetric, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+        keys.create_key(recipient, AlgId::MlKem1024, KeyUsage::Kem)?;
+        let public = keys.get_public_key(recipient, None)?;
+        // SAFETY: geteuid cannot fail.
+        let peer = PeerIdentity::Unix {
+            uid: unsafe { libc::geteuid() },
+            gid: 0,
+            pid: None,
+        };
+        let lease = leases.issue_lease(
+            "svc:test-app",
+            "default",
+            &peer.canonical_binding_key(),
+            None,
+            false,
+        )?;
+        let post = |route, payload| {
+            call_router(
+                &app,
+                peer.clone(),
+                "POST",
+                route,
+                Some(&lease.token),
+                None,
+                Some(payload),
+            )
+        };
+
+        let context_value = "\0".repeat(MAX_ENCRYPTION_CONTEXT_BYTES - 12 - "label".len());
+        let context = EncryptionContext::new().insert("label", &context_value);
+        assert_eq!(context.canonical_len()?, MAX_ENCRYPTION_CONTEXT_BYTES);
+        let plaintext = vec![42; MAX_CIPHERTEXT_LEN];
+        let psk = vec![11; HPKE_MAX_PSK_LEN];
+        let psk_id = vec![22; HPKE_MAX_PSK_ID_LEN];
+        let envelope = hpke_seal_to_public(
+            public.alg_id,
+            &public.public_key,
+            public.key_uuid,
+            public.version,
+            &plaintext,
+            &context,
+            Some((&psk, &psk_id)),
+        )?
+        .encode()?;
+        let hpke = |psk: &[u8], id: &[u8]| {
+            json!({
+                "envelope_b64": B64.encode(&envelope), "encryption_context": context,
+                "psk_b64": B64.encode(psk), "psk_id_b64": B64.encode(id),
+            })
+        };
+        let (status, opened) = post("/v1/hpke-open", hpke(&psk, &psk_id)).await?;
+        assert_eq!(status, StatusCode::OK, "{opened}");
+        assert!(
+            B64.decode(
+                opened["plaintext_b64"]
+                    .as_str()
+                    .ok_or("missing plaintext")?
+            )? == plaintext
+        );
+        let mut oversized = psk.clone();
+        oversized.push(11);
+        assert_eq!(
+            post("/v1/hpke-open", hpke(&oversized, &psk_id)).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            post("/v1/hpke-open", hpke(&psk, &oversized)).await?.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let gdk =
+            |value: &str| json!({"key_ref": symmetric, "encryption_context": {"label": value}});
+        let (status, _) = post("/v1/generate-data-key", gdk(&context_value)).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            post("/v1/generate-data-key", gdk(&format!("{context_value}\0")))
+                .await?
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+
+        let (sample, _) = keys.encrypt(
+            symmetric,
+            &plaintext,
+            &EncryptionContext::new(),
+            "svc:test-app",
+        )?;
+        let rotate = |bytes: &[u8]| {
+            json!({
+                "key_ref": symmetric, "expected_active_version": 1, "sample_ciphertext_b64": B64.encode(bytes),
+            })
+        };
+        assert_eq!(
+            post("/v1/rotate", rotate(&vec![0; MAX_ENVELOPE_BYTES + 1]))
+                .await?
+                .0,
+            StatusCode::PAYLOAD_TOO_LARGE
+        );
+        let (status, reply) = post("/v1/rotate", rotate(&sample.encode()?)).await?;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stalled_bootstrap_ingress_leaves_session_dispatch_and_health_available()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+        use tokio::time::{Duration, timeout};
+
+        async fn start_request(
+            app: &axum::Router,
+            peer: PeerIdentity,
+            method: &str,
+            path: &str,
+            lease: Option<&str>,
+        ) -> std::io::Result<DuplexStream> {
+            let (mut client, server) = tokio::io::duplex(4096);
+            let service = TowerToHyperService::new(app.clone().layer(axum::Extension(peer)));
+            tokio::spawn(async move {
+                let _ = ConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(server), service)
+                    .await;
+            });
+            let mut header = format!(
+                "{method} {path} HTTP/1.1\r\nHost: local\r\nContent-Type: application/json\r\nContent-Length: 64\r\nConnection: close\r\n"
+            );
+            if let Some(token) = lease {
+                header.push_str(&format!("x-kms-lease-token: {token}\r\n"));
+            }
+            header.push_str("\r\n");
+            client.write_all(header.as_bytes()).await?;
+            Ok(client)
+        }
+
+        async fn status_line(mut client: DuplexStream) -> std::io::Result<String> {
+            let mut line = String::new();
+            while let Ok(byte) = client.read_u8().await {
+                if byte == b'\n' {
+                    break;
+                }
+                line.push(char::from(byte));
+            }
+            Ok(line)
+        }
+
+        let (_directory, state, keys, leases) = make_fixture(
+            r#"
+policy_version = 1
+name = "ingress"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:Sign"]
+"#,
+            PqcPreset::PqHybrid,
+        )?;
+        keys.create_key("prod/test/sign", AlgId::MlDsa65, KeyUsage::SignVerify)?;
+        let app = build_router(state.clone());
+        // SAFETY: geteuid cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let peer = |group, pid| PeerIdentity::Unix {
+            uid,
+            gid: group,
+            pid: Some(pid),
+        };
+        let signer = peer(10, 100);
+        let lease = leases.issue_lease(
+            "svc:test-app",
+            "default",
+            &signer.canonical_binding_key(),
+            None,
+            false,
+        )?;
+        let mut readers = Vec::new();
+        for group in 0..4 {
+            for pid in 0..4 {
+                readers.push(
+                    start_request(&app, peer(group, pid), "POST", "/v1/auth/ipc-login", None)
+                        .await?,
+                );
+            }
+        }
+        let wait_for_readers = |expected| {
+            let state = &state;
+            async move {
+                timeout(Duration::from_secs(2), async {
+                    while state.ingress_in_use() != expected {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+            }
+        };
+        wait_for_readers((0, 16)).await?;
+        let foreign =
+            start_request(&app, peer(11, 100), "POST", "/v1/sign", Some(&lease.token)).await?;
+        assert!(
+            timeout(Duration::from_secs(2), status_line(foreign))
+                .await??
+                .contains(" 429 ")
+        );
+        let status = timeout(
+            Duration::from_secs(2),
+            call_router(
+                &app,
+                signer.clone(),
+                "POST",
+                "/v1/sign",
+                Some(&lease.token),
+                None,
+                Some(serde_json::json!({"key_ref": "prod/test/sign", "message_b64": "dGVzdA=="})),
+            ),
+        )
+        .await??
+        .0;
+        assert_eq!(status, StatusCode::OK);
+        let health = start_request(&app, signer.clone(), "GET", "/v1/health", None).await?;
+        assert!(
+            timeout(Duration::from_secs(2), status_line(health))
+                .await??
+                .contains(" 200 ")
+        );
+
+        drop(readers.pop());
+        wait_for_readers((0, 15)).await?;
+        let same_peer =
+            start_request(&app, peer(0, 99), "POST", "/v1/auth/ipc-login", None).await?;
+        assert!(
+            timeout(Duration::from_secs(2), status_line(same_peer))
+                .await??
+                .contains(" 429 ")
+        );
+        readers.push(start_request(&app, signer, "POST", "/v1/sign", Some(&lease.token)).await?);
+        wait_for_readers((1, 15)).await?;
+        state.stop_admission()?;
+        for reader in readers {
+            assert!(
+                timeout(Duration::from_secs(2), status_line(reader))
+                    .await??
+                    .contains(" 503 ")
+            );
+        }
+        wait_for_readers((0, 0)).await?;
+        state.shutdown(None).await?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn maximum_envelope_and_escaped_context_round_trip_through_all_three_routes()
     -> Result<(), Box<dyn std::error::Error>> {
         use kms_core::envelope::{MAX_CIPHERTEXT_LEN, MAX_ENCRYPTION_CONTEXT_BYTES};

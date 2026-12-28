@@ -113,6 +113,88 @@ fn removed_secret_arguments_are_rejected() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn generate_data_key_accepts_maximum_escaped_context() -> Result<(), Box<dyn Error>> {
+    use kms_core::envelope::MAX_ENCRYPTION_CONTEXT_BYTES;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, timeout};
+
+    let work = Scratch::new()?;
+    let socket = work.join("kms.sock");
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    let label = "\u{1}".repeat(MAX_ENCRYPTION_CONTEXT_BYTES - 12 - "label".len());
+    let input = format!("label={label}");
+    let server = tokio::spawn(async move {
+        for (expected, reply) in [
+            (
+                "POST /v1/auth/ipc-login HTTP/1.1\r\n",
+                r#"{"lease_token":"synthetic","expires_at_unix":4102444800}"#,
+            ),
+            (
+                "POST /v1/generate-data-key HTTP/1.1\r\n",
+                r#"{"plaintext_dek_b64":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","wrapped_dek_b64":"AA=="}"#,
+            ),
+        ] {
+            let mut stream = BufReader::new(listener.accept().await?.0);
+            let mut line = String::new();
+            stream.read_line(&mut line).await?;
+            assert_eq!(line, expected);
+            let mut content_length = None;
+            loop {
+                line.clear();
+                if stream.read_line(&mut line).await? == 0 {
+                    return Err(std::io::ErrorKind::UnexpectedEof.into());
+                }
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = Some(value.trim().parse().map_err(std::io::Error::other)?);
+                }
+            }
+            let mut body = vec![0; content_length.ok_or(std::io::ErrorKind::InvalidData)?];
+            stream.read_exact(&mut body).await?;
+            if expected.contains("generate-data-key") {
+                let body: serde_json::Value = serde_json::from_slice(&body)?;
+                assert_eq!(
+                    body["encryption_context"]["label"].as_str(),
+                    Some(label.as_str())
+                );
+            }
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",
+                        reply.len()
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+        }
+        Ok::<(), std::io::Error>(())
+    });
+
+    let run = |context: String| {
+        let mut command = cli();
+        command.arg("--socket").arg(&socket).args([
+            "key",
+            "gen-dek",
+            "prod/test/key",
+            "--ctx",
+            &context,
+        ]);
+        tokio::task::spawn_blocking(move || command.output())
+    };
+    let reply = timeout(Duration::from_secs(10), run(input.clone())).await???;
+    let reply: serde_json::Value = serde_json::from_slice(&ok(reply)?.stdout)?;
+    assert_eq!(reply["wrapped_dek_b64"], "AA==");
+    timeout(Duration::from_secs(2), server).await???;
+    let oversized = timeout(Duration::from_secs(5), run(format!("{input}\u{1}"))).await???;
+    assert!(!oversized.status.success());
+    assert!(String::from_utf8_lossy(&oversized.stderr).contains("encryption context exceeds"));
+    Ok(())
+}
+
+#[tokio::test]
 async fn restore_atomicity_verified_recipient_and_escrow() -> Result<(), Box<dyn Error>> {
     verify_restore_atomicity(None).await
 }
