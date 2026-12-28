@@ -9,10 +9,14 @@ use crate::envelope::{
 };
 use crate::error::CoreError;
 use crate::kdf::{ct_eq, hkdf_sha384_expand_from_prk, hkdf_sha384_extract};
-use crate::kem::{StoredKemSecret, kem_decapsulate_secret, kem_encapsulate_public};
+use crate::kem::{
+    StoredKemSecret, kem_decapsulate_secret, kem_encapsulate_public, validate_kem_ciphertext_len,
+};
 
 const HPKE_VERSION_LABEL: &[u8] = b"HPKE-v1";
 const HPKE_MIN_PSK_LEN: usize = 32;
+pub const HPKE_MAX_PSK_LEN: usize = 1024;
+pub const HPKE_MAX_PSK_ID_LEN: usize = 1024;
 
 fn suite_id(kem_id: u16, kdf_id: u16, aead_id: u16) -> [u8; 10] {
     let mut s = [0u8; 10];
@@ -23,16 +27,41 @@ fn suite_id(kem_id: u16, kdf_id: u16, aead_id: u16) -> [u8; 10] {
     s
 }
 
-fn validate_psk_inputs(psk: Option<(&[u8], &[u8])>) -> Result<(), CoreError> {
-    if let Some((p, id)) = psk {
-        // RFC 9180 §5.1 VerifyPSKInputs: require non-empty psk_id and strong >=32-byte PSK.
-        if p.len() < HPKE_MIN_PSK_LEN || id.is_empty() {
-            return Err(CoreError::InvalidEnvelope(
-                "HPKE PSK requires psk >= 32 bytes and non-empty psk_id".into(),
-            ));
-        }
+pub fn validate_psk_inputs(psk: Option<(&[u8], &[u8])>) -> Result<(), CoreError> {
+    if let Some((p, id)) = psk
+        && (!(HPKE_MIN_PSK_LEN..=HPKE_MAX_PSK_LEN).contains(&p.len())
+            || !(1..=HPKE_MAX_PSK_ID_LEN).contains(&id.len()))
+    {
+        return Err(CoreError::InvalidEnvelope(format!(
+            "HPKE PSK must have {HPKE_MIN_PSK_LEN}–{HPKE_MAX_PSK_LEN} bytes and PSK ID 1–{HPKE_MAX_PSK_ID_LEN} bytes"
+        )));
     }
     Ok(())
+}
+
+/// Validates public envelope fields and PSK inputs before any private operation.
+pub fn validate_hpke_open_inputs(
+    env: &KmsEnvelopeV1,
+    psk: Option<(&[u8], &[u8])>,
+) -> Result<(), CoreError> {
+    if env.kdf_id != HPKE_KDF_HKDF_SHA384 || env.aead_id != HPKE_AEAD_AES_256_GCM {
+        return Err(CoreError::InvalidEnvelope("unsupported HPKE suite".into()));
+    }
+    if env.spec_rev != env.alg_id.spec_rev() {
+        return Err(CoreError::InvalidEnvelope(
+            "envelope spec_rev mismatch".into(),
+        ));
+    }
+    if !matches!(
+        (env.mode, psk),
+        (EnvelopeMode::HpkeBase, None) | (EnvelopeMode::HpkePsk, Some(_))
+    ) {
+        return Err(CoreError::InvalidEnvelope(
+            "HPKE mode does not match PSK presence".into(),
+        ));
+    }
+    validate_psk_inputs(psk)?;
+    validate_kem_ciphertext_len(env.alg_id, env.kem_ciphertext.len())
 }
 
 fn labeled_extract(salt: &[u8], suite: &[u8; 10], label: &[u8], ikm: &[u8]) -> Zeroizing<[u8; 48]> {
@@ -183,24 +212,9 @@ pub fn hpke_open_secret(
             "envelope alg_id mismatch".into(),
         ));
     }
-    if env.kdf_id != HPKE_KDF_HKDF_SHA384 || env.aead_id != HPKE_AEAD_AES_256_GCM {
-        return Err(CoreError::InvalidEnvelope("unsupported HPKE suite".into()));
-    }
-    if env.spec_rev != env.alg_id.spec_rev() {
-        return Err(CoreError::InvalidEnvelope(
-            "envelope spec_rev mismatch".into(),
-        ));
-    }
-    validate_psk_inputs(psk)?;
-    let (mode_byte, psk_bytes, psk_id_bytes) = match (env.mode, psk) {
-        (EnvelopeMode::HpkeBase, None) => (0x00u8, &[][..], &[][..]),
-        (EnvelopeMode::HpkePsk, Some((p, id))) => (0x01u8, p, id),
-        _ => {
-            return Err(CoreError::InvalidEnvelope(
-                "HPKE mode does not match PSK presence".into(),
-            ));
-        }
-    };
+    validate_hpke_open_inputs(env, psk)?;
+    let (mode_byte, psk_bytes, psk_id_bytes) =
+        psk.map_or((0, &[][..], &[][..]), |(p, id)| (1, p, id));
 
     let ss = kem_decapsulate_secret(secret, &env.kem_ciphertext)?;
     let ctx_bytes = ctx.canonical_bytes()?;
@@ -233,23 +247,14 @@ pub fn hpke_export_secret(
     exporter_context: &[u8],
     out: &mut [u8],
 ) -> Result<(), CoreError> {
-    if env.alg_id != secret.alg_id
-        || env.kdf_id != HPKE_KDF_HKDF_SHA384
-        || env.aead_id != HPKE_AEAD_AES_256_GCM
-        || env.spec_rev != env.alg_id.spec_rev()
-    {
-        return Err(CoreError::InvalidEnvelope("invalid HPKE envelope".into()));
+    if env.alg_id != secret.alg_id {
+        return Err(CoreError::InvalidEnvelope(
+            "envelope alg_id mismatch".into(),
+        ));
     }
-    validate_psk_inputs(psk)?;
-    let (mode_byte, psk_bytes, psk_id_bytes) = match (env.mode, psk) {
-        (EnvelopeMode::HpkeBase, None) => (0x00u8, &[][..], &[][..]),
-        (EnvelopeMode::HpkePsk, Some((p, id))) => (0x01u8, p, id),
-        _ => {
-            return Err(CoreError::InvalidEnvelope(
-                "HPKE mode does not match PSK presence".into(),
-            ));
-        }
-    };
+    validate_hpke_open_inputs(env, psk)?;
+    let (mode_byte, psk_bytes, psk_id_bytes) =
+        psk.map_or((0, &[][..], &[][..]), |(p, id)| (1, p, id));
     let ss = kem_decapsulate_secret(secret, &env.kem_ciphertext)?;
     let ctx_bytes = ctx.canonical_bytes()?;
     let ks = key_schedule(

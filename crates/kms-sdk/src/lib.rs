@@ -173,6 +173,7 @@ pub struct IssuedStepUp {
     pub token: Zeroizing<String>,
     pub trace_id: Uuid,
     pub approval_id: Uuid,
+    /// Exclusive deadline for using the issued token.
     pub expires_at_unix: u64,
 }
 
@@ -213,7 +214,11 @@ fn response_outcome(
     headers: &http::HeaderMap,
     trace_id: Uuid,
 ) -> Option<(MutationState, AuditState, CredentialState)> {
-    let header = |name| headers.get(name)?.to_str().ok();
+    let header = |name| {
+        let mut values = headers.get_all(name).iter();
+        let value = values.next()?.to_str().ok()?;
+        values.next().is_none().then_some(value)
+    };
     if header("x-kms-trace-id")?.parse::<Uuid>().ok()? != trace_id {
         return None;
     }
@@ -532,7 +537,7 @@ impl KmsClient {
         let mut token = self.ensure_token().await?;
         let trace_id = Uuid::new_v4();
         let mut refresh = step_up.is_empty()
-            // Only handlers whose sole 401 is authenticate_lease before work.
+            // Refresh once on lease-authenticated routes without a single-use proof.
             && (matches!(route, "/v1/keys"|"/v1/keys/describe"|"/v1/keys/usage"|"/v1/keys/public-key"|"/v1/kv"|"/v1/rotate"|"/v1/key-state"|"/v1/seal"|"/v1/encrypt"|"/v1/decrypt"|"/v1/generate-data-key"|"/v1/re-encrypt"|"/v1/sign"|"/v1/verify"|"/v1/encapsulate"|"/v1/decapsulate"|"/v1/hpke-open"|"/v1/mac"|"/v1/mac/verify"|"/v1/derive-key"|"/v1/leases"|"/v1/lease/revoke"|"/v1/lease/revoke-hash"|"/v1/backup"|"/v1/backup/evidence"|"/v1/policy"|"/v1/policy/apply"|"/v1/pqc-preset") || route.starts_with("/v1/kv/"));
         loop {
             let result = self
@@ -546,6 +551,7 @@ impl KmsClient {
                     trace_id,
                 )
                 .await;
+            // For writes, dispatch only returns this rejection with correlated effect metadata.
             if refresh
                 && matches!(&result,Err(SdkError::Remote{status:401,body,..}) if body=="Unauthorized")
             {
@@ -616,6 +622,8 @@ impl KmsClient {
     /// Mints a bound single-use step-up MFA token (`POST /v1/auth/step-up`) using a signed
     /// distinct-approver MFA attestation (`approval_mac_hex`). The issuer signs the instance UUID
     /// and v2 approval generation advertised by [`Self::health`] along with the request fields.
+    /// Redeem the attestation before `approval_expires_at_unix`. The returned token can be used
+    /// until [`IssuedStepUp::expires_at_unix`], five minutes after issuance.
     pub async fn issue_step_up_with_approval(
         &self,
         action: &str,
@@ -1569,6 +1577,16 @@ impl KmsClient {
             if status.is_server_error() || status.as_u16() == 408 {
                 return Err(unknown(RequestPhase::Server, code));
             }
+            if status.as_u16() == 401
+                && lease.is_some()
+                && method != "GET"
+                && !matches!(
+                    outcome,
+                    Some((MutationState::NotApplied, _, CredentialState::Unused))
+                )
+            {
+                return Err(unknown(RequestPhase::Server, code));
+            }
             let rejection = decoded.map_err(|_| unknown(RequestPhase::Decode, code))?;
             let error = rejection
                 .error
@@ -2132,6 +2150,78 @@ mod replay_tests {
     }
 
     #[tokio::test]
+    async fn mutation_401_requires_correlated_outcome_to_replay()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let safe = "x-kms-mutation-state: not_applied\r\nx-kms-audit-state: confirmed\r\nx-kms-credential-state: unused\r\n";
+        let used = "x-kms-mutation-state: not_applied\r\nx-kms-audit-state: confirmed\r\nx-kms-credential-state: consumed\r\n";
+        let contradictory = format!("{safe}x-kms-credential-state: consumed\r\n");
+        let applied = "x-kms-mutation-state: applied\r\nx-kms-audit-state: confirmed\r\nx-kms-credential-state: unused\r\n";
+        for (correlation, fields, confirmed) in [
+            (None, "", None),
+            (Some(false), safe, None),
+            (Some(true), "x-kms-mutation-state: not_applied\r\n", None),
+            (Some(true), contradictory.as_str(), None),
+            (
+                Some(true),
+                used,
+                Some((MutationState::NotApplied, CredentialState::Consumed)),
+            ),
+            (
+                Some(true),
+                applied,
+                Some((MutationState::Applied, CredentialState::Unused)),
+            ),
+        ] {
+            let fields = fields.to_owned();
+            let temp = private_socket_test_dir()?;
+            let path = temp.path().join("kms.sock");
+            let listener = tokio::net::UnixListener::bind(&path)?;
+            let server = tokio::spawn(async move {
+                let mut socket = BufReader::new(listener.accept().await?.0);
+                let trace = read_request(&mut socket).await?;
+                let metadata = match correlation {
+                    Some(true) => format!("x-kms-trace-id: {trace}\r\n{fields}"),
+                    Some(false) => format!("x-kms-trace-id: {}\r\n{fields}", Uuid::nil()),
+                    None => fields,
+                };
+                let denial = r#"{"error":"Unauthorized"}"#;
+                socket.write_all(format!(
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n{metadata}\r\n{denial}",
+                    denial.len(),
+                ).as_bytes()).await?;
+                drop(socket);
+                let resubmitted =
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_ok();
+                Ok::<_, std::io::Error>((trace, resubmitted))
+            });
+            let client = KmsClient::with_socket(path);
+            *client.lease.lock().map_err(|_| "lease lock")? = Some(CachedLease {
+                token: borrowed_credential_header("old")?,
+                expires_at_unix: u64::MAX,
+            });
+            let result = client.kv_put("prod/app/db", b"value", None).await;
+            let (trace, resubmitted) = server.await??;
+            assert!(
+                !resubmitted,
+                "401 without safe metadata triggered another request"
+            );
+            if let Some((expected_mutation, expected_credential)) = confirmed {
+                assert!(matches!(result, Err(SdkError::OperationFailed {
+                    trace_id, status: 401, mutation, audit: AuditState::Confirmed, credential,
+                }) if trace_id.to_string() == trace
+                    && mutation == expected_mutation && credential == expected_credential));
+            } else {
+                assert!(matches!(result, Err(SdkError::OutcomeUnknown {
+                    trace_id, phase: RequestPhase::Server, status: Some(401),
+                }) if trace_id.to_string() == trace));
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn ambiguous_completion_refresh_once() -> Result<(), Box<dyn std::error::Error>> {
         for guarded in [false, true] {
             let temp = private_socket_test_dir()?;
@@ -2144,7 +2234,7 @@ mod replay_tests {
                 first
                     .write_all(
                         format!(
-                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\n\r\n{denial}",
+                            "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nx-kms-trace-id: {trace}\r\nx-kms-mutation-state: not_applied\r\nx-kms-audit-state: confirmed\r\nx-kms-credential-state: unused\r\n\r\n{denial}",
                             denial.len()
                         )
                         .as_bytes(),
@@ -2183,7 +2273,7 @@ mod replay_tests {
             });
             if guarded {
                 assert!(matches!(
-                    client.describe_key("prod/app/db", Some("bound")).await,
+                    client.kv_put("prod/app/db", b"value", Some("bound")).await,
                     Err(SdkError::Remote { status: 401, .. })
                 ));
             } else {

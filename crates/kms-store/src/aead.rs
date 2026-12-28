@@ -1,7 +1,4 @@
-use kms_core::{
-    AEAD_NONCE_LEN, AEAD_TAG_LEN, Aes256GcmKey, aes256_gcm_open_raw, aes256_gcm_seal_raw,
-    fill_random,
-};
+use kms_core::{AEAD_NONCE_LEN, AEAD_TAG_LEN, Aes256GcmKey, aes256_gcm_open_raw, fill_random};
 use zeroize::Zeroizing;
 
 use crate::schema::SCHEMA_VERSION;
@@ -57,8 +54,8 @@ pub fn build_record_aad(
     )
 }
 
-/// Encrypts `plaintext` using a pre-built [`Aes256GcmKey`] (hot-path zero-schedule overhead).
-pub fn seal_record_with_key(
+/// Seals with an invocation already debited by the store.
+pub(crate) fn seal_record_with_key(
     lsk: &Aes256GcmKey,
     instance_uuid: &[u8; 16],
     table_name: &str,
@@ -116,29 +113,6 @@ pub fn open_record_with_key(
 
     let aad = build_record_aad(instance_uuid, table_name, encoded_key, record_epoch)?;
     lsk.open_raw(&nonce, &aad, ct)
-}
-
-/// Encrypts `plaintext` into `EncryptedRecordBlob`:
-/// `[version:1B][record_epoch:8B][nonce:12B][ciphertext_and_tag:N+16B]`.
-pub fn seal_record(
-    store_aead_key: &[u8; 32],
-    instance_uuid: &[u8; 16],
-    table_name: &str,
-    encoded_key: &[u8],
-    record_epoch: u64,
-    plaintext: &[u8],
-) -> Result<Vec<u8>, kms_core::CoreError> {
-    let mut nonce = [0u8; AEAD_NONCE_LEN];
-    fill_random(&mut nonce)?;
-    let aad = build_record_aad(instance_uuid, table_name, encoded_key, record_epoch)?;
-    let ct = aes256_gcm_seal_raw(store_aead_key, &nonce, &aad, plaintext)?;
-
-    let mut blob = Vec::with_capacity(HEADER_LEN + ct.len());
-    blob.push(RECORD_BLOB_VERSION);
-    blob.extend_from_slice(&record_epoch.to_be_bytes());
-    blob.extend_from_slice(&nonce);
-    blob.extend_from_slice(&ct);
-    Ok(blob)
 }
 
 /// Decrypts and authenticates an `EncryptedRecordBlob`, rejecting any bit flip or key swap.

@@ -12,13 +12,12 @@ pub use path::{
     PathError, RESOURCE_PATH_PATTERN, resource_matches, validate_resource_path,
     validate_resource_pattern,
 };
-pub use pqc_preset::{
-    AlgCheck, CryptoOpKind, PqcPreset, evaluate_algorithm, normalize_algorithm_name,
-};
+pub use pqc_preset::{AlgCheck, CryptoOpKind, PqcPreset, evaluate_algorithm};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kms_core::AlgId;
     use std::collections::BTreeMap;
 
     #[test]
@@ -119,7 +118,7 @@ actions = ["*"]
         assert!(matches!(
             evaluate_algorithm(
                 PqcPreset::PqStrict,
-                "Ed25519",
+                AlgId::Ed25519,
                 CryptoOpKind::DecryptOrVerify
             ),
             AlgCheck::Deny(_)
@@ -127,27 +126,31 @@ actions = ["*"]
         assert!(matches!(
             evaluate_algorithm(
                 PqcPreset::PqHybrid,
-                "Ed25519",
+                AlgId::Ed25519,
                 CryptoOpKind::DecryptOrVerify
             ),
             AlgCheck::AllowWithWarning(_)
         ));
         assert!(matches!(
-            evaluate_algorithm(PqcPreset::PqHybrid, "Ed25519", CryptoOpKind::EncryptOrSign),
+            evaluate_algorithm(
+                PqcPreset::PqHybrid,
+                AlgId::Ed25519,
+                CryptoOpKind::EncryptOrSign
+            ),
             AlgCheck::Deny(_)
         ));
         assert!(matches!(
-            evaluate_algorithm(PqcPreset::Cnsa2, "ML-DSA-65", CryptoOpKind::CreateKey),
+            evaluate_algorithm(PqcPreset::Cnsa2, AlgId::MlDsa65, CryptoOpKind::CreateKey),
             AlgCheck::Deny(_)
         ));
         assert_eq!(
-            evaluate_algorithm(PqcPreset::Cnsa2, "ML-DSA-87", CryptoOpKind::CreateKey),
+            evaluate_algorithm(PqcPreset::Cnsa2, AlgId::MlDsa87, CryptoOpKind::CreateKey),
             AlgCheck::Allow
         );
         assert!(matches!(
             evaluate_algorithm(
                 PqcPreset::AuditWarn,
-                "AES-128-GCM",
+                AlgId::Aes128GcmLegacy,
                 CryptoOpKind::EncryptOrSign
             ),
             AlgCheck::AllowWithWarning("NON_PQC_KEY_USED")
@@ -460,76 +463,38 @@ actions = ["kms:Encrypt"]
     }
 
     #[test]
-    fn slh_dsa_and_alias_normalization_and_no_xwing_alias() {
-        assert_eq!(normalize_algorithm_name("AES256GCM"), "AES-256-GCM");
-        assert_eq!(normalize_algorithm_name("AES_256_GCM"), "AES-256-GCM");
-        assert_eq!(
-            normalize_algorithm_name("ECDSA_P384_SHA384"),
-            "ECDSA-P384-SHA384"
-        );
-        assert_eq!(
-            evaluate_algorithm(PqcPreset::Cnsa2, "AES256GCM", CryptoOpKind::CreateKey),
-            AlgCheck::Allow
-        );
-        assert_eq!(
-            evaluate_algorithm(PqcPreset::Cnsa2, "AES_256_GCM", CryptoOpKind::CreateKey),
-            AlgCheck::Allow
-        );
-        assert!(matches!(
-            evaluate_algorithm(
-                PqcPreset::PqHybrid,
-                "ECDSA_P384_SHA384",
-                CryptoOpKind::CreateKey
-            ),
-            AlgCheck::Deny(_)
-        ));
-        assert!(matches!(
-            evaluate_algorithm(
-                PqcPreset::PqHybrid,
-                "ECDSA-P384-SHA384",
-                CryptoOpKind::DecryptOrVerify
-            ),
-            AlgCheck::AllowWithWarning(_)
-        ));
-        for alg in [
-            "SLH-DSA-128S",
-            "SLH-DSA-128F",
-            "SLH-DSA-256S",
-            "SLH-DSA-256F",
-        ] {
-            assert_eq!(
-                evaluate_algorithm(PqcPreset::PqStrict, alg, CryptoOpKind::CreateKey),
-                AlgCheck::Allow
-            );
-        }
-        assert!(matches!(
-            evaluate_algorithm(PqcPreset::Cnsa2, "SLH-DSA-128S", CryptoOpKind::CreateKey),
-            AlgCheck::Deny(_)
-        ));
-        assert!(matches!(
-            evaluate_algorithm(PqcPreset::Cnsa2, "SLH-DSA-128F", CryptoOpKind::CreateKey),
-            AlgCheck::Deny(_)
-        ));
-        assert_eq!(
-            evaluate_algorithm(PqcPreset::Cnsa2, "SLH-DSA-256S", CryptoOpKind::CreateKey),
-            AlgCheck::Allow
-        );
-        assert_eq!(
-            evaluate_algorithm(PqcPreset::Cnsa2, "SLH-DSA-256F", CryptoOpKind::CreateKey),
-            AlgCheck::Allow
-        );
-        // X-WING phantom alias is removed (not accepted as PQC).
-        assert!(matches!(
-            evaluate_algorithm(PqcPreset::PqStrict, "X-WING", CryptoOpKind::CreateKey),
-            AlgCheck::Deny(_)
-        ));
+    fn preset_algorithm_contract_classifies_managed_hybrids() {
         assert_eq!(
             evaluate_algorithm(
                 PqcPreset::PqStrict,
-                "HYBRID-X25519-MLKEM768",
+                AlgId::HybridX25519MlKem768,
                 CryptoOpKind::CreateKey
             ),
             AlgCheck::Allow
         );
+        assert!(matches!(
+            evaluate_algorithm(
+                PqcPreset::Cnsa2,
+                AlgId::HybridX25519MlKem768,
+                CryptoOpKind::CreateKey
+            ),
+            AlgCheck::Deny(_)
+        ));
+        assert_eq!(
+            evaluate_algorithm(
+                PqcPreset::Cnsa2,
+                AlgId::MlKem1024P384,
+                CryptoOpKind::CreateKey
+            ),
+            AlgCheck::Allow
+        );
+        assert!(matches!(
+            evaluate_algorithm(
+                PqcPreset::PqHybrid,
+                AlgId::EcdsaP384Sha384,
+                CryptoOpKind::DecryptOrVerify
+            ),
+            AlgCheck::AllowWithWarning("LEGACY_CLASSICAL_READ_ONLY")
+        ));
     }
 }

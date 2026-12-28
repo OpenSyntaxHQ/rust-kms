@@ -34,7 +34,7 @@ ProcSubset=pid
 CapabilityBoundingSet=
 AmbientCapabilities=
 SystemCallArchitectures=native
-StateDirectory=rust-kms
+StateDirectory=rust-kms rust-kms-invocations
 StateDirectoryMode=0700
 ReadWritePaths=/var/log/rust-kms
 UMask=0077
@@ -47,9 +47,9 @@ UMask=0077
 # Note: /run/rust-kms and /run/rust-kms/kms.sock (0660 kms:kms-clients) are owned and
 # managed exclusively by rust-kms.socket. Do NOT add RuntimeDirectory=rust-kms here, or
 # systemd will recursively chown /run/rust-kms/kms.sock back to kms:kms on service start.
-# Note: When enabling `backup_dir` (required for POST /v1/backup), add:
-#   ReadWritePaths=/var/backups/rust-kms
-# and uncomment the matching backup_dir rule in AppArmor.
+# When enabling API backups, allow writes to the archive and identity directories.
+#   ReadWritePaths=/var/backups/rust-kms /var/backups/rust-kms-identities
+# Uncomment the matching AppArmor rules for both directories.
 
 # Device containment: NEVER set PrivateDevices=yes (hides /dev/tpmrm0 even with DeviceAllow)
 # Add AF_INET AF_INET6 below when [mtls] listen_addr (PQ mTLS) is enabled.

@@ -19,11 +19,10 @@ fi
 
 WORK="$(mktemp -d /tmp/rust-kms-drills-XXXXXX)"
 DAEMON_PID=""
-ORIGIN_PID=""
 VERIFIER_PID=""
 cleanup() {
   local pid
-  for pid in "$DAEMON_PID" "$ORIGIN_PID" "$VERIFIER_PID"; do
+  for pid in "$DAEMON_PID" "$VERIFIER_PID"; do
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
       kill -TERM "$pid" 2>/dev/null || true
       wait "$pid" 2>/dev/null || true
@@ -35,14 +34,16 @@ trap cleanup EXIT
 
 DATA="$WORK/data"
 AUDIT="$WORK/audit"
+LEDGER="$WORK/invocations.redb"
 POL="$WORK/policies"
 BAK_DIR="$WORK/backups"
+BAK_IDENTITY_DIR="$WORK/backup-identities"
 SOCK="$WORK/kms.sock"
 CFG="$WORK/config.toml"
 BAK="$BAK_DIR/backup.rkmsbak"
 RESTORE_DIR="$WORK/restored"
-mkdir -p "$POL" "$BAK_DIR"
-chmod 0700 "$POL" "$BAK_DIR"
+mkdir -p "$POL" "$BAK_DIR" "$BAK_IDENTITY_DIR"
+chmod 0700 "$POL" "$BAK_DIR" "$BAK_IDENTITY_DIR"
 
 MY_UID="$(id -u)"
 cat > "$POL/admin.toml" <<'EOF'
@@ -70,8 +71,10 @@ chmod 0600 "$POL/admin.toml"
 
 cat > "$CFG" <<EOF
 data_dir = "$DATA"
+invocation_ledger_path = "$LEDGER"
 audit_dir = "$AUDIT"
 backup_dir = "$BAK_DIR"
+backup_identity_dir = "$BAK_IDENTITY_DIR"
 socket_path = "$SOCK"
 policy_dir = "$POL"
 pqc_preset = "pq-hybrid"
@@ -103,7 +106,7 @@ chmod 0600 "$CFG"
 
 echo "=== Init cluster (3-of-5 Shamir) ==="
 "$CLI" init --data-dir "$DATA" --audit-dir "$AUDIT" --threshold 3 --shares 5 --pqc-preset pq-hybrid \
-  --shares-output-file "$WORK/recovery.shares" > "$WORK/init.out"
+  --invocation-ledger-path "$LEDGER" --shares-output-file "$WORK/recovery.shares" > "$WORK/init.out"
 UUID="$(sed -n 's/.*instance_uuid=\([^ ]*\).*/\1/p' "$WORK/init.out" | head -n1)"
 
 
@@ -147,6 +150,7 @@ VERIFIER_CFG="$WORK/verifier.toml"
 VERIFIER_SOCK="$WORK/verifier.sock"
 cat > "$VERIFIER_CFG" <<EOF
 data_dir = "$WORK/verifier-data"
+invocation_ledger_path = "$WORK/verifier-invocations.redb"
 audit_dir = "$WORK/verifier-audit"
 socket_path = "$VERIFIER_SOCK"
 policy_dir = "$POL"
@@ -155,7 +159,8 @@ enable_seccomp = true
 [auth_bindings.unix_uids]
 "$MY_UID" = "admin:drill"
 EOF
-"$CLI" init --data-dir "$WORK/verifier-data" --audit-dir "$WORK/verifier-audit" --shares-output-file "$WORK/verifier.shares" >/dev/null
+"$CLI" init --data-dir "$WORK/verifier-data" --audit-dir "$WORK/verifier-audit" \
+  --invocation-ledger-path "$WORK/verifier-invocations.redb" --shares-output-file "$WORK/verifier.shares" >/dev/null
 start_daemon "$VERIFIER_CFG" "$VERIFIER_SOCK" "$WORK/verifier.shares"
 VERIFIER_PID="$DAEMON_PID"
 DAEMON_PID=""
@@ -331,6 +336,10 @@ PYTHON
 SOCK="$SOCK" LEASE_PATH="$WORK/recovery.lease" RECOVERY_STAGE=before python3 "$WORK/recovery-check.py"
 echo "=== Drill A: Backup and isolated restore with signed origin evidence ==="
 "$CLI" --socket "$SOCK" backup --output "$BAK" --identity-output-file "$WORK/backup.identity" >/dev/null
+BACKUP_DIGEST="$(sha384sum < "$BAK")"
+ORIGIN_IDENTITY="$BAK_IDENTITY_DIR/${BACKUP_DIGEST%% *}.identity"
+cmp "$ORIGIN_IDENTITY" "$WORK/backup.identity"
+"$CLI" --socket "$SOCK" status | grep '"status": "unverified"' >/dev/null
 kill -TERM "$DAEMON_PID"
 wait "$DAEMON_PID"
 DAEMON_PID=""
@@ -347,16 +356,15 @@ else
 fi
 cp -a "$AUDIT" "$DR_AUDIT"
 mkdir -m 0700 "$WORK/restored-backups"
+mkdir -m 0700 "$WORK/restored-backup-identities"
 sed -e "s|^data_dir = .*|data_dir = \"$RESTORE_DIR\"|" \
     -e "s|^audit_dir = .*|audit_dir = \"$DR_AUDIT\"|" \
     -e "s|^socket_path = .*|socket_path = \"$DR_SOCK\"|" \
     -e "s|^backup_dir = .*|backup_dir = \"$WORK/restored-backups\"|" \
+    -e "s|^backup_identity_dir = .*|backup_identity_dir = \"$WORK/restored-backup-identities\"|" \
     "$CFG" > "$DR_CFG"
-start_daemon
-ORIGIN_PID="$DAEMON_PID"
-DAEMON_PID=""
-"$CLI" --socket "$SOCK" status | grep '"status": "unverified"' >/dev/null
-"$CLI" restore --input "$BAK" --backup-identity-file "$WORK/backup.identity" \
+"$CLI" restore --input "$BAK" --backup-identity-file "$ORIGIN_IDENTITY" \
+  --invocation-ledger-path "$LEDGER" \
   --audit-dir "$DR_AUDIT" --target-dir "$RESTORE_DIR" --shamir-shares-file "$WORK/recovery.shares" \
   --recovery-receipt-output-file "$WORK/restore.receipt" "${RESTORE_ARGS[@]}" \
   | grep "RESTORE VERIFIED" >/dev/null
@@ -386,6 +394,11 @@ grep '"lifecycle": "sealed"' "$WORK/sealed.json" >/dev/null
   --input "$WORK/restored-signing-challenge" --signature "$WORK/restored-signing.sig" \
   | grep -Fx "VERIFY=PASS alg=ML-DSA-65 raw_public_key_sha384=$SIGNER_FINGERPRINT"
 
+# Transfer use of the single ledger back to the origin for verification.
+kill -TERM "$DAEMON_PID"
+wait "$DAEMON_PID"
+DAEMON_PID=""
+start_daemon
 "$CLI" backup-evidence prepare --receipt-file "$WORK/restore.receipt" \
   --output "$WORK/recovery.evidence" --confirm-drill-passed
 "$CLI" --socket "$VERIFIER_SOCK" sign-artifact --key dev/recovery/verifier \
@@ -400,11 +413,12 @@ if "$CLI" --socket "$SOCK" backup-evidence submit --evidence-file "$WORK/recover
   echo "FAIL: origin accepted superseded recovery evidence" >&2
   exit 1
 fi
-kill -TERM "$ORIGIN_PID" "$VERIFIER_PID"
-wait "$ORIGIN_PID"
+kill -TERM "$DAEMON_PID" "$VERIFIER_PID"
+wait "$DAEMON_PID"
 wait "$VERIFIER_PID"
-ORIGIN_PID=""
+DAEMON_PID=""
 VERIFIER_PID=""
+start_daemon "$DR_CFG" "$DR_SOCK"
 CFG="$DR_CFG"
 SOCK="$DR_SOCK"
 AUDIT="$DR_AUDIT"

@@ -150,6 +150,49 @@ mod tests {
     }
 
     #[test]
+    fn preset_algorithm_contract_rejects_obsolete_names() {
+        for name in [
+            "aes-256-gcm",
+            " AES-256-GCM",
+            "AES_256_GCM",
+            "AES256GCM",
+            "AES128GCM",
+            "AES-128-GCM-LEGACY",
+            "ML_KEM_768",
+            "MLKEM768",
+            "ML_KEM_1024",
+            "MLKEM1024",
+            "ML_KEM_768_P256",
+            "ML-KEM-768-P256",
+            "ML_KEM_1024_P384",
+            "ML-KEM-1024-P384",
+            "X25519-MLKEM768",
+            "X25519MLKEM768",
+            "SECP384R1MLKEM1024",
+            "ML_DSA_44",
+            "MLDSA44",
+            "ML_DSA_65",
+            "MLDSA65",
+            "ML_DSA_87",
+            "MLDSA87",
+            "ED25519",
+            "ECDSA-P384",
+            "ECDSA_P384_SHA384",
+            "HMAC_SHA384",
+            "HMAC-SHA384",
+            "HMAC_SHA512",
+            "HMAC-SHA512",
+            "SLH-DSA-128S",
+            "X-WING",
+            "SHA-384",
+            "SHA3-256",
+            "0x647A",
+        ] {
+            assert_eq!(AlgId::parse_name(name), None, "accepted {name}");
+        }
+    }
+
+    #[test]
     fn alg_id_from_u16_and_parse_name_roundtrip() {
         let all = [
             AlgId::Aes256Gcm,
@@ -172,6 +215,7 @@ mod tests {
             assert_eq!(AlgId::parse_name(alg.as_str()), Some(alg));
         }
         assert_eq!(AlgId::from_u16(0xFFFF), None);
+        assert_eq!(AlgId::from_u16(0x647A), None);
         assert_eq!(
             AlgId::parse_name("ECDSA-P384-SHA384"),
             Some(AlgId::EcdsaP384Sha384)

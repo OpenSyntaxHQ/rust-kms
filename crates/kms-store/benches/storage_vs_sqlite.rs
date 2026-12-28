@@ -34,7 +34,13 @@ fn bench_redb_vs_sqlite(c: &mut Criterion) {
     );
     let store = require_success(
         "create redb store",
-        KmsStore::create(&redb_path, uuid, subkeys, "pq-hybrid"),
+        KmsStore::create(
+            &redb_path,
+            &redb_path.with_extension("invocation.redb"),
+            uuid,
+            subkeys,
+            "pq-hybrid",
+        ),
     );
 
     // 2. Setup SQLite WAL synchronous=FULL (matched fsync durability tier)

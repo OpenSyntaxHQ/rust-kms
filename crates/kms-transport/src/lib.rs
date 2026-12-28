@@ -383,6 +383,7 @@ mod tests {
         let uuid = Uuid::new_v4();
         let store = Arc::new(KmsStore::create(
             &db_path,
+            &db_path.with_extension("invocations.redb"),
             uuid,
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             "pq-hybrid",
@@ -391,6 +392,25 @@ mod tests {
         let keys = svc.keys.clone();
         let leases = svc.leases.clone();
         Ok((dir, AppState::new_unsealed(svc), keys, leases))
+    }
+
+    #[cfg(unix)]
+    fn issue_fixture_step_up(
+        leases: &LeaseManager,
+        principal: &str,
+        approval: kms_auth::StepUpApproval,
+        peer: &str,
+    ) -> Result<kms_auth::IssuedLease, Box<dyn std::error::Error>> {
+        let nonce = approval.approval_id.to_string();
+        leases
+            .redeem_step_up(
+                principal,
+                approval,
+                peer,
+                &nonce,
+                kms_os::unix_now_secs() + kms_auth::STEP_UP_TTL_SECS,
+            )?
+            .ok_or_else(|| "fixture approval rejected".into())
     }
 
     fn fixture_services(
@@ -527,6 +547,117 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn preset_algorithm_contract_rejects_aliases_and_returns_canonical_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let policy = r#"
+policy_version = 1
+name = "algorithm-contract"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:CreateKey", "kms:DescribeKey", "kms:ListKeys", "kms:GetPublicKey", "kms:RotateKey", "kms:DisableKey"]
+"#;
+        let (_dir, state, keys, _) = make_fixture(policy, PqcPreset::PqStrict)?;
+        let app = build_router(state);
+        // SAFETY: geteuid cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let peer = PeerIdentity::Unix {
+            uid,
+            gid: 0,
+            pid: Some(1234),
+        };
+        let (status, login) = call_router(
+            &app,
+            peer.clone(),
+            "POST",
+            "/v1/auth/ipc-login",
+            None,
+            None,
+            Some(serde_json::json!({})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let lease = login["lease_token"].as_str().ok_or("missing lease")?;
+        let alias = "prod/app/kem";
+        for alg in [
+            "X25519MLKEM768",
+            "X25519-MLKEM768",
+            "X-WING",
+            "SLH-DSA-256S",
+        ] {
+            let (status, _) = call_router(
+                &app,
+                peer.clone(),
+                "POST",
+                "/v1/keys",
+                Some(lease),
+                None,
+                Some(serde_json::json!({"alias": alias, "alg": alg, "usage": "kem"})),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "accepted {alg}");
+            assert!(keys.get_key_by_ref(alias).is_err());
+        }
+
+        let canonical = AlgId::HybridX25519MlKem768.as_str();
+        let (status, reply) = call_router(
+            &app,
+            peer.clone(),
+            "POST",
+            "/v1/keys",
+            Some(lease),
+            None,
+            Some(serde_json::json!({"alias": alias, "alg": canonical, "usage": "kem"})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply["key"]["alg_id"], canonical);
+        for (uri, path) in [
+            ("/v1/keys/describe?key_ref=prod/app/kem", "/key/alg_id"),
+            ("/v1/keys", "/keys/0/alg_id"),
+            ("/v1/keys/public-key?key_ref=prod/app/kem", "/alg_id"),
+        ] {
+            let (status, reply) =
+                call_router(&app, peer.clone(), "GET", uri, Some(lease), None, None).await?;
+            assert_eq!(status, StatusCode::OK, "{uri}");
+            assert_eq!(
+                reply.pointer(path).and_then(serde_json::Value::as_str),
+                Some(canonical)
+            );
+        }
+        let (status, _) = call_router(
+            &app,
+            peer.clone(),
+            "POST",
+            "/v1/rotate",
+            Some(lease),
+            None,
+            Some(serde_json::json!({"key_ref": alias, "expected_active_version": 1})),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let (status, reply) = call_router(
+            &app,
+            peer,
+            "POST",
+            "/v1/key-state",
+            Some(lease),
+            None,
+            Some(serde_json::json!({
+                "key_ref": alias,
+                "version": 1,
+                "state": kms_keys::KeyVersionState::Disabled,
+            })),
+        )
+        .await?;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        assert_eq!(reply["key"]["alg_id"], canonical);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn mutation_audit_failure_distinguishes_intent_and_committed_state()
     -> Result<(), Box<dyn std::error::Error>> {
         use crate::router::operation::AuditFault;
@@ -554,7 +685,13 @@ actions = ["kms:SetPqcPreset"]
         let mek = random_locked::<32>(true)?;
         let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
         let path = dir.path().join("state.redb");
-        let store = Arc::new(KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?);
+        let store = Arc::new(KmsStore::create(
+            &path,
+            &path.with_extension("invocations.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?);
         let svc = fixture_services(dir.path(), store.clone(), policy, PqcPreset::PqHybrid)?;
         let policies = svc.policies.clone();
         let keys = svc.keys.clone();
@@ -596,7 +733,8 @@ actions = ["kms:SetPqcPreset"]
         policies.write().map_err(|_| "policy lock")?[0].rules[0]
             .conditions
             .step_up_mfa = true;
-        let approval = leases.issue_step_up(
+        let approval = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:SetPqcPreset", "*"),
             &peer.canonical_binding_key(),
@@ -629,7 +767,7 @@ actions = ["kms:SetPqcPreset"]
         drop(leases);
         drop(app);
         drop(store);
-        let reopened = KmsStore::open(&path, derive()?)?;
+        let reopened = KmsStore::open(&path, &path.with_extension("invocations.redb"), derive()?)?;
         assert_eq!(
             reopened.get_meta(kms_store::META_PQC_PRESET)?.as_deref(),
             Some(b"pq-strict".as_slice())
@@ -1277,7 +1415,8 @@ step_up_mfa = true
             }
         };
         assert_eq!(send(None, valid.clone()).await?.0, StatusCode::FORBIDDEN);
-        let wrong = leases.issue_step_up(
+        let wrong = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Backup", "*"),
             &binding,
@@ -1287,7 +1426,8 @@ step_up_mfa = true
             StatusCode::FORBIDDEN
         );
         identities.identity.archive_sha384 = "23".repeat(48);
-        let token = leases.issue_step_up(
+        let token = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", action, "*"),
             &binding,
@@ -1299,7 +1439,8 @@ step_up_mfa = true
         let (status, headers, _) = send(Some(token.token.to_string()), valid.clone()).await?;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(headers["x-kms-mutation-state"], "applied");
-        let duplicate = leases.issue_step_up(
+        let duplicate = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", action, "*"),
             &binding,
@@ -1355,6 +1496,10 @@ actions = ["kms:Backup"]
         let mek = random_locked::<32>(true)?;
         let store = Arc::new(KmsStore::create(
             &data.path().join("state.redb"),
+            &data
+                .path()
+                .join("state.redb")
+                .with_extension("invocations.redb"),
             instance,
             derive_mek_subkeys(&mek, instance.as_bytes())?,
             "pq-hybrid",
@@ -1366,6 +1511,8 @@ actions = ["kms:Backup"]
         let policies = svc.policies.clone();
         let output = tempfile::tempdir()?;
         kms_os::set_private_path_permissions(output.path(), 0o700)?;
+        let custody = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(custody.path(), 0o700)?;
         kms_os::offline::create_private(&data.path().join("sealed.mek"), b"synthetic seal")?;
         let audit_dir = data.path().join("audit");
         let alias = "prod/backup/signer";
@@ -1377,6 +1524,7 @@ actions = ["kms:Backup"]
                 data_dir: data.path().to_path_buf(),
                 audit_dir: audit_dir.clone(),
                 backup_dir: Some(output.path().to_path_buf()),
+                backup_identity_dir: Some(custody.path().to_path_buf()),
                 recipient_kem: None,
                 audit_hmac_key: None,
                 signing_key_alias: Some(alias.into()),
@@ -1438,6 +1586,16 @@ actions = ["kms:Backup"]
         let (status, _, response) = response?;
         assert_eq!(status, StatusCode::OK);
         let identity: BackupIdentity = serde_json::from_value(response["identity"].clone())?;
+        let receipt = custody
+            .path()
+            .join(format!("{}.identity", identity.archive_sha384));
+        assert!(
+            receipt.is_file(),
+            "published archive has no custody identity"
+        );
+        let retained: BackupIdentity =
+            serde_json::from_reader(kms_os::open_verified_private_file(&receipt)?)?;
+        assert_eq!(retained, identity);
         assert!(identity.audit_seq < later_seq);
         let tip = verify_audit_dir_with_checkpoint(
             &audit_dir,
@@ -1456,7 +1614,8 @@ actions = ["kms:Backup"]
             .conditions
             .step_up_mfa = true;
         let binding = peer.canonical_binding_key();
-        let proof = leases.issue_step_up(
+        let proof = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Backup", "*"),
             &binding,
@@ -1497,6 +1656,243 @@ actions = ["kms:Backup"]
         )
         .await?;
         assert_eq!(status, StatusCode::FORBIDDEN);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn backup_custody_survives_audit_failure_and_reply_loss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::router::operation::{AuditFault, AuditPause};
+        use kms_core::{generate_kem_keypair, sha384_reader};
+        use kms_store::{
+            BackupIdentity, T_POLICIES, restore_encrypted_backup_pq_hpke_verified,
+            restore_encrypted_backup_verified,
+        };
+        use serde_json::json;
+        use tokio::io::AsyncWriteExt;
+        use tokio::time::timeout;
+        use tower_service_call::call_with_headers;
+
+        const POLICY: &str = r#"
+policy_version = 1
+name = "backup"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:Backup"]
+"#;
+
+        #[derive(Debug)]
+        struct BackupFixture(BackupRuntimeConfig);
+        impl LifecycleController for BackupFixture {
+            fn prepare_unseal(
+                &self,
+                _: &UnsealReq,
+                _: Arc<AuthBindings>,
+                _: Vec<PolicyDoc>,
+            ) -> Result<(UnsealedServices, bool), String> {
+                Err("already unsealed".into())
+            }
+
+            fn backup_config(&self) -> Option<BackupRuntimeConfig> {
+                Some(self.0.clone())
+            }
+        }
+
+        for recipient in [None, Some(generate_kem_keypair(AlgId::MlKem768)?)] {
+            let work = tempfile::tempdir()?;
+            kms_os::set_private_path_permissions(work.path(), 0o700)?;
+            let data = work.path().join("data");
+            let output = work.path().join("archives");
+            let custody = work.path().join("identities");
+            for dir in [&data, &output, &custody] {
+                kms_os::offline::private_dir(dir)?;
+            }
+            let uuid = Uuid::new_v4();
+            let mek = random_locked::<32>(true)?;
+            let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
+            let store = Arc::new(KmsStore::create(
+                &data.join("state.redb"),
+                &data.join("state.redb").with_extension("invocations.redb"),
+                uuid,
+                derive()?,
+                "pq-hybrid",
+            )?);
+            store.put_str_encrypted(T_POLICIES, "policies", "backup", POLICY.as_bytes())?;
+            let svc = fixture_services(&data, store, POLICY, PqcPreset::PqHybrid)?;
+            let audit_dir = data.join("audit");
+            kms_os::offline::create_private(&data.join("sealed.mek"), b"synthetic seal")?;
+            let config = BackupRuntimeConfig {
+                data_dir: data.clone(),
+                audit_dir: audit_dir.clone(),
+                backup_dir: Some(output.clone()),
+                backup_identity_dir: Some(custody.clone()),
+                recipient_kem: recipient
+                    .as_ref()
+                    .map(|key| (AlgId::MlKem768, key.public_key_bytes())),
+                audit_hmac_key: None,
+                signing_key_alias: None,
+            };
+            let mut invalid = config.clone();
+            for identity in [
+                None,
+                Some(output.clone()),
+                Some(data.clone()),
+                Some(audit_dir.clone()),
+            ] {
+                invalid.backup_identity_dir = identity;
+                assert!(invalid.backup_directories().is_err());
+            }
+            let policies = svc.policies.clone();
+            // SAFETY: geteuid cannot fail.
+            let peer = PeerIdentity::Unix {
+                uid: unsafe { libc::geteuid() },
+                gid: 0,
+                pid: None,
+            };
+            let lease = svc.leases.issue_lease(
+                "svc:test-app",
+                "backup",
+                &peer.canonical_binding_key(),
+                None,
+                false,
+            )?;
+            let app = build_router(AppState::new_unsealed(svc).with_lifecycle(
+                Arc::new(BackupFixture(config)),
+                policies,
+                24,
+            ));
+            let backup = |app, path: std::path::PathBuf| {
+                let (peer, token) = (peer.clone(), lease.token.clone());
+                async move {
+                    call_with_headers(
+                        &app,
+                        peer,
+                        "POST",
+                        "/v1/backup",
+                        Some(&token),
+                        None,
+                        Some(json!({ "output_path": path })),
+                    )
+                    .await
+                }
+            };
+            for fail_custody in [true, false] {
+                let archive = output.join("rejected.rkmsbak");
+                let pause = Arc::new(AuditPause::default());
+                let request = backup(
+                    app.clone().layer(axum::Extension(pause.clone())),
+                    archive.clone(),
+                );
+                let interrupt = async {
+                    timeout(Duration::from_secs(5), pause.reached.notified()).await?;
+                    let result = if fail_custody {
+                        std::fs::remove_dir(&custody)
+                    } else {
+                        kms_os::offline::create_private(&archive, b"preexisting destination")
+                    };
+                    pause.resume.notify_one();
+                    result?;
+                    Ok::<(), Box<dyn std::error::Error>>(())
+                };
+                let (response, changed) = tokio::join!(request, interrupt);
+                changed?;
+                let (status, headers, _) = response?;
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+                if fail_custody {
+                    assert_eq!(headers["x-kms-mutation-state"], "not_applied");
+                    assert!(!archive.exists());
+                    kms_os::offline::private_dir(&custody)?;
+                } else {
+                    assert_eq!(headers["x-kms-mutation-state"], "not_applied");
+                    assert_eq!(std::fs::read(&archive)?, b"preexisting destination");
+                    assert_eq!(std::fs::read_dir(&custody)?.count(), 0);
+                }
+            }
+
+            let terminal = output.join("terminal-audit.rkmsbak");
+            let (status, headers, body) = backup(
+                app.clone().layer(axum::Extension(AuditFault::Outcome)),
+                terminal.clone(),
+            )
+            .await?;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(headers["x-kms-mutation-state"], "applied");
+            assert!(body.get("identity").is_none());
+
+            let disconnected = output.join("lost-reply.rkmsbak");
+            let pause = Arc::new(AuditPause::default());
+            let (mut client, server) = tokio::io::duplex(MAX_BODY_BYTES);
+            let router = app
+                .layer(axum::Extension(pause.clone()))
+                .layer(axum::Extension(peer));
+            let connection = tokio::spawn(async move {
+                let _ = ConnBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(server), TowerToHyperService::new(router))
+                    .await;
+            });
+            let trace = Uuid::new_v4();
+            let request = serde_json::to_string(&json!({ "output_path": disconnected }))?;
+            client.write_all(format!(
+                "POST /v1/backup HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Kms-Lease-Token: {}\r\nX-Kms-Trace-Id: {trace}\r\nContent-Length: {}\r\n\r\n{request}",
+                lease.token.as_str(), request.len(),
+            ).as_bytes()).await?;
+            timeout(Duration::from_secs(5), pause.reached.notified()).await?;
+            drop(client);
+            connection.abort();
+            let _ = connection.await;
+            pause.resume.notify_one();
+            timeout(Duration::from_secs(5), pause.finished.notified()).await?;
+            let ledger_path = data.join("state.invocations.redb");
+
+            for (name, archive) in [
+                ("terminal-restore", terminal),
+                ("reply-restore", disconnected),
+            ] {
+                let digest = hex::encode(sha384_reader(std::fs::File::open(&archive)?)?);
+                let receipt = custody.join(format!("{digest}.identity"));
+                let identity: BackupIdentity =
+                    serde_json::from_reader(kms_os::open_verified_private_file(&receipt)?)?;
+                kms_audit::verify_audit_dir_with_checkpoint(
+                    &audit_dir,
+                    uuid,
+                    identity.audit_seq,
+                    &identity.audit_tip_hash,
+                )?;
+                let target = work.path().join(name);
+                kms_os::offline::private_dir(&target)?;
+                let (_, recovered) = if let Some(key) = &recipient {
+                    restore_encrypted_backup_pq_hpke_verified(
+                        &archive,
+                        key,
+                        derive()?,
+                        &target,
+                        None,
+                        &identity,
+                        &ledger_path,
+                    )?
+                } else {
+                    restore_encrypted_backup_verified(
+                        &archive,
+                        derive()?,
+                        &target,
+                        None,
+                        &identity,
+                        &ledger_path,
+                    )?
+                };
+                assert_eq!(recovered.instance_uuid(), uuid);
+                assert_eq!(
+                    recovered
+                        .get_str_encrypted(T_POLICIES, "policies", "backup")?
+                        .as_ref()
+                        .map(|policy| policy.as_slice()),
+                    Some(POLICY.as_bytes()),
+                );
+            }
+        }
         Ok(())
     }
 
@@ -1595,6 +1991,9 @@ actions = ["kms:Unseal"]
             let instance = Uuid::new_v4();
             KmsStore::create(
                 &dir.path().join("state.redb"),
+                &dir.path()
+                    .join("state.redb")
+                    .with_extension("invocations.redb"),
                 instance,
                 derive_mek_subkeys(&mek, instance.as_bytes())?,
                 "pq-hybrid",
@@ -1606,6 +2005,11 @@ actions = ["kms:Unseal"]
             let subkeys = derive_mek_subkeys(&self.mek, self.instance.as_bytes())?;
             Ok(KmsStore::open(
                 &self.dir.path().join("state.redb"),
+                &self
+                    .dir
+                    .path()
+                    .join("state.redb")
+                    .with_extension("invocations.redb"),
                 subkeys,
             )?)
         }
@@ -2062,6 +2466,7 @@ actions = ["kms:RotateKey"]
     #[tokio::test]
     async fn invalid_signed_operations_leave_policy_step_up_credentials_unspent()
     -> Result<(), Box<dyn std::error::Error>> {
+        use kms_core::{EnvelopeMode, hpke_seal_to_public};
         use serde_json::json;
         use tower_service_call::call_with_headers;
 
@@ -2072,7 +2477,7 @@ principals = ["svc:test-app"]
 [[rules]]
 effect = "allow"
 resources = ["*"]
-actions = ["kms:Sign", "kms:RotateKey", "kms:PutPolicy", "kms:ScheduleDeletion"]
+actions = ["kms:Sign", "kms:RotateKey", "kms:PutPolicy", "kms:ScheduleDeletion", "kms:RevokeLease", "kms:Decapsulate", "kms:HpkeOpen"]
 [rules.conditions]
 step_up_mfa = true
 "#;
@@ -2081,6 +2486,22 @@ step_up_mfa = true
         let alias = "prod/app/key";
         let principal = "svc:test-app";
         keys.create_key(alias, AlgId::MlDsa65, KeyUsage::SignVerify)?;
+        let kem_alias = "prod/app/recipient";
+        let recipient = keys.create_key(kem_alias, AlgId::MlKem768, KeyUsage::Kem)?;
+        let public = keys.get_public_key(kem_alias, None)?;
+        let envelope = hpke_seal_to_public(
+            AlgId::MlKem768,
+            &public.public_key,
+            recipient.key_uuid,
+            1,
+            b"synthetic fixture",
+            &kms_core::EncryptionContext::new(),
+            None,
+        )?;
+        let mut wrong_suite = envelope.clone();
+        wrong_suite.aead_id = u16::MAX;
+        let mut wrong_mode = envelope.clone();
+        wrong_mode.mode = EnvelopeMode::HpkePsk;
         // SAFETY: geteuid cannot fail.
         let peer = PeerIdentity::Unix {
             uid: unsafe { libc::geteuid() },
@@ -2125,8 +2546,44 @@ step_up_mfa = true
                 json!({"policies_toml": ["invalid toml"]}),
                 StatusCode::BAD_REQUEST,
             ),
+            (
+                "/v1/lease/revoke-hash",
+                "kms:RevokeLease",
+                "*",
+                json!({"token_hash_hex": "00"}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/decapsulate",
+                "kms:Decapsulate",
+                kem_alias,
+                json!({"key_ref": kem_alias, "key_version": 1, "kem_ciphertext_b64": "AA=="}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/hpke-open",
+                "kms:HpkeOpen",
+                kem_alias,
+                json!({"envelope_b64": B64.encode(wrong_suite.encode()?)}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/hpke-open",
+                "kms:HpkeOpen",
+                kem_alias,
+                json!({"envelope_b64": B64.encode(wrong_mode.encode()?)}),
+                StatusCode::BAD_REQUEST,
+            ),
+            (
+                "/v1/hpke-open",
+                "kms:HpkeOpen",
+                kem_alias,
+                json!({"envelope_b64": B64.encode(wrong_mode.encode()?), "psk_b64": "AA==", "psk_id_b64": "AA=="}),
+                StatusCode::BAD_REQUEST,
+            ),
         ] {
-            let token = leases.issue_step_up(
+            let token = issue_fixture_step_up(
+                &leases,
                 principal,
                 kms_auth::StepUpApproval::new("svc:fixture-approver", action, resource),
                 &binding,
@@ -2199,17 +2656,20 @@ require_encryption_context_keys = ["purpose"]
         };
         let binding = peer.canonical_binding_key();
         let lease = leases.issue_lease(principal, "default", &binding, None, false)?;
-        let source_token = leases.issue_step_up(
+        let source_token = issue_fixture_step_up(
+            &leases,
             principal,
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Decrypt", src),
             &binding,
         )?;
-        let dest_token = leases.issue_step_up(
+        let dest_token = issue_fixture_step_up(
+            &leases,
             principal,
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:ReEncrypt", dst),
             &binding,
         )?;
-        let wrong = leases.issue_step_up(
+        let wrong = issue_fixture_step_up(
+            &leases,
             principal,
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:ReEncrypt", src),
             &binding,
@@ -2257,7 +2717,8 @@ require_encryption_context_keys = ["purpose"]
             assert_eq!(headers["x-kms-credential-state"], credential);
         }
         let tokens = [("kms:Decrypt", src), ("kms:ReEncrypt", dst)].map(|(action, resource)| {
-            leases.issue_step_up(
+            issue_fixture_step_up(
+                &leases,
                 principal,
                 kms_auth::StepUpApproval::new("svc:fixture-approver", action, resource),
                 &binding,
@@ -2493,6 +2954,7 @@ actions = ["kms:Encrypt", "kms:Decrypt", "kms:ReEncrypt"]
         let uuid = Uuid::new_v4();
         let store = Arc::new(KmsStore::create(
             &db_path,
+            &db_path.with_extension("invocations.redb"),
             uuid,
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             "pq-hybrid",
@@ -2916,7 +3378,8 @@ step_up_mfa = true
             .write()
             .map_err(|_| "policy lock")?
             .push(restrictions);
-        let approval = leases.issue_step_up(
+        let approval = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", action, "prod/mfa/db"),
             &binding,
@@ -3226,7 +3689,8 @@ actions = ["*"]
         assert!(keys.get_usage("prod/ca/root")?.is_empty());
 
         // Cross-principal step-up token -> 403!
-        let wrong_prin_su = leases.issue_step_up(
+        let wrong_prin_su = issue_fixture_step_up(
+            &leases,
             "svc:other",
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Sign", "prod/ca/root"),
             &ipc_peer.canonical_binding_key(),
@@ -3247,7 +3711,8 @@ actions = ["*"]
         assert_eq!(st, StatusCode::FORBIDDEN);
 
         // Cross-peer step-up token (same principal, different UID) -> 403!
-        let wrong_peer_su = leases.issue_step_up(
+        let wrong_peer_su = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Sign", "prod/ca/root"),
             "unix:uid=65534,gid=65534,pid=Some(1)",
@@ -3268,7 +3733,8 @@ actions = ["*"]
         assert_eq!(st_wp, StatusCode::FORBIDDEN);
 
         // Valid bound step-up works once, then replay -> 403!
-        let valid_su = leases.issue_step_up(
+        let valid_su = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Sign", "prod/ca/root"),
             &ipc_peer.canonical_binding_key(),
@@ -3303,7 +3769,8 @@ actions = ["*"]
         assert_eq!(st_replay, StatusCode::FORBIDDEN);
 
         // Bad base64 on /v1/sign MUST NOT burn a valid step-up token!
-        let preserved_su = leases.issue_step_up(
+        let preserved_su = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Sign", "prod/ca/root"),
             &ipc_peer.canonical_binding_key(),
@@ -3340,7 +3807,8 @@ actions = ["*"]
 
         // 7. ca-signing rate limit (10/60s -> 11th returns 429!)
         for _ in 0..8 {
-            let su = leases.issue_step_up(
+            let su = issue_fixture_step_up(
+                &leases,
                 "svc:test-app",
                 kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Sign", "prod/ca/root"),
                 &ipc_peer.canonical_binding_key(),
@@ -3360,7 +3828,8 @@ actions = ["*"]
             .await?;
             assert_eq!(s, StatusCode::OK);
         }
-        let su_11 = leases.issue_step_up(
+        let su_11 = issue_fixture_step_up(
+            &leases,
             "svc:test-app",
             kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:Sign", "prod/ca/root"),
             &ipc_peer.canonical_binding_key(),
@@ -3531,6 +4000,7 @@ actions = ["kms:IpcLogin"]
         let uuid = Uuid::new_v4();
         let store = Arc::new(KmsStore::create(
             &db_path,
+            &db_path.with_extension("invocations.redb"),
             uuid,
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             "pq-hybrid",
@@ -3694,6 +4164,9 @@ actions = ["kms:ListKeys", "kms:KvList"]
             let mek = random_locked::<32>(true)?;
             let store = Arc::new(KmsStore::create(
                 &dir.path().join("state.redb"),
+                &dir.path()
+                    .join("state.redb")
+                    .with_extension("invocations.redb"),
                 uuid,
                 derive_mek_subkeys(&mek, uuid.as_bytes())?,
                 "pq-hybrid",
@@ -3924,7 +4397,13 @@ step_up_mfa = true
         let mek = random_locked::<32>(true)?;
         let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
         let db_path = dir.path().join("state.redb");
-        let store = Arc::new(KmsStore::create(&db_path, uuid, derive()?, "pq-hybrid")?);
+        let store = Arc::new(KmsStore::create(
+            &db_path,
+            &db_path.with_extension("invocations.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?);
         let generation = store.approval_generation();
         let state2 = AppState::new_unsealed(fixture_services(
             dir.path(),
@@ -4305,12 +4784,16 @@ step_up_mfa = true
         )?;
         let restored = tempfile::tempdir()?;
         kms_os::set_private_path_permissions(restored.path(), 0o700)?;
+        let ledger_path = db_path.with_extension("invocations.redb");
+        drop(app);
+        drop(store);
         let (_, recovered) = kms_store::restore_encrypted_backup_verified(
             &archive,
             derive()?,
             restored.path(),
             None,
             &created.identity,
+            &ledger_path,
         )?;
         let new_generation = recovered.approval_generation();
         assert_ne!(generation, new_generation);

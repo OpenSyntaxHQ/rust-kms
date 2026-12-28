@@ -1,7 +1,7 @@
 use redb::TableDefinition;
 
 /// On-disk schema version bound into every record's AEAD AAD.
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 /// Plaintext structural metadata authenticated with HMAC-SHA-384 under `meta_mac_key`.
 pub const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -43,6 +43,7 @@ pub const T_USED_NONCES: TableDefinition<&[u8; 48], u64> = TableDefinition::new(
 /// Canonical metadata keys stored in `T_META`.
 pub const META_INSTANCE_UUID: &str = "instance_uuid";
 pub const META_SCHEMA_VERSION: &str = "schema_version";
+pub(crate) const META_LEDGER_WATERMARK: &str = "ledger_watermark";
 pub const META_RECORD_EPOCH: &str = "record_epoch";
 pub const META_CANARY_BLOB: &str = "canary_blob";
 pub const META_CANARY_DIGEST: &str = "canary_digest";

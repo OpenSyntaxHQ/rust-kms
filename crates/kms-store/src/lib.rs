@@ -3,19 +3,21 @@
 pub mod aead;
 pub mod backup;
 pub mod install;
+mod invocation;
 mod recovery_evidence;
 pub mod schema;
 pub mod store;
 
 pub use aead::{
     RECORD_BLOB_VERSION, build_record_aad, build_record_aad_v, encode_kv_key, encode_usage_key,
-    encode_uuid_version_key, open_record, seal_record,
+    encode_uuid_version_key, open_record,
 };
 pub use backup::{
-    BACKUP_MAGIC_V2, BACKUP_MODE_MEK_SEED, BACKUP_MODE_PQ_HPKE, BackupHeaderSigner, BackupManifest,
+    BACKUP_MAGIC_V3, BACKUP_MODE_MEK_SEED, BACKUP_MODE_PQ_HPKE, BackupHeaderSigner, BackupManifest,
     BackupOptions, BackupReader, CreatedBackup, create_encrypted_backup_with_options,
     restore_encrypted_backup_pq_hpke_verified, restore_encrypted_backup_verified,
 };
+pub use invocation::{InvocationLedger, LedgerWatermark};
 pub use recovery_evidence::{
     BackupHealth, BackupIdentity, MAX_RECOVERY_EVIDENCE_BYTES, RecoveryEvidence, RecoveryReceipt,
     RecoveryVerifier,
@@ -47,12 +49,24 @@ mod tests {
         let mek = random_locked::<32>(true)?;
         let uuid = Uuid::new_v4();
         let subkeys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
-        let store = KmsStore::create(&path, uuid, subkeys, "pq-hybrid")?;
+        let store = KmsStore::create(
+            &path,
+            &path.with_extension("invocation.redb"),
+            uuid,
+            subkeys,
+            "pq-hybrid",
+        )?;
 
         // create() must refuse to overwrite an existing DB
         let subkeys_dup = derive_mek_subkeys(&mek, uuid.as_bytes())?;
         assert!(matches!(
-            KmsStore::create(&path, uuid, subkeys_dup, "pq-hybrid"),
+            KmsStore::create(
+                &path,
+                &path.with_extension("invocation.redb"),
+                uuid,
+                subkeys_dup,
+                "pq-hybrid"
+            ),
             Err(StoreError::AlreadyExists(_))
         ));
 
@@ -84,7 +98,8 @@ mod tests {
         drop(store);
         {
             let subkeys_ok = derive_mek_subkeys(&mek, uuid.as_bytes())?;
-            let reopened_ok = KmsStore::open(&path, subkeys_ok)?;
+            let reopened_ok =
+                KmsStore::open(&path, &path.with_extension("invocation.redb"), subkeys_ok)?;
             assert_eq!(reopened_ok.current_epoch(), persisted_epoch);
             drop(reopened_ok);
         }
@@ -108,7 +123,7 @@ mod tests {
         // SEC-01: table-state integrity root rejects offline tampering at KmsStore::open()!
         let subkeys2 = derive_mek_subkeys(&mek, uuid.as_bytes())?;
         assert!(matches!(
-            KmsStore::open(&path, subkeys2),
+            KmsStore::open(&path, &path.with_extension("invocation.redb"), subkeys2),
             Err(StoreError::StateRootMismatch)
         ));
         Ok(())
@@ -122,11 +137,17 @@ mod tests {
         let mek = random_locked::<32>(true)?;
         let uuid = Uuid::new_v4();
         let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
-        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let store = KmsStore::create(
+            &path,
+            &path.with_extension("invocation.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?;
         let _discarded = store.seal_value("policies", b"aborted", b"value")?;
         store.put_meta(META_PQC_PRESET, b"pq-strict")?;
         drop(store);
-        let store = KmsStore::open(&path, derive()?)?;
+        let store = KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?)?;
         assert_eq!(store.current_epoch(), 1);
         std::thread::scope(|scope| -> Result<(), StoreError> {
             let mut writers = Vec::new();
@@ -151,7 +172,7 @@ mod tests {
             Ok(())
         })?;
         drop(store);
-        let store = KmsStore::open(&path, derive()?)?;
+        let store = KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?)?;
         assert_eq!(store.current_epoch(), 65);
         for id in 0..4 {
             assert_eq!(
@@ -168,7 +189,7 @@ mod tests {
         txn.open_table(T_POLICIES)?.insert("new", blob.as_slice())?;
         store.commit_managed_policies(txn, store.row_mac("policies", b"new", &blob))?;
         drop(store);
-        let store = KmsStore::open(&path, derive()?)?;
+        let store = KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?)?;
         assert!(store.policies_managed()?);
         assert_eq!(
             store
@@ -189,6 +210,7 @@ mod tests {
         let uuid = Uuid::new_v4();
         let mut store = KmsStore::create(
             &path,
+            &path.with_extension("invocation.redb"),
             uuid,
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             "pq-hybrid",
@@ -220,7 +242,11 @@ mod tests {
         assert!(store.delete_persistent_savepoint(sp_id)?);
         store.put_str_encrypted(T_POLICIES, "policies", "p2", b"next")?;
         drop(store);
-        let reopened = KmsStore::open(&path, derive_mek_subkeys(&mek, uuid.as_bytes())?)?;
+        let reopened = KmsStore::open(
+            &path,
+            &path.with_extension("invocation.redb"),
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
+        )?;
         for (key, value) in [("p1", "v1"), ("p2", "next")] {
             assert_eq!(
                 reopened
@@ -234,13 +260,16 @@ mod tests {
     }
 
     #[test]
-    fn backup_v2_drill_a_tamper_schema_and_pq_hpke() -> Result<(), Box<dyn std::error::Error>> {
+    fn backup_v3_drill_a_tamper_schema_and_pq_hpke() -> Result<(), Box<dyn std::error::Error>> {
         let src_dir = tempdir()?;
         let bak_dir = tempdir()?;
         let dst_dir = tempdir()?;
         kms_os::set_private_path_permissions(bak_dir.path(), 0o700)?;
         kms_os::set_private_path_permissions(dst_dir.path(), 0o700)?;
         let db_path = src_dir.path().join("state.redb");
+        let ledger_dir = tempdir()?;
+        kms_os::set_private_path_permissions(ledger_dir.path(), 0o700)?;
+        let ledger_path = ledger_dir.path().join("invocations.redb");
         let mek_path = src_dir.path().join("sealed.mek");
         let bak_path = bak_dir.path().join("kms.rkmsbak");
         let mek = random_locked::<32>(true)?;
@@ -252,6 +281,7 @@ mod tests {
 
         let store = KmsStore::create(
             &db_path,
+            &ledger_path,
             uuid,
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             "pq-hybrid",
@@ -284,6 +314,7 @@ mod tests {
             dst_dir.path(),
             None,
             &manifest.identity,
+            &ledger_path,
         )?;
         assert_eq!(
             reopened
@@ -293,6 +324,7 @@ mod tests {
             b"allow-sign"
         );
         assert_eq!(reopened.backup_health(None, 24)?.status, "missing");
+        drop(reopened);
 
         // Tamper 1 byte in backup ciphertext -> must fail into empty dir without leaving files
         let empty_tamper_dst = tempdir()?;
@@ -309,6 +341,7 @@ mod tests {
                 empty_tamper_dst.path(),
                 None,
                 &manifest.identity,
+                &ledger_path,
             )
             .is_err()
         );
@@ -324,6 +357,7 @@ mod tests {
                 dst_dir.path(),
                 None,
                 &manifest.identity,
+                &ledger_path,
             )
             .is_err()
         );
@@ -341,6 +375,7 @@ mod tests {
                     open_dir.path(),
                     None,
                     &manifest.identity,
+                    &ledger_path,
                 )
                 .is_err()
             );
@@ -350,7 +385,7 @@ mod tests {
         let raw = std::fs::read(&bak_path)?;
         let m_len = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]) as usize;
         let replace_manifest = |path: &std::path::Path, bytes: &[u8]| -> std::io::Result<()> {
-            let mut rebuilt = BACKUP_MAGIC_V2.to_vec();
+            let mut rebuilt = BACKUP_MAGIC_V3.to_vec();
             rebuilt.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
             rebuilt.extend_from_slice(bytes);
             rebuilt.extend_from_slice(&raw[12 + m_len..]);
@@ -364,8 +399,19 @@ mod tests {
             BackupReader::open(&schema_bad, None),
             Err(StoreError::SchemaMismatch { found: 99, .. })
         ));
-        let seed = serde_json::to_value(&manifest)?;
-        for field in ["backup_mode", "hkdf_salt_hex", "audit_hmac_enabled"] {
+        let obsolete = bak_dir.path().join("archive-v2.rkmsbak");
+        let mut old_framing = raw.clone();
+        old_framing[..8].copy_from_slice(b"RKMSBAK2");
+        std::fs::write(&obsolete, &old_framing)?;
+        assert!(BackupReader::open(&obsolete, None).is_err());
+        assert_eq!(std::fs::read(&obsolete)?, old_framing);
+        let seed = serde_json::to_value(&manifest.manifest)?;
+        for field in [
+            "backup_mode",
+            "hkdf_salt_hex",
+            "audit_hmac_enabled",
+            "ledger_watermark",
+        ] {
             let mut incomplete = seed.clone();
             incomplete
                 .as_object_mut()
@@ -386,6 +432,11 @@ mod tests {
         let pq_bak = bak_dir.path().join("pq.rkmsbak");
         let pq_dst = tempdir()?;
         kms_os::set_private_path_permissions(pq_dst.path(), 0o700)?;
+        let reopened = KmsStore::open(
+            &dst_dir.path().join("state.redb"),
+            &ledger_path,
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
+        )?;
         let pq_manifest = create_encrypted_backup_with_options(
             &reopened,
             &dst_dir.path().join("state.redb"),
@@ -394,6 +445,7 @@ mod tests {
             99,
             "bb".repeat(48),
             BackupOptions {
+                identity_dir: None,
                 recipient_kem: Some((AlgId::MlKem768, &kem_pk)),
                 signing_key: Some(&sign_sk),
                 header_signer: None,
@@ -406,6 +458,7 @@ mod tests {
             Some("ML-DSA-65")
         );
 
+        drop(reopened);
         // Wrong signing key rejected
         let wrong_sign = generate_signing_keypair(AlgId::MlDsa65)?;
         assert!(
@@ -416,6 +469,7 @@ mod tests {
                 pq_dst.path(),
                 Some((AlgId::MlDsa65, &wrong_sign.public_key)),
                 &pq_manifest.identity,
+                &ledger_path,
             )
             .is_err()
         );
@@ -427,6 +481,7 @@ mod tests {
             pq_dst.path(),
             Some((AlgId::MlDsa65, &sign_sk.public_key)),
             &pq_manifest.identity,
+            &ledger_path,
         )?;
         assert_eq!(restored_pq.audit_seq, 99);
         Ok(())
@@ -442,7 +497,9 @@ mod tests {
         let uuid = Uuid::new_v4();
         let mek = random_locked::<32>(true)?;
         let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
-        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let ledger_path = path.with_extension("invocation.redb");
+        let generation = KmsStore::create(&path, &ledger_path, uuid, derive()?, "pq-hybrid")?
+            .approval_generation();
         let sign = generate_signing_keypair(AlgId::MlDsa65)?;
         for alg in [
             AlgId::MlKem768,
@@ -454,6 +511,7 @@ mod tests {
             let recipient = generate_kem_keypair(alg)?;
             let public = recipient.public_key_bytes();
             let backup = dir.path().join(format!("{}.rkmsbak", alg.as_str()));
+            let store = KmsStore::open(&path, &ledger_path, derive()?)?;
             let created = create_encrypted_backup_with_options(
                 &store,
                 &path,
@@ -462,12 +520,14 @@ mod tests {
                 1,
                 "11".repeat(48),
                 BackupOptions {
+                    identity_dir: None,
                     recipient_kem: Some((alg, &public)),
                     signing_key: Some(&sign),
                     header_signer: None,
                     audit_hmac_enabled: false,
                 },
             )?;
+            drop(store);
             let target = tempdir()?;
             kms_os::set_private_path_permissions(target.path(), 0o700)?;
             let (manifest, recovered) = restore_encrypted_backup_pq_hpke_verified(
@@ -477,20 +537,22 @@ mod tests {
                 target.path(),
                 Some((sign.alg_id, &sign.public_key)),
                 &created.identity,
+                &ledger_path,
             )?;
             assert_eq!(manifest.recipient_kem_alg.as_deref(), Some(alg.as_str()));
             assert_eq!(recovered.instance_uuid(), uuid);
-            let generation = recovered.approval_generation();
-            assert_ne!(generation, store.approval_generation());
+            let restored_generation = recovered.approval_generation();
+            assert_ne!(restored_generation, generation);
             drop(recovered);
             let path = target.path().join("state.redb");
             let keys = derive()?;
+            let ledger = InvocationLedger::open(&ledger_path, uuid, &keys)?;
             assert!(matches!(
-                KmsStore::verify_restored_offline(&path, &keys, store.approval_generation()),
+                KmsStore::verify_restored_offline(&path, &keys, generation, &ledger),
                 Err(StoreError::RestoreAuthenticationState)
             ));
             assert_eq!(
-                KmsStore::verify_restored_offline(&path, &keys, generation)?,
+                KmsStore::verify_restored_offline(&path, &keys, restored_generation, &ledger)?,
                 uuid
             );
         }
@@ -506,7 +568,9 @@ mod tests {
         ) {
             let key = [0x33u8; 32];
             let uuid = [0x77u8; 16];
-            let mut blob = seal_record(&key, &uuid, "keys", b"k1", 7, &pt)
+            let aead = kms_core::Aes256GcmKey::new(&key)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let mut blob = crate::aead::seal_record_with_key(&aead, &uuid, "keys", b"k1", 7, &pt)
                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
             let idx = flip_seed % blob.len();
             blob[idx] ^= 1u8 << flip_bit;

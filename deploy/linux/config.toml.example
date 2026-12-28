@@ -1,12 +1,16 @@
 # Example rust-kms daemon configuration (Ubuntu 26.04 LTS)
 data_dir = "/var/lib/rust-kms"
+# Current AES-GCM ledger. Provision its private parent and retain it independently.
+invocation_ledger_path = "/var/lib/rust-kms-invocations/invocations.redb"
 audit_dir = "/var/log/rust-kms"
 # The activated path must match rust-kms.socket. Standalone mode requires a precreated
 # protected directory. See LOCAL-IPC.md in release packages for ownership and client settings.
 socket_path = "/run/rust-kms/kms.sock"
 # These file policies authorize manual unseal after startup and after runtime seal.
 policy_dir = "/etc/rust-kms/policies"
-pqc_preset = "pq-hybrid" # "pq-strict" | "pq-hybrid" | "cnsa-2.0" | "audit-warn"
+# Used when an authenticated store reports the preset attribute absent. Normal initialization
+# persists the preset. Change a stored preset with PUT /v1/pqc-preset.
+pqc_preset = "pq-hybrid" # "pq-strict" | "pq-hybrid" | "cnsa2" | "audit-warn"
 allow_root_cli = false
 # The in-process seccomp filter supports Linux x86_64 and ARM64.
 enable_seccomp = true
@@ -18,11 +22,11 @@ audit_rotate_daily = true
 # step-up MFA attestations on POST /v1/auth/step-up (omitting keeps step-up fail-closed 503)
 # step_up_hmac_key_file = "/etc/rust-kms/step-up.hmac.key"
 backup_max_age_hours = 24
-# REQUIRED for API-triggered backups (POST /v1/backup). Must be a 0700 directory that does
-# not overlap data_dir or audit_dir. Enabling this also requires adding
-# `ReadWritePaths=/var/backups/rust-kms` to rust-kms.service and uncommenting the matching
-# `/var/backups/rust-kms/` rules in deploy/linux/apparmor/usr.local.bin.kms-daemon.
+# Provision both daemon-owned 0700 directories to enable POST /v1/backup. Each must be
+# separate from the other directory, data_dir, and audit_dir. Grant the service access
+# to both locations in its systemd and AppArmor configuration.
 # backup_dir = "/var/backups/rust-kms"
+# backup_identity_dir = "/var/backups/rust-kms-identities"
 # Base64 raw ML-DSA-65 public key from the independent recovery verification authority.
 # backup_recovery_verifier_pubkey_b64 = "..."
 

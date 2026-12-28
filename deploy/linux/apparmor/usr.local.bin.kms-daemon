@@ -28,6 +28,8 @@ profile rust-kms /usr/local/bin/kms-daemon flags=(enforce,attach_disconnected) {
   # Encrypted redb state & sealed MEK (owner-only 0700/0600, flat directory)
   /var/lib/rust-kms/ r,
   /var/lib/rust-kms/* rwk,
+  /var/lib/rust-kms-invocations/ r,
+  /var/lib/rust-kms-invocations/invocations.redb rwk,
 
   # preflight_schema repairs a private copy after an interrupted redb write.
   # Allow creation and cleanup of the probe and locking only its database.
@@ -39,10 +41,13 @@ profile rust-kms /usr/local/bin/kms-daemon flags=(enforce,attach_disconnected) {
   /var/log/rust-kms/ r,
   /var/log/rust-kms/* rwk,
 
-  # Optional backup_dir (REQUIRED for POST /v1/backup; must match config.toml and
-  # ReadWritePaths= in rust-kms.service). Uncomment only after creating a 0700 dir:
+  # API backup rules. Match both private directories to config.toml and ReadWritePaths.
   # /var/backups/rust-kms/ rw,
-  # /var/backups/rust-kms/* rwk,
+  # /var/backups/rust-kms/** rwk,
+  # link subset /var/backups/rust-kms/** -> /var/backups/rust-kms/**.tmp,
+  # /var/backups/rust-kms-identities/ rw,
+  # /var/backups/rust-kms-identities/.*.tmp rw,
+  # /var/backups/rust-kms-identities/*.identity rw,
 
   # Local IPC Unix Domain Socket (pathname socket under /run/rust-kms/kms.sock)
   # and companion flock lockfile used for stale-socket recovery without connect().

@@ -93,7 +93,7 @@ fn seed(
             );
             for version in [1, 2] {
                 let (record, _) =
-                    KeyManager::generate_version_record(AlgId::Aes256Gcm, uuid, version)?;
+                    KeyManager::generate_version_record(store, AlgId::Aes256Gcm, uuid, version)?;
                 let key = encode_uuid_version_key(uuid.as_bytes(), version);
                 let bytes = Zeroizing::new(serde_json::to_vec(&record)?);
                 let blob = store.seal_value("key_versions", &key, &bytes)?;
@@ -133,7 +133,13 @@ fn bounded_pages_recheck_and_recover_unconfirmed_destruction()
     let uuid = Uuid::new_v4();
     let mek = random_locked::<32>(true)?;
     let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
-    let store = Arc::new(KmsStore::create(&db, uuid, derive()?, "pq-hybrid")?);
+    let store = Arc::new(KmsStore::create(
+        &db,
+        &db.with_extension("invocations.redb"),
+        uuid,
+        derive()?,
+        "pq-hybrid",
+    )?);
     seed(&store, 129, Workload::AllDue)?;
     let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
     let (next, candidates) = mgr.scan_deletions(None, kms_os::unix_now_secs())?;
@@ -161,7 +167,11 @@ fn bounded_pages_recheck_and_recover_unconfirmed_destruction()
     drop(mgr);
     drop(store);
 
-    let store = Arc::new(KmsStore::open(&db, derive()?)?);
+    let store = Arc::new(KmsStore::open(
+        &db,
+        &db.with_extension("invocations.redb"),
+        derive()?,
+    )?);
     let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
     let receipts = mgr.pending_purge_receipts()?;
     assert_eq!(receipts.len(), 62);
@@ -186,7 +196,11 @@ fn bounded_pages_recheck_and_recover_unconfirmed_destruction()
     drop(mgr);
     drop(store);
     let mgr = KeyManager::new(
-        Arc::new(KmsStore::open(&db, derive()?)?),
+        Arc::new(KmsStore::open(
+            &db,
+            &db.with_extension("invocations.redb"),
+            derive()?,
+        )?),
         PqcPreset::PqHybrid,
     );
     assert!(mgr.pending_purge_receipts()?.is_empty());
@@ -217,10 +231,20 @@ fn measure_bounded_deletion_purge() -> Result<(), Box<dyn std::error::Error>> {
             let uuid = Uuid::new_v4();
             let mek = random_locked::<32>(true)?;
             let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
-            let store = KmsStore::create(&db, uuid, derive()?, "pq-hybrid")?;
+            let store = KmsStore::create(
+                &db,
+                &db.with_extension("invocations.redb"),
+                uuid,
+                derive()?,
+                "pq-hybrid",
+            )?;
             seed(&store, keys, workload)?;
             drop(store);
-            let store = Arc::new(KmsStore::open(&db, derive()?)?);
+            let store = Arc::new(KmsStore::open(
+                &db,
+                &db.with_extension("invocations.redb"),
+                derive()?,
+            )?);
             let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
             let baseline: Vec<_> = (0..64)
                 .map(|_| foreground(&mgr))
@@ -290,7 +314,11 @@ fn measure_bounded_deletion_purge() -> Result<(), Box<dyn std::error::Error>> {
             }
             drop(mgr);
             drop(store);
-            drop(KmsStore::open(&db, derive()?)?);
+            drop(KmsStore::open(
+                &db,
+                &db.with_extension("invocations.redb"),
+                derive()?,
+            )?);
             eprintln!(
                 "keys={keys} workload={workload:?} purged={purged} total_us={} guard_us={} requests={} baseline_us={:?} concurrent_us={:?}",
                 elapsed.as_micros(),

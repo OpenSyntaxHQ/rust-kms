@@ -17,7 +17,13 @@ fn setup() -> Result<(Scratch, Arc<KmsStore>, KeyManager), Box<dyn std::error::E
     let uuid = Uuid::new_v4();
     let path = dir.0.join("state.redb");
     let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
-    let store = Arc::new(KmsStore::create(&path, uuid, keys, "pq-hybrid")?);
+    let store = Arc::new(KmsStore::create(
+        &path,
+        &path.with_extension("invocations.redb"),
+        uuid,
+        keys,
+        "pq-hybrid",
+    )?);
     let manager = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
     Ok((dir, store, manager))
 }
@@ -199,7 +205,11 @@ fn public_rows_follow_rotation_destruction_and_purge() -> Result<(), Box<dyn std
     let subkeys = Arc::try_unwrap(store)
         .map_err(|_| "retained store")?
         .into_subkeys();
-    let store = Arc::new(KmsStore::open(&dir.0.join("state.redb"), subkeys)?);
+    let store = Arc::new(KmsStore::open(
+        &dir.0.join("state.redb"),
+        &dir.0.join("state.redb").with_extension("invocations.redb"),
+        subkeys,
+    )?);
     let manager = KeyManager::new(store, PqcPreset::PqHybrid);
     let (sig, version, _, _) = manager.sign(alias, b"after reopen", "test")?;
     assert_eq!(version, 3);

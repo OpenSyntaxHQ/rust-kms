@@ -825,6 +825,7 @@ dependencies = [
 name = "kms-policy"
 version = "0.1.0"
 dependencies = [
+ "kms-core",
  "serde",
  "thiserror",
  "toml",

@@ -1,14 +1,20 @@
 # Offline backup and recovery
 
-The service writes RKMSBAK2 backups. Seed-mode backups require the instance MEK recovery inputs. Recipient-mode backups also require the offline recipient private key and its protection passphrase. Restore requires a retained audit directory containing the archive checkpoint and any audit HMAC key. A signed archive requires an independently retained signing public key. Preserve signing pins for historical signing-key versions.
+The service writes `RKMSBAK3` backups. Seed-mode backups require the instance MEK recovery inputs. Recipient-mode backups also require the offline recipient private key and its protection passphrase. Restore requires the current AES-GCM invocation ledger, a retained audit directory containing the archive checkpoint, and any audit HMAC key. A signed archive requires an independently retained signing public key. Preserve signing pins for historical signing-key versions.
 
-The current store schema is version 3. It binds each stored step-up credential to the verified approval ID, approver, action, and resource. These binaries cannot open schema 2 databases, persistent savepoints, or backup archives. Retain access to the prior software and artifacts for any required recovery before rollout. The service and recovery commands reject older schemas and preserve the rejected artifacts for operator review.
+The current store schema is version 4. It requires an authenticated invocation-ledger watermark. Schema 3 and earlier databases and persistent savepoints, and `RKMSBAK2` and earlier archives, are rejected and preserved. Retain the prior software and artifacts for any required historical recovery before rollout. Initialize new state and keys for this version.
 
 For managed keys, `key pubkey`, the public-key endpoint, and `verify-artifact` report `raw_public_key_sha384`, the full SHA-384 hex digest of the decoded raw public key. mTLS identities use the SHA-384 fingerprint of DER SubjectPublicKeyInfo, `spki_sha384`.
 
 ## Initialize and deliver credentials
 
-Use `kms-cli init --data-dir data --audit-dir audit --shares-output-file custody/recovery.shares` with an existing private `custody` directory. The CLI writes one share per line to a new private file outside the data and audit directories and flushes it before publishing the instance. Deliver the shares to their designated custodians over protected channels. Remove the combined file after confirming custody. If initialization fails after creating the file, reconcile the installation journal before treating those shares as valid.
+Use `kms-cli init --data-dir data --audit-dir audit --invocation-ledger-path ledger/invocations.redb --shares-output-file custody/recovery.shares` with existing private `ledger` and `custody` directories. Set the daemon's `invocation_ledger_path` to the same ledger. The CLI writes one share per line to a new private file outside the data and audit directories and flushes it before publishing the instance. Deliver the shares to their designated custodians over protected channels. Remove the combined file after confirming custody. If initialization fails after creating files in custody, reconcile the installation journal before treating those files as valid. After a verified rollback of a never-published initialization, use fresh paths for its replacement and preserve the failed artifacts until reconciliation is complete.
+
+### Invocation ledger custody
+
+Provision the ledger parent for the service account with private permissions, outside the data, audit, archive, and backup identity directories. Keep the ledger on durable storage with crash-safe sync and exclusive writer locking. It accounts for up to `2^32` randomized AES-GCM seals per actual managed or store key. The service reserves up to 1,024 invocations before use and charges unused or uncertain reservations against that limit.
+
+Fencing must ensure that exactly one host can use the current ledger and instance keys. Keep the ledger outside data-volume snapshots and rollback workflows. Stop and fence the origin before transferring access to its current ledger for recovery. Never run a second copy with the same instance keys and a cloned ledger. Preserve independently protected, current custody across host loss. Missing, invalid, unavailable, or older-than-required ledger state blocks writes. A restore cannot recreate the ledger from an archive or savepoint. The watermark detects older ledger images relative to the selected data image. Custody must prevent simultaneous rollback of both images.
 
 Read shares, passphrases, and step-up tokens from private files or a protected stdin stream using the corresponding `--*-file` or `--*-stdin` flag. The daemon supports unattended `unseal_mode = "tpm2"` on Linux with TPM support. For passphrase and Shamir unseal, use the CLI over local IPC.
 
@@ -27,7 +33,7 @@ kms-cli backup-recipient generate --alg ML-KEM-768 --key-file recipient.key \
   --public-key-file recipient.pub --passphrase-file recipient.pass
 ```
 
-Copy only the Base64 public key into the daemon's `backup_recipient_pubkey_b64` setting and set `backup_recipient_alg` to the matching algorithm. Keep the encrypted `recipient.key` and passphrase under separate recovery custody. The public output is raw KEM public key bytes in Base64. For a compatible existing key, `backup-recipient import` accepts the core `StoredKemSecret` JSON on stdin from a custody system. The command writes the private material in the protected recipient format.
+Copy only the Base64 public key into the daemon's `backup_recipient_pubkey_b64` setting and set `backup_recipient_alg` to the matching algorithm. Keep the encrypted `recipient.key` and passphrase under separate recovery custody. The public output is raw KEM public key bytes in Base64. For a compatible existing key, use `backup-recipient import` to pass the JSON object from a custody system on stdin. Set `alg_id` to the exact application KEM name, such as `ML-KEM-768` or `HYBRID-X25519-MLKEM768`. Encode `pq_secret` as padded Base64 and `pq_public` as an array of bytes. For hybrids, use the same encoding for `classical_raw_secret` and `classical_public`, respectively. Set both classical fields to `null` for pure ML-KEM. Update import producers that serialized the Rust variant name. The command writes the private material in the protected recipient format.
 
 ## Restore
 
@@ -35,6 +41,7 @@ Stop the daemon before replacing its data directory. Keep the backup, original a
 
 ```sh
 kms-cli restore --input archive.rkmsbak --target-dir restored --audit-dir retained-audit \
+  --invocation-ledger-path ledger/invocations.redb \
   --backup-identity-file custody/archive.identity \
   --shamir-shares-file recovery-shares --shamir-escrow-file sealed.mek.shamir-escrow \
   --recipient-key-file recipient.key --recipient-passphrase-file recipient.pass \
@@ -49,25 +56,31 @@ On Linux builds with the `tpm2` feature, `init --tpm` and `tpm rekey-tpm` bind t
 
 Retain a protected copy of `sealed.mek.shamir-escrow` outside the target directory and confirm access to the quorum of independently held shares before replacing any target. A replacement can remove the target's old escrow file. To recover after a change of TPM or PCR values, use the escrow and shares as shown above, omit `unseal_mode` on the restored daemon, and unseal with the shares. The signed PCR recovery branch is a library facility. The stock binaries expose direct TPM recovery and Shamir escrow. See [Cryptographic capabilities](cryptographic-capabilities.md) for build profiles.
 
+`tpm rekey-tpm` requires the daemon to be stopped. It verifies that the recovered MEK matches the active seal and authenticates `state.redb` before replacing the seal. When the active seal is Shamir and no escrow exists, rekey durably creates `sealed.mek.shamir-escrow` first. If escrow publication is unconfirmed, resolve the storage error and retry with the same shares. The original primary seal remains in place.
+
 Restore invalidates all session leases, step-up tokens, and signed step-up approvals from before the restore. Clients must log in again and request new approvals. Restoring the same archive again invalidates credentials from the preceding restore. An ordinary daemon restart preserves unexpired credentials and the approval generation.
 
 Ordinary startup verifies the authenticated root within the local database. A complete older authenticated image can pass that check. Restore additionally requires the independently retained backup identity, which binds the archive SHA-384, instance, and durable audit checkpoint. The audit copy can contain newer records if its chain includes the checkpoint. The checkpoint is the acknowledged backup intent, and the database snapshot is captured afterward under redb's snapshot contract. It identifies a durable audit prefix and does not identify the database snapshot's exact audit cutoff.
 
 Seed archives require the current manifest and its HKDF salt. Restore retains persisted usage and starts the full usage cooldown, seven days by default, before ordinary deletion scheduling and automatic purge resume.
 
-Library extraction uses `restore_encrypted_backup_verified` or `restore_encrypted_backup_pq_hpke_verified` with MEK-derived subkeys and an independently retained `BackupIdentity`. Extraction verifies the archive against that identity. Use the restore command to verify the retained audit chain and record the restore event. The backup excludes the separately retained Shamir escrow file and audit directory.
+Library extraction uses `restore_encrypted_backup_verified` or `restore_encrypted_backup_pq_hpke_verified` with MEK-derived subkeys, an independently retained `BackupIdentity`, and the current invocation ledger path. Extraction verifies the archive against that identity. Use the restore command to verify the retained audit chain and record the restore event. The backup excludes the separately retained invocation ledger, Shamir escrow file, and audit directory.
 
 ## Record an independent recovery drill
 
 Create a dedicated ML-DSA-65 signing key in the independent verifier's KMS. Export its public key with `kms-cli key pubkey` and set `backup_recovery_verifier_pubkey_b64` in the origin daemon's configuration. Keep the signing key under the verifier's custody. Grant the submitting principal `kms:RecordBackupRecovery` on `*` in the origin policy, with step-up if required by that policy.
 
-Run `kms-cli backup --output archive.rkmsbak --identity-output-file custody/archive.identity` against the origin and retain the identity separately from the archive and audit copy. Protect it against modification and replacement through independent custody. An existing archive can be restored if the corresponding origin backup response was retained independently. Save its `identity` object in the private file. An archive without independently retained evidence cannot be restored through this command.
+Before enabling API backups, provision a daemon-owned private `backup_dir` for archives and a daemon-owned private `backup_identity_dir` for identity files. Use disjoint paths outside the data and audit directories. The daemon durably publishes `<archive_sha384>.identity` in `backup_identity_dir` before publishing the archive. Protect origin-side identity files against modification and replacement through independent custody.
 
-Take a stable copy of the audit directory for the drill. In the verified restore command above, add `--recovery-receipt-output-file custody/restore.receipt`. Use distinct data, audit, and listener paths for the recovery daemon. The receipt contains the exact archive SHA-384, origin UUID, creation time, audit checkpoint, and restore ID. The CLI writes it after verified installation and durable restore audit.
+Run `kms-cli backup --output /var/backups/rust-kms/archive.rkmsbak --identity-output-file custody/archive.identity` against the origin. The local CLI export is optional. Retain a verified origin-side identity independently of the archive and audit copy.
+
+After a timeout or an unconfirmed response, locate the requested archive and compute its SHA-384 digest, for example with `sha384sum archive.rkmsbak`. Read the corresponding `<archive_sha384>.identity` from the protected origin-side directory and retain that file for `--backup-identity-file`. The digest serves as the filename lookup. The protected origin-side file supplies the trusted identity. Use the same archive with the retained audit chain and the recovery material required by its mode. A custody file may exist after a failed archive publication. Confirm the archive exists and passes verification before relying on it.
+
+Take a stable copy of the audit directory for the drill. Stop and fence the origin before using its current ledger on the recovery daemon. In the verified restore command above, add `--recovery-receipt-output-file custody/restore.receipt`. Use distinct data, audit, and listener paths for the recovery daemon. The receipt contains the exact archive SHA-384, origin UUID, creation time, audit checkpoint, and restore ID. The CLI writes it after verified installation and durable restore audit.
 
 The compacted database image inside an archive is limited to 512 MiB. Backup returns `BackupCapacity` before the temporary image can grow beyond that limit. Monitor key versions, KV history, and replay data so the live database remains within the backup budget. Allow space for the temporary snapshot and encrypted archive. The snapshot uses one redb read transaction, so live writes can continue while it copies.
 
-Start and unseal the recovery daemon. Verify that a pre-restore lease and approval are rejected, fresh credentials follow the recovered policies, and representative historical ciphertext and KV versions can be read. The responsible verifier compares the receipt to the selected archive and signs after checking the drill results. Keep clocks synchronized on the origin and verifier. Run these commands from a private custody directory and use the absolute listener paths configured on the origin and verifier.
+Start and unseal the recovery daemon. Verify that a pre-restore lease and approval are rejected, fresh credentials follow the recovered policies, and representative historical ciphertext and KV versions can be read. The responsible verifier compares the receipt to the selected archive and signs after checking the drill results. Stop and fence the recovery daemon before returning ledger use to the origin for evidence submission. Keep clocks synchronized on the origin and verifier. Run these commands from a private custody directory and use the absolute listener paths configured on the origin and verifier.
 
 ```bash
 kms-cli backup-evidence prepare --receipt-file custody/restore.receipt \
@@ -103,6 +116,8 @@ The v2 HMAC-SHA-384 input is the concatenation of these fields in order.
 4. The approval expiry in Unix seconds as an unsigned 64-bit big-endian integer.
 
 The existing `POST /v1/auth/step-up` fields carry the nonce, expiry and hex-encoded HMAC. Resolve the same canonical resource the daemon authorizes before signing. Treat the generation as public context and keep the HMAC key with the trusted issuer and verifier.
+
+The signed `approval_expires_at_unix` sets the deadline for redeeming the attestation. The daemon requires a future expiry at most five minutes from verification and rechecks it at redemption. A successful redemption uses the attestation nonce and issues a token in one durable transaction. The response's `expires_at_unix` sets the token-use deadline. The token has its own five-minute lifetime from issuance and can be used once for its bound action and resource over the same authenticated peer.
 
 For CLI issuance, send the four attestation fields as a JSON object via a private file or a protected stdin stream. Use the exact resource and action given to the issuer. The daemon binds the result to the authenticated principal and peer. The CLI writes the bearer token exclusively to the requested private file and prints the trace, server-generated approval ID, and expiry. The credential and canonical audit records preserve the verified approver, action, resource, and approval ID.
 
@@ -160,7 +175,7 @@ If policy requires approval for re-encryption, supply the required source `kms:D
 kms-cli recover-operation --data-dir restored status
 ```
 
-Use `rollback` before publication. An interrupted initialization before publication requires a fresh share handoff after rollback. For a published operation, use `resume` with the applicable MEK recovery credentials and audit HMAC key. A restore or extraction also requires `--backup-identity-file` with the original retained identity. The CLI checks for the original correlated audit event before appending another. The daemon rejects startup while the journal exists. Keep the journal and its associated staging and previous-image directories intact until recovery completes.
+Use `rollback` before publication. An interrupted initialization before publication requires a fresh share handoff after rollback. For a published operation, use `resume` with `--invocation-ledger-path`, the applicable MEK recovery credentials, and the audit HMAC key. A restore or extraction also requires `--backup-identity-file` with the original retained identity. The CLI checks for the original correlated audit event before appending another. The daemon rejects startup while the journal exists. Keep the journal and its associated staging and previous-image directories intact until recovery completes.
 
 Complete any in-progress restore or extraction before upgrading. The upgraded CLI requires a journal containing the archive identity and a published image with the operation's credential-invalidation proof. If an older journal is rejected, keep the journal and artifacts and rerun the verified restore from the original archive and retained identity into a separate clean directory.
 

@@ -40,7 +40,9 @@ fuzz_target!(|data: &[u8]| {
     let _ = kms_policy::validate_resource_pattern(resource);
     let _ = kms_policy::resource_matches(resource, action);
     let _ = kms_policy::resource_matches(action, resource);
-    let _ = kms_policy::evaluate_algorithm(preset, action, op);
+    if let Some(algorithm) = kms_core::AlgId::parse_name(action) {
+        let _ = kms_policy::evaluate_algorithm(preset, algorithm, op);
+    }
 
     if let Ok(doc) = kms_policy::PolicyDoc::from_toml_str(policy_txt) {
         let mut docs = vec![doc];

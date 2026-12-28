@@ -19,12 +19,17 @@ use base64::engine::general_purpose::STANDARD as B64;
 use kms_audit::event::UNSEAL_READY;
 use kms_audit::{ApprovalEvidence, AuditEventInput, AuditWriter};
 use kms_auth::{AuthError, LeaseManager, MAX_LEASE_SCOPE_LEN, StepUpApproval};
-use kms_core::envelope::{MAX_CIPHERTEXT_LEN, MAX_ENVELOPE_BASE64_BYTES, MAX_ENVELOPE_BYTES};
+use kms_core::envelope::{
+    MAX_CIPHERTEXT_LEN, MAX_ENVELOPE_BASE64_BYTES, MAX_ENVELOPE_BYTES, MAX_KEM_CT_LEN,
+};
 use kms_core::serde_zeroizing::{
     Base64Ref, MAX_RPC_ENVELOPE_REQUEST_BYTES, MAX_RPC_RESPONSE_BYTES, SecretBuffer, SecretText,
 };
 use kms_core::{AlgId, EncryptionContext, KmsEnvelopeV1, hmac_sha384_verify};
-use kms_keys::{DeriveKdf, KeyError, KeyManager, KeyOperation, KeyUsage, KeyVersionState};
+use kms_keys::{
+    DeriveKdf, KeyError, KeyManager, KeyOperation, KeyRecord, KeySummary, KeyUsage, KeyVersionMeta,
+    KeyVersionState,
+};
 use kms_policy::{EvalRequest, PolicyDoc, PqcPreset, evaluate_policies, validate_policy_set};
 use kms_store::store::xor_digest_into;
 use kms_store::{
@@ -85,10 +90,48 @@ pub struct BackupRuntimeConfig {
     pub data_dir: PathBuf,
     pub audit_dir: PathBuf,
     pub backup_dir: Option<PathBuf>,
+    pub backup_identity_dir: Option<PathBuf>,
     pub recipient_kem: Option<(AlgId, Vec<u8>)>,
     pub audit_hmac_key: Option<Arc<Zeroizing<[u8; 48]>>>,
     /// Optional signing key alias (e.g. `prod/backup/manifest-signing`) authenticating `.rkmsbak`.
     pub signing_key_alias: Option<String>,
+}
+
+impl BackupRuntimeConfig {
+    /// Validates the separately provisioned archive and origin-side custody directories.
+    pub fn backup_directories(&self) -> std::io::Result<Option<(PathBuf, PathBuf)>> {
+        use std::io::{Error, ErrorKind};
+        let (archive, custody) = match (&self.backup_dir, &self.backup_identity_dir) {
+            (None, None) => return Ok(None),
+            (Some(archive), Some(custody)) => (archive, custody),
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::InvalidInput,
+                    "backup_dir and backup_identity_dir must be configured together",
+                ));
+            }
+        };
+        kms_os::verify_private_directory(archive).map_err(Error::other)?;
+        kms_os::verify_private_directory(custody).map_err(Error::other)?;
+        let archive = archive.canonicalize()?;
+        let custody = custody.canonicalize()?;
+        let data = self.data_dir.canonicalize()?;
+        let audit = kms_os::offline::canonical_path_allow_missing(&self.audit_dir)?;
+        let overlaps = |first: &PathBuf, second: &PathBuf| {
+            first.starts_with(second) || second.starts_with(first)
+        };
+        if overlaps(&archive, &custody)
+            || [&data, &audit]
+                .into_iter()
+                .any(|dir| overlaps(&archive, dir) || overlaps(&custody, dir))
+        {
+            return Err(Error::new(
+                ErrorKind::InvalidInput,
+                "backup_dir and backup_identity_dir must be disjoint from each other, data_dir and audit_dir",
+            ));
+        }
+        Ok(Some((archive, custody)))
+    }
 }
 
 impl std::fmt::Debug for BackupRuntimeConfig {
@@ -97,6 +140,7 @@ impl std::fmt::Debug for BackupRuntimeConfig {
             .field("data_dir", &self.data_dir)
             .field("audit_dir", &self.audit_dir)
             .field("backup_dir", &self.backup_dir)
+            .field("backup_identity_dir", &self.backup_identity_dir)
             .field(
                 "recipient_kem",
                 &self.recipient_kem.as_ref().map(|(a, pk)| (*a, pk.len())),
@@ -604,6 +648,10 @@ impl From<KeyError> for ApiError {
     fn from(e: KeyError) -> Self {
         match e {
             KeyError::Store(StoreError::OutcomeUnknown) => Self::internal("commit outcome unknown"),
+            KeyError::Store(StoreError::AesGcmInvocationLimit) => Self::conflict(e.to_string()),
+            KeyError::Store(
+                StoreError::InvocationLedgerUncertain | StoreError::InvocationLedgerUnavailable(_),
+            ) => Self::service_unavailable("invocation ledger requires verified reopen"),
             KeyError::LifecycleLockPoisoned => Self::internal("key lifecycle unavailable"),
             KeyError::NotFound(_) => Self::not_found(e.to_string()),
             KeyError::AlreadyExists(_)
@@ -794,6 +842,7 @@ async fn audit_key_err(
         KeyError::PqcDenied(_) => "PqcDenied",
         KeyError::StateDenied { .. } => "StateDenied",
         KeyError::RateLimited { .. } => "RateLimited",
+        KeyError::Store(StoreError::AesGcmInvocationLimit) => "AesGcmInvocationLimit",
         KeyError::DeletionWindowActive { .. } => "DeletionWindowActive",
         KeyError::ActiveVersionDenied { .. } => "ActiveVersionDenied",
         KeyError::KeyInActiveUse(_) => "KeyInActiveUse",
@@ -2364,66 +2413,55 @@ async fn handle_step_up(
     operation::append(&svc.audit, approval_event("ATTEMPT", None)).await?;
     operation::effect(Effect::Unknown);
     operation::credential(Credential::Unknown);
-    // SEC-02: persist consumed step-up approval nonce hash in redb `T_USED_NONCES` so replay
-    // protection survives daemon restarts.
-    let leases_for_nonce = svc.leases.clone();
-    let nonce_result = tokio::task::spawn_blocking(move || {
-        leases_for_nonce.consume_step_up_nonce(nonce.as_str(), expires)
+    let leases = svc.leases.clone();
+    let approval_to_redeem = approval.clone();
+    let principal_to_bind = principal.clone();
+    let peer_label = peer.canonical_binding_key();
+    let redemption = tokio::task::spawn_blocking(move || {
+        leases.redeem_step_up(
+            &principal_to_bind,
+            approval_to_redeem,
+            &peer_label,
+            nonce.as_str(),
+            expires,
+        )
     })
     .await
-    .map_err(|_| ApiError::internal("worker panicked"))?;
-    let nonce_accepted = match nonce_result {
-        Ok(accepted) => accepted,
+    .map_err(|_| ApiError::internal("step-up redemption worker stopped"))?;
+    let issued = match redemption {
+        Ok(Some(issued)) => issued,
+        Ok(None) => {
+            operation::credential(Credential::Unused);
+            operation::effect(Effect::NotApplied);
+            operation::append(
+                &svc.audit,
+                approval_event("DENY", Some("StepUpRedemptionRejected".into())),
+            )
+            .await?;
+            return Err(ApiError::forbidden("step-up approval cannot be redeemed"));
+        }
         Err(AuthError::Store(StoreError::OutcomeUnknown)) => {
             operation::append(&svc.audit, approval_event("APPROVAL_UNKNOWN", None)).await?;
-            return Err(ApiError::internal("step-up approval outcome unknown"));
+            return Err(ApiError::internal("step-up redemption outcome unknown"));
+        }
+        Err(AuthError::LeaseCapExceeded(_)) => {
+            operation::credential(Credential::Unused);
+            operation::effect(Effect::NotApplied);
+            operation::append(
+                &svc.audit,
+                approval_event("DENY", Some("LeaseCapExceeded".into())),
+            )
+            .await?;
+            return Err(ApiError::too_many_requests("live lease capacity reached"));
         }
         Err(error) => {
             operation::credential(Credential::Unused);
             return Err(mutation_auth_error(error));
         }
     };
-    if !nonce_accepted {
-        operation::credential(Credential::Unused);
-        operation::effect(Effect::NotApplied);
-        operation::append(
-            &svc.audit,
-            approval_event("DENY", Some("ReplayedMfaNonce".into())),
-        )
-        .await?;
-        return Err(ApiError::forbidden("step-up approval nonce already used"));
-    }
-
     operation::credential(Credential::Consumed);
-    operation::effect(Effect::Partial);
+    operation::effect(Effect::Applied);
     operation::append(&svc.audit, approval_event("APPROVAL_CONSUMED", None)).await?;
-
-    let leases = svc.leases.clone();
-    let prin = principal.clone();
-    let approved = approval.clone();
-    let peer_label = peer.canonical_binding_key();
-    operation::effect(Effect::Unknown);
-    let issued =
-        tokio::task::spawn_blocking(move || leases.issue_step_up(&prin, approved, &peer_label))
-            .await
-            .map_err(|_| ApiError::internal("worker panicked"))?;
-    let issued = match issued {
-        Ok(issued) => issued,
-        Err(AuthError::Store(StoreError::OutcomeUnknown)) => {
-            operation::append(&svc.audit, approval_event("ISSUANCE_UNKNOWN", None)).await?;
-            return Err(ApiError::internal("token issuance outcome unknown"));
-        }
-        Err(_) => {
-            operation::effect(Effect::Partial);
-            operation::append(
-                &svc.audit,
-                approval_event("PARTIAL", Some("IssuanceFailed".into())),
-            )
-            .await?;
-            return Err(ApiError::forbidden("step-up token issuance failed"));
-        }
-    };
-
     operation::append(&svc.audit, approval_event("ALLOW", None)).await?;
     secret_response(&StepUpReply {
         trace_id: &trace_id,
@@ -2434,6 +2472,55 @@ async fn handle_step_up(
         approver_principal: approver,
         expires_at_unix: issued.record.expires_at_unix,
     })
+}
+
+// API algorithm names are independent of the stored metadata's Serde representation.
+#[derive(Serialize)]
+struct KeySummaryReply<'a> {
+    key_uuid: Uuid,
+    alias: &'a str,
+    alg_id: &'static str,
+    usage: KeyUsage,
+    active_version: u32,
+    step_up_required: bool,
+}
+
+impl<'a> From<&'a KeySummary> for KeySummaryReply<'a> {
+    fn from(summary: &'a KeySummary) -> Self {
+        Self {
+            key_uuid: summary.key_uuid,
+            alias: &summary.alias,
+            alg_id: summary.alg_id.as_str(),
+            usage: summary.usage,
+            active_version: summary.active_version,
+            step_up_required: summary.step_up_required,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct KeyRecordReply<'a> {
+    #[serde(flatten)]
+    summary: KeySummaryReply<'a>,
+    created_at_unix: u64,
+    versions: &'a [KeyVersionMeta],
+}
+
+impl<'a> From<&'a KeyRecord> for KeyRecordReply<'a> {
+    fn from(record: &'a KeyRecord) -> Self {
+        Self {
+            summary: KeySummaryReply {
+                key_uuid: record.key_uuid,
+                alias: &record.alias,
+                alg_id: record.alg_id.as_str(),
+                usage: record.usage,
+                active_version: record.active_version,
+                step_up_required: record.step_up_required,
+            },
+            created_at_unix: record.created_at_unix,
+            versions: &record.versions,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -2513,7 +2600,7 @@ async fn handle_create_key(
     .await?;
     Ok(Json(serde_json::json!({
         "trace_id": auth.trace_id,
-        "key": rec,
+        "key": KeyRecordReply::from(&rec),
         "policy_warning": warn,
     })))
 }
@@ -2609,6 +2696,7 @@ async fn handle_list_keys(
     let next_cursor = next.map(|key| cursor.encode(key.as_bytes())).transpose()?;
     let denied = !wildcard && after.is_none() && listed.is_empty() && next_cursor.is_none();
     audit_collection(&svc, &peer, &principal, &trace_id, ACTION, denied).await?;
+    let listed: Vec<_> = listed.iter().map(KeySummaryReply::from).collect();
     secret_response(
         &serde_json::json!({"trace_id": trace_id, "keys": listed, "next_cursor": next_cursor}),
     )
@@ -2866,7 +2954,7 @@ async fn handle_describe_key(
     )
     .await?;
     Ok(Json(
-        serde_json::json!({ "trace_id": auth.trace_id, "key": rec }),
+        serde_json::json!({ "trace_id": auth.trace_id, "key": KeyRecordReply::from(&rec) }),
     ))
 }
 
@@ -2889,7 +2977,7 @@ fn checked_encryption_context(
     Ok(context)
 }
 
-fn parse_request_envelope(encoded: &str) -> Result<KmsEnvelopeV1, ApiError> {
+fn decode_request_envelope(encoded: &str) -> Result<Vec<u8>, ApiError> {
     if encoded.len() > MAX_ENVELOPE_BASE64_BYTES {
         return Err(ApiError::payload_too_large(
             "encoded envelope exceeds its size limit",
@@ -2903,7 +2991,12 @@ fn parse_request_envelope(encoded: &str) -> Result<KmsEnvelopeV1, ApiError> {
             "envelope exceeds its size limit",
         ));
     }
-    KmsEnvelopeV1::decode(&raw).map_err(|error| ApiError::bad_request(error.to_string()))
+    Ok(raw)
+}
+
+fn parse_request_envelope(encoded: &str) -> Result<KmsEnvelopeV1, ApiError> {
+    KmsEnvelopeV1::decode(&decode_request_envelope(encoded)?)
+        .map_err(|error| ApiError::bad_request(error.to_string()))
 }
 
 async fn preflight_key_approval(
@@ -3710,6 +3803,11 @@ async fn handle_decapsulate(
         &req.key_ref,
     )
     .await?;
+    if req.kem_ciphertext_b64.len() > MAX_KEM_CT_LEN.div_ceil(3) * 4 {
+        return Err(ApiError::payload_too_large(
+            "KEM ciphertext exceeds its size limit",
+        ));
+    }
     let ct = B64
         .decode(&req.kem_ciphertext_b64)
         .map_err(|_| ApiError::bad_request("invalid kem ciphertext base64"))?;
@@ -3728,7 +3826,7 @@ async fn handle_decapsulate(
                 &headers,
                 &alias,
                 Some(req.key_version),
-                KeyOperation::Decapsulate,
+                KeyOperation::Decapsulate(ct.len()),
             )
         },
     )
@@ -3804,10 +3902,7 @@ async fn handle_hpke_open(
     let svc = state.require_unsealed()?;
     let (principal, trace_id, _is_admin) =
         authenticate_lease(&svc, &headers, &peer, "kms:HpkeOpen", "*").await?;
-    let raw_env = B64
-        .decode(&req.envelope_b64)
-        .map_err(|_| ApiError::bad_request("invalid envelope base64"))?;
-    let env = KmsEnvelopeV1::decode(&raw_env).map_err(|e| ApiError::bad_request(e.to_string()))?;
+    let env = parse_request_envelope(&req.envelope_b64)?;
     let target_uuid = env.key_uuid;
     let alias = resolve_canonical_for_caller(
         &svc,
@@ -3820,6 +3915,14 @@ async fn handle_hpke_open(
     .await?;
     let psk_pair = match (req.psk_b64, req.psk_id_b64) {
         (Some(p), Some(id)) => {
+            use kms_core::hpke::{HPKE_MAX_PSK_ID_LEN, HPKE_MAX_PSK_LEN};
+            if p.as_str().len() > HPKE_MAX_PSK_LEN.div_ceil(3) * 4
+                || id.as_str().len() > HPKE_MAX_PSK_ID_LEN.div_ceil(3) * 4
+            {
+                return Err(ApiError::payload_too_large(
+                    "encoded HPKE PSK or PSK ID exceeds its size limit",
+                ));
+            }
             let p_bytes = p
                 .decode_base64()
                 .map_err(|_| ApiError::bad_request("invalid psk_b64"))?;
@@ -3847,7 +3950,12 @@ async fn handle_hpke_open(
         "kms:HpkeOpen",
         &alias,
         &ctx.0,
-        || {
+        || async {
+            let psk = psk_pair
+                .as_ref()
+                .map(|(key, id)| (key.as_slice(), id.as_slice()));
+            kms_core::hpke::validate_hpke_open_inputs(&env, psk)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
             preflight_key_approval(
                 &svc,
                 &headers,
@@ -3855,6 +3963,7 @@ async fn handle_hpke_open(
                 Some(env.key_version),
                 KeyOperation::HpkeOpen(env.alg_id),
             )
+            .await
         },
     )
     .await?;
@@ -4188,14 +4297,7 @@ async fn handle_rotate(
     let sample = req
         .sample_ciphertext_b64
         .as_deref()
-        .map(|encoded| {
-            let bytes = B64
-                .decode(encoded)
-                .map_err(|_| ApiError::bad_request("invalid sample_ciphertext_b64"))?;
-            KmsEnvelopeV1::decode(&bytes)
-                .map_err(|_| ApiError::bad_request("invalid rotation sample envelope"))?;
-            Ok::<_, ApiError>(bytes)
-        })
+        .map(decode_request_envelope)
         .transpose()?;
     let key_ref = req.key_ref;
     let expected = req.expected_active_version;
@@ -4393,7 +4495,7 @@ async fn handle_key_state(
     )
     .await?;
     Ok(Json(
-        serde_json::json!({ "trace_id": auth.trace_id, "key": rec }),
+        serde_json::json!({ "trace_id": auth.trace_id, "key": KeyRecordReply::from(&rec) }),
     ))
 }
 
@@ -4516,20 +4618,24 @@ async fn handle_lease_revoke_hash(
     ProtectedJson(req): ProtectedJson<RevokeHashReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let svc = state.require_unsealed()?;
-    let auth = authorize(
+    let (principal, trace_id, _) =
+        authenticate_lease(&svc, &headers, &peer, "kms:RevokeLease", "*").await?;
+    let mut hash = [0; 48];
+    let auth = authorize_after_preflight(
         &svc,
         &headers,
         &peer,
+        &principal,
+        &trace_id,
         "kms:RevokeLease",
         "*",
         &BTreeMap::new(),
+        || async {
+            hex::decode_to_slice(req.token_hash_hex.trim(), &mut hash)
+                .map_err(|_| ApiError::bad_request("token hash must encode 48 bytes in hex"))
+        },
     )
     .await?;
-    let raw = hex::decode(req.token_hash_hex.trim())
-        .map_err(|_| ApiError::bad_request("invalid hex token hash"))?;
-    let hash: [u8; 48] = raw
-        .try_into()
-        .map_err(|_| ApiError::bad_request("token hash must be 48 bytes (SHA-384)"))?;
     audit_attempt(&svc, &auth, &peer, "kms:RevokeLeaseHash", "*").await?;
     operation::effect(Effect::Unknown);
     let leases = svc.leases.clone();
@@ -4592,7 +4698,7 @@ async fn handle_backup(
                 .and_then(|lc| lc.backup_config())
                 .ok_or_else(|| ApiError::service_unavailable("backup runtime config unavailable"))?;
 
-            let Some(ref bdir) = cfg.backup_dir else {
+            if cfg.backup_dir.is_none() {
                 audit_or_fail(
                     &svc.audit,
                     AuditParams {
@@ -4613,7 +4719,7 @@ async fn handle_backup(
                 return Err(ApiError::service_unavailable(
                     "backup_dir must be configured in daemon config to permit API-triggered backups",
                 ));
-            };
+            }
 
             // PERF-02: single-flight guard prevents concurrent multi-hundred-MiB backups.
             let Ok(backup_guard) = state.backup_lock.clone().try_lock_owned() else {
@@ -4622,27 +4728,19 @@ async fn handle_backup(
                 ));
             };
 
-            let bdir_owned = bdir.clone();
-            let data_dir_check = cfg.data_dir.clone();
-            let audit_dir_check = cfg.audit_dir.clone();
+            let directory_config = cfg.clone();
             let req_out_path = req.output_path.clone();
             // PERF-12: execute all blocking canonicalize() syscalls inside spawn_blocking.
-            let safe_out_path = tokio::task::spawn_blocking(move || -> Result<PathBuf, ApiError> {
-                let canon_bdir = std::fs::canonicalize(&bdir_owned)
-                    .map_err(|e| ApiError::internal(format!("backup_dir unavailable: {e}")))?;
-                let canon_data = std::fs::canonicalize(&data_dir_check)
-                    .map_err(|e| ApiError::internal(format!("data_dir unavailable: {e}")))?;
-                let canon_audit = std::fs::canonicalize(&audit_dir_check)
-                    .map_err(|e| ApiError::internal(format!("audit_dir unavailable: {e}")))?;
-                if canon_bdir.starts_with(&canon_data)
-                    || canon_data.starts_with(&canon_bdir)
-                    || canon_bdir.starts_with(&canon_audit)
-                    || canon_audit.starts_with(&canon_bdir)
-                {
-                    return Err(ApiError::forbidden(
-                        "backup_dir must not overlap data_dir or audit_dir",
-                    ));
-                }
+            let safe_out_path = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf), ApiError> {
+                let (canon_bdir, custody) = directory_config.backup_directories()
+                    .map_err(|error| {
+                        if error.kind() == std::io::ErrorKind::InvalidInput {
+                            ApiError::forbidden(error.to_string())
+                        } else {
+                            ApiError::internal("backup or identity directory is unavailable")
+                        }
+                    })?
+                    .ok_or_else(|| ApiError::service_unavailable("backup directories are not configured"))?;
                 let path_bytes = req_out_path.as_os_str().as_encoded_bytes();
                 let is_separator = |byte: u8| std::path::is_separator(char::from(byte));
                 if path_bytes.last().copied().is_some_and(is_separator)
@@ -4671,7 +4769,7 @@ async fn handle_backup(
                 let path = canon_parent.join(file_name);
                 match std::fs::symlink_metadata(&path) {
                     Ok(_) => Err(ApiError::conflict("backup output_path already exists")),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((path, custody)),
                     Err(_) => Err(ApiError::internal(
                         "backup destination metadata unavailable",
                     )),
@@ -4679,7 +4777,7 @@ async fn handle_backup(
             })
             .await
             .map_err(|_| ApiError::internal("worker panicked"))?;
-            let out_path = match safe_out_path {
+            let (out_path, custody) = match safe_out_path {
                 Ok(p) => p,
                 Err(e) => {
                     audit_or_fail(
@@ -4717,12 +4815,12 @@ async fn handle_backup(
             } else {
                 None
             };
-            prepared = Some((cfg, out_path, signing, backup_guard));
+            prepared = Some((cfg, out_path, custody, signing, backup_guard));
             Ok(())
         },
     )
     .await?;
-    let (cfg, out_path, signing, _backup_guard) =
+    let (cfg, out_path, custody, signing, _backup_guard) =
         prepared.ok_or_else(|| ApiError::internal("backup preflight did not complete"))?;
     let store = svc.store.clone();
     let db_path = cfg.data_dir.join("state.redb");
@@ -4753,6 +4851,7 @@ async fn handle_backup(
             }
         });
         let opts = BackupOptions {
+            identity_dir: Some(&custody),
             recipient_kem: recipient.as_ref().map(|(alg, pk)| (*alg, pk.as_slice())),
             signing_key: None,
             header_signer,
@@ -4777,6 +4876,7 @@ async fn handle_backup(
                 operation::effect(Effect::Partial)
             }
             StoreError::BackupPublicationUnknown(_) => operation::effect(Effect::Unknown),
+            StoreError::BackupIdentityUnconfirmed(_) => operation::effect(Effect::NotApplied),
             StoreError::BackupCapacity { .. } => {
                 operation::effect(Effect::NotApplied);
                 return ApiError {

@@ -5,7 +5,9 @@ use kms_audit::verify_audit_dir_with_hmac_key;
 use kms_core::{AlgId, derive_mek_subkeys, generate_signing_keypair};
 use kms_os::offline::{create_private, private_dir};
 use kms_seal::{SealProvider, SealedMekFile, ShamirMetadata, ShamirSealProvider, UnsealInput};
-use kms_store::{BackupOptions, KmsStore, T_POLICIES, create_encrypted_backup_with_options};
+use kms_store::{
+    BackupOptions, InvocationLedger, KmsStore, T_POLICIES, create_encrypted_backup_with_options,
+};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
@@ -48,13 +50,16 @@ fn initialization_requires_protected_share_output() -> Result<(), Box<dyn Error>
     let data = work.join("data");
     let audit = work.join("audit");
     let shares_path = work.join("shares");
-    let init = |shares_path: &Path| {
+    let ledger = work.join("invocations.redb");
+    let init = |shares_path: &Path, ledger_path: &Path| {
         let mut cmd = cli();
         cmd.arg("init")
             .arg("--data-dir")
             .arg(&data)
             .arg("--audit-dir")
             .arg(&audit)
+            .arg("--invocation-ledger-path")
+            .arg(ledger_path)
             .arg("--shares-output-file")
             .arg(shares_path)
             .args(["--threshold", "2", "--shares", "3"]);
@@ -62,14 +67,28 @@ fn initialization_requires_protected_share_output() -> Result<(), Box<dyn Error>
     };
     let occupied = work.join("existing");
     create_private(&occupied, b"retain existing file")?;
-    assert!(!init(&occupied).output()?.status.success());
+    assert!(!init(&occupied, &ledger).output()?.status.success());
     assert_eq!(fs::read(&occupied)?, b"retain existing file");
-    assert!(!init(&data.join("shares")).output()?.status.success());
+    assert!(
+        !init(&data.join("shares"), &ledger)
+            .output()?
+            .status
+            .success()
+    );
+    assert!(
+        !init(&shares_path, &data.join("ledger"))
+            .output()?
+            .status
+            .success()
+    );
+    assert!(!init(&shares_path, &occupied).output()?.status.success());
+    assert_eq!(fs::read(&occupied)?, b"retain existing file");
     assert!(!data.join("sealed.mek").exists());
     assert!(!data.join("state.redb").exists());
     assert!(!data.join(kms_os::offline::JOURNAL).exists());
 
-    let output = ok(init(&shares_path).output()?)?;
+    let output = ok(init(&shares_path, &ledger).output()?)?;
+    kms_os::open_verified_private_file(&ledger)?;
     let shares = zeroize::Zeroizing::new(fs::read_to_string(&shares_path)?);
     kms_os::open_verified_private_file(&shares_path)?;
     assert_eq!(shares.lines().count(), 3);
@@ -124,6 +143,7 @@ actions = ["kms:Unseal"]
     let work = Scratch::new()?;
     let source = work.join("source");
     let audit = work.join("audit");
+    let ledger_path = work.join("invocations.redb");
     let pass = work.join("pass");
     let audit_key = work.join("audit-key");
     let shares_output = work.join("initial-shares");
@@ -136,6 +156,8 @@ actions = ["kms:Unseal"]
         .arg(&source)
         .arg("--audit-dir")
         .arg(&audit)
+        .arg("--invocation-ledger-path")
+        .arg(&ledger_path)
         .arg("--audit-hmac-key-file")
         .arg(&audit_key)
         .arg("--shares-output-file")
@@ -159,7 +181,7 @@ actions = ["kms:Unseal"]
     let uuid = sealed.instance_uuid;
     let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
     let db = source.join("state.redb");
-    let store = KmsStore::open(&db, derive()?)?;
+    let store = KmsStore::open(&db, &ledger_path, derive()?)?;
     store.put_str_encrypted(T_POLICIES, "policies", "fixture", POLICY)?;
     let signing = generate_signing_keypair(AlgId::MlDsa65)?;
     let pin = work.join("pin");
@@ -189,7 +211,7 @@ actions = ["kms:Unseal"]
     let audit_tip = verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?;
     let archive = work.join("recipient.rkmsbak");
     let pk = STANDARD.decode(fs::read(&public)?)?;
-    let make_archive = |path: &Path, hash: String| {
+    let make_archive = |path: &Path, hash: String, audit_hmac_enabled: bool| {
         create_encrypted_backup_with_options(
             &store,
             &db,
@@ -198,14 +220,15 @@ actions = ["kms:Unseal"]
             audit_tip.tip_seq,
             hash,
             BackupOptions {
+                identity_dir: None,
                 recipient_kem: Some((AlgId::MlKem768, &pk)),
                 signing_key: Some(&signing),
                 header_signer: None,
-                audit_hmac_enabled: true,
+                audit_hmac_enabled,
             },
         )
     };
-    let created = make_archive(&archive, audit_tip.tip_hash.clone())?;
+    let created = make_archive(&archive, audit_tip.tip_hash.clone(), true)?;
     let identity_file = work.join("backup.identity");
     create_private(&identity_file, &serde_json::to_vec(&created.identity)?)?;
     let seed_archive = work.join("seed.rkmsbak");
@@ -226,22 +249,29 @@ actions = ["kms:Unseal"]
     create_private(&seed_identity_file, &serde_json::to_vec(&seed.identity)?)?;
     let source_generation = store.approval_generation();
     let wrong_checkpoint = work.join("wrong-checkpoint.rkmsbak");
-    let wrong_checkpoint_backup = make_archive(&wrong_checkpoint, "00".repeat(48))?;
+    let wrong_checkpoint_backup = make_archive(&wrong_checkpoint, "00".repeat(48), true)?;
     let wrong_checkpoint_identity = work.join("wrong-checkpoint.identity");
     create_private(
         &wrong_checkpoint_identity,
         &serde_json::to_vec(&wrong_checkpoint_backup.identity)?,
     )?;
+    let unkeyed_archive = work.join("claims-unkeyed.rkmsbak");
+    let unkeyed = make_archive(&unkeyed_archive, audit_tip.tip_hash.clone(), false)?;
+    let unkeyed_identity = work.join("claims-unkeyed.identity");
+    create_private(&unkeyed_identity, &serde_json::to_vec(&unkeyed.identity)?)?;
     drop(store);
     let restore = |target: &Path,
                    archive: &Path,
                    identity: &Path,
                    pin: &Path,
                    recipient: &Path,
+                   audit_key: Option<&Path>,
                    force: bool|
      -> Result<Output, Box<dyn Error>> {
         let mut cmd = cli();
         cmd.arg("restore")
+            .arg("--invocation-ledger-path")
+            .arg(&ledger_path)
             .arg("--input")
             .arg(archive)
             .arg("--backup-identity-file")
@@ -250,8 +280,6 @@ actions = ["kms:Unseal"]
             .arg(target)
             .arg("--audit-dir")
             .arg(&audit)
-            .arg("--audit-hmac-key-file")
-            .arg(&audit_key)
             .arg("--verify-signing-pubkey")
             .arg(pin)
             .arg("--recipient-key-file")
@@ -261,6 +289,9 @@ actions = ["kms:Unseal"]
             .arg("--shamir-escrow-file")
             .arg(&escrow)
             .arg("--shamir-shares-stdin");
+        if let Some(key) = audit_key {
+            cmd.arg("--audit-hmac-key-file").arg(key);
+        }
         if force {
             cmd.arg("--force");
         }
@@ -281,12 +312,31 @@ actions = ["kms:Unseal"]
         Ok(output)
     };
     let target = work.join("restored");
+    // Even when the retained backup metadata claims unkeyed audit, restore still has
+    // to preserve the signing mode of the existing keyed chain before it can append.
+    let segment = audit.join("audit-00000001.ndjson");
+    let before_audit = fs::read(&segment)?;
+    let rejected = restore(
+        &target,
+        &unkeyed_archive,
+        &unkeyed_identity,
+        &pin,
+        &recipient,
+        None,
+        false,
+    )?;
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("checkpoint_mac"));
+    assert_eq!(fs::read(&segment)?, before_audit);
+    assert!(!target.join("state.redb").exists());
+    assert!(!target.join(kms_os::offline::JOURNAL).exists());
     ok(restore(
         &target,
         &archive,
         &identity_file,
         &pin,
         &recipient,
+        Some(&audit_key),
         false,
     )?)?;
     assert!(target.join("sealed.mek.original").exists());
@@ -295,7 +345,7 @@ actions = ["kms:Unseal"]
     let recovered = ShamirSealProvider::new(shamir.threshold_m, shamir.total_n)?
         .unseal_mek(&restored_seal, UnsealInput::ShamirShares(&shares))?;
     assert_eq!(recovered.as_bytes(), mek.as_bytes());
-    let first = KmsStore::open(&target.join("state.redb"), derive()?)?;
+    let first = KmsStore::open(&target.join("state.redb"), &ledger_path, derive()?)?;
     let first_generation = first.approval_generation();
     assert_ne!(first_generation, source_generation);
     drop(first);
@@ -312,9 +362,17 @@ actions = ["kms:Unseal"]
         ),
     ] {
         assert!(
-            !restore(&target, input, identity, pin, key_file, true)?
-                .status
-                .success()
+            !restore(
+                &target,
+                input,
+                identity,
+                pin,
+                key_file,
+                Some(&audit_key),
+                true
+            )?
+            .status
+            .success()
         );
         assert_eq!(fs::read(target.join("state.redb"))?, before);
         assert!(!target.join(kms_os::offline::JOURNAL).exists());
@@ -325,10 +383,11 @@ actions = ["kms:Unseal"]
         &identity_file,
         &pin,
         &recipient,
+        Some(&audit_key),
         true,
     )?)?;
     assert_ne!(
-        KmsStore::open(&target.join("state.redb"), derive()?)?.approval_generation(),
+        KmsStore::open(&target.join("state.redb"), &ledger_path, derive()?)?.approval_generation(),
         first_generation,
     );
     // Simulate losing the CLI after the correlated event was durable and before journal cleanup.
@@ -348,14 +407,24 @@ actions = ["kms:Unseal"]
         &seed_archive,
         Some((signing.alg_id, &signing.public_key)),
     )?;
-    let staged = reader.stage_verified(&op, derive()?, None)?;
+    let ledger = InvocationLedger::open(&ledger_path, uuid, &derive()?)?;
+    let staged = reader.stage_verified(&op, derive()?, None, ledger.clone())?;
     let generation = op.journal().id;
     assert_eq!(staged.approval_generation(), generation);
     drop(staged);
     // Install the independently verified escrow as the primary seal, as the CLI does.
     fs::copy(target.join("sealed.mek"), op.stage().join("sealed.mek"))?;
     op.prepare()?;
-    op.publish(|_| Ok(()))?;
+    op.publish(|target| {
+        KmsStore::verify_restored_offline(
+            &target.join("state.redb"),
+            &derive().map_err(std::io::Error::other)?,
+            generation,
+            &ledger,
+        )
+        .map(|_| ())
+        .map_err(std::io::Error::other)
+    })?;
     let event = kms_audit::AuditWriter::open_with_hmac_key(
         audit.clone(),
         uuid,
@@ -380,6 +449,7 @@ actions = ["kms:Unseal"]
         .await?;
     drop(event);
     drop(op);
+    drop(ledger);
     let share_file = work.join("shares");
     create_private(&share_file, shares.join("\n").as_bytes())?;
     let resume = |identity: Option<&Path>| {
@@ -388,6 +458,8 @@ actions = ["kms:Unseal"]
             .arg("--data-dir")
             .arg(&interrupted)
             .arg("resume")
+            .arg("--invocation-ledger-path")
+            .arg(&ledger_path)
             .arg("--audit-hmac-key-file")
             .arg(&audit_key)
             .arg("--shamir-shares-file")
@@ -410,11 +482,12 @@ actions = ["kms:Unseal"]
     assert_eq!(resumed_mek.as_bytes(), mek.as_bytes());
     let resumed_keys = || derive_mek_subkeys(&resumed_mek, uuid.as_bytes());
     let resumed_db = interrupted.join("state.redb");
+    let ledger = InvocationLedger::open(&ledger_path, uuid, &resumed_keys()?)?;
     assert_eq!(
-        KmsStore::verify_restored_offline(&resumed_db, &resumed_keys()?, generation)?,
+        KmsStore::verify_restored_offline(&resumed_db, &resumed_keys()?, generation, &ledger)?,
         uuid
     );
-    let reopened = KmsStore::open(&resumed_db, resumed_keys()?)?;
+    let reopened = KmsStore::open_with_ledger(&resumed_db, resumed_keys()?, ledger)?;
     assert_eq!(
         reopened
             .get_str_encrypted(T_POLICIES, "policies", "fixture")?
@@ -434,6 +507,8 @@ actions = ["kms:Unseal"]
         let restore_seed = |target: &Path| {
             let mut cmd = cli();
             cmd.arg("restore")
+                .arg("--invocation-ledger-path")
+                .arg(&ledger_path)
                 .arg("--input")
                 .arg(&seed_archive)
                 .arg("--backup-identity-file")
@@ -466,6 +541,7 @@ actions = ["kms:Unseal"]
         let direct_mek = tpm_provider.unseal_mek(&direct_seal, UnsealInput::Hardware)?;
         let store = KmsStore::open(
             &direct.join("state.redb"),
+            &ledger_path,
             derive_mek_subkeys(&direct_mek, uuid.as_bytes())?,
         )?;
         assert_ne!(store.approval_generation(), source_generation);
@@ -481,12 +557,61 @@ actions = ["kms:Unseal"]
             verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?.total_records,
             5
         );
-        verify_tpm_daemon_start(&work, &direct, &audit, &audit_key, uuid, tcti).await?;
+        verify_tpm_daemon_start(&work, &direct, &ledger_path, &audit, &audit_key, uuid, tcti)
+            .await?;
         let ready = verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?;
         assert_eq!(
             ready.total_records, 7,
             "startup must durably record intent and result"
         );
+
+        let rekey = |share_path: &Path| {
+            let mut cmd = cli();
+            cmd.args(["tpm", "rekey-tpm", "--tcti", tcti])
+                .arg("--data-dir")
+                .arg(&direct)
+                .arg("--shamir-shares-file")
+                .arg(share_path);
+            cmd
+        };
+        let escrow_provider = ShamirSealProvider::new(shamir.threshold_m, shamir.total_n)?;
+        let foreign_instance = work.join("foreign-instance");
+        private_dir(&foreign_instance)?;
+        let foreign_uuid = Uuid::new_v4();
+        let foreign_mek = kms_core::random_locked::<32>(true)?;
+        drop(KmsStore::create(
+            &foreign_instance.join("state.redb"),
+            &work.join("foreign.invocations.redb"),
+            foreign_uuid,
+            derive_mek_subkeys(&foreign_mek, foreign_uuid.as_bytes())?,
+            "pq-hybrid",
+        )?);
+        let original_tpm_seal = fs::read(direct.join("sealed.mek"))?;
+        let direct_escrow = direct.join("sealed.mek.shamir-escrow");
+        for (name, candidate_uuid, expected) in [
+            ("foreign", foreign_uuid, "escrow instance mismatch"),
+            ("same-uuid", uuid, "MEK commitment mismatch"),
+        ] {
+            let (candidate, candidate_shares) =
+                escrow_provider.seal_and_split(candidate_uuid, &foreign_mek)?;
+            create_private(&direct_escrow, &serde_json::to_vec(&candidate)?)?;
+            let proof = work.join(name);
+            let mut share_lines = zeroize::Zeroizing::new(String::new());
+            for share in &candidate_shares {
+                share_lines.push_str(share);
+                share_lines.push('\n');
+            }
+            create_private(&proof, share_lines.as_bytes())?;
+            let rejected = rekey(&proof).output()?;
+            assert!(!rejected.status.success(), "mismatched escrow was accepted");
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains(expected));
+            let retained = fs::read(direct.join("sealed.mek"))?;
+            assert_eq!(retained, original_tpm_seal);
+            let retained: SealedMekFile = serde_json::from_slice(&retained)?;
+            let retained_mek = tpm_provider.unseal_mek(&retained, UnsealInput::Hardware)?;
+            assert_eq!(retained_mek.as_bytes(), mek.as_bytes());
+            fs::remove_file(&direct_escrow)?;
+        }
 
         let digest = "ab".repeat(32);
         ok(Command::new("tpm2_pcrextend")
@@ -510,7 +635,6 @@ actions = ["kms:Unseal"]
                 .arg(share_path);
             cmd
         };
-        let escrow_provider = ShamirSealProvider::new(shamir.threshold_m, shamir.total_n)?;
         let (foreign_seal, foreign_shares) = escrow_provider
             .seal_and_split(Uuid::new_v4(), &kms_core::random_locked::<32>(true)?)?;
         let wrong_escrow = work.join("wrong-escrow");
@@ -542,6 +666,7 @@ actions = ["kms:Unseal"]
             escrow_provider.unseal_mek(&restored, UnsealInput::ShamirShares(&shares))?;
         let recovered = KmsStore::open(
             &direct.join("state.redb"),
+            &ledger_path,
             derive_mek_subkeys(&restored_mek, uuid.as_bytes())?,
         )?;
         assert_eq!(
@@ -555,6 +680,30 @@ actions = ["kms:Unseal"]
             verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?.total_records,
             8
         );
+        drop(recovered);
+
+        let shamir_primary = fs::read(direct.join("sealed.mek"))?;
+        assert!(!direct_escrow.exists());
+        ok(rekey(&share_file).output()?)?;
+        assert_eq!(fs::read(&direct_escrow)?, shamir_primary);
+        let rekeyed: SealedMekFile = serde_json::from_slice(&fs::read(direct.join("sealed.mek"))?)?;
+        let rekeyed_mek = tpm_provider.unseal_mek(&rekeyed, UnsealInput::Hardware)?;
+        assert_eq!(rekeyed_mek.as_bytes(), mek.as_bytes());
+        let reopened = Scratch::new()?;
+        verify_tpm_daemon_start(
+            &reopened,
+            &direct,
+            &ledger_path,
+            &audit,
+            &audit_key,
+            uuid,
+            tcti,
+        )
+        .await?;
+        assert_eq!(
+            verify_audit_dir_with_hmac_key(&audit, uuid, None, &key)?.total_records,
+            10
+        );
     }
     Ok(())
 }
@@ -563,6 +712,7 @@ actions = ["kms:Unseal"]
 async fn verify_tpm_daemon_start(
     work: &Scratch,
     data: &Path,
+    ledger: &Path,
     audit: &Path,
     audit_key: &Path,
     uuid: Uuid,
@@ -581,9 +731,9 @@ async fn verify_tpm_daemon_start(
     create_private(
         &config,
         format!(
-            "data_dir = {:?}\naudit_dir = {:?}\naudit_hmac_key_file = {:?}\nsocket_path = {:?}\n\
+            "data_dir = {:?}\ninvocation_ledger_path = {:?}\naudit_dir = {:?}\naudit_hmac_key_file = {:?}\nsocket_path = {:?}\n\
              unseal_mode = \"tpm2\"\ntpm_tcti = {tcti:?}\nallow_root_cli = true\n",
-            data, audit, audit_key, socket,
+            data, ledger, audit, audit_key, socket,
         )
         .as_bytes(),
     )?;

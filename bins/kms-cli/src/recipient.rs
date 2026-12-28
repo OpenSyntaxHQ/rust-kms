@@ -16,6 +16,34 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX_FILE: u64 = 128 * 1024;
 const VERSION: u32 = 1;
 
+/// Input from an offline custodian using the public application algorithm vocabulary.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ImportedRecipient {
+    alg_id: String,
+    #[serde(with = "kms_core::serde_zeroizing")]
+    pq_secret: Zeroizing<Vec<u8>>,
+    pq_public: Vec<u8>,
+    #[serde(with = "kms_core::serde_zeroizing::opt")]
+    classical_raw_secret: Option<Zeroizing<Vec<u8>>>,
+    classical_public: Option<Vec<u8>>,
+}
+
+pub(super) fn import(input: &[u8]) -> Result<StoredKemSecret> {
+    let material: ImportedRecipient =
+        serde_json::from_slice(input).map_err(|_| "invalid recipient key")?;
+    let alg_id = AlgId::parse_name(&material.alg_id)
+        .filter(|algorithm| algorithm.is_kem())
+        .ok_or("unknown recipient KEM")?;
+    Ok(StoredKemSecret {
+        alg_id,
+        pq_secret: material.pq_secret,
+        pq_public: material.pq_public,
+        classical_raw_secret: material.classical_raw_secret,
+        classical_public: material.classical_public,
+    })
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RecipientFile {
@@ -128,4 +156,35 @@ pub(super) fn load(
     }
     check_kem_consistency(&secret)?;
     Ok(secret)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_algorithm_contract_recipient_import_rejects_obsolete_names() -> Result<()> {
+        let fixture = |name: &str| {
+            serde_json::json!({
+                "alg_id": name,
+                "pq_secret": "",
+                "pq_public": [],
+                "classical_raw_secret": null,
+                "classical_public": null,
+            })
+        };
+        let alg = AlgId::HybridX25519MlKem768;
+        let canonical = serde_json::to_vec(&fixture(alg.as_str()))?;
+        assert_eq!(import(&canonical)?.alg_id, alg);
+        for obsolete in [
+            "HybridX25519MlKem768",
+            "X25519MLKEM768",
+            "X-WING",
+            "AES-256-GCM",
+        ] {
+            let bytes = serde_json::to_vec(&fixture(obsolete))?;
+            assert!(import(&bytes).is_err());
+        }
+        Ok(())
+    }
 }

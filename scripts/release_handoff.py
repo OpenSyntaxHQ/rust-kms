@@ -178,6 +178,8 @@ def smoke(repo, stage, profile, locked):
         root = Path(tmp).resolve()
         data = root / "data"
         data.mkdir(mode=0o700)
+        custody = root / "custody"
+        custody.mkdir(mode=0o700)
         config = root / "config.toml"
         server_identity = []
         if linux:
@@ -192,6 +194,7 @@ def smoke(repo, stage, profile, locked):
             server_identity = ["--windows-server-sid", sid]
         fixture_paths = {
             "data_dir": str(data),
+            "invocation_ledger_path": str(custody / "invocations.redb"),
             "audit_dir": str(root / "audit"),
             "socket_path": endpoint,
         }
@@ -209,7 +212,7 @@ def smoke(repo, stage, profile, locked):
         if linux:
             config.chmod(0o600)
         else:
-            for path in (config, data):
+            for path in (config, data, custody):
                 subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(F)"],
                                check=True, timeout=10, stdout=subprocess.DEVNULL)
                 subprocess.run(["icacls", str(path), "/setowner", f"*{sid}"],

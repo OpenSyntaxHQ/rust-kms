@@ -128,7 +128,7 @@ pub enum KeyOperation {
     Decrypt(AlgId),
     Verify,
     Encapsulate,
-    Decapsulate,
+    Decapsulate(usize),
     HpkeOpen(AlgId),
     GenerateMac,
     VerifyMac,
@@ -473,7 +473,7 @@ impl KeyManager {
         alg_id: AlgId,
         op: CryptoOpKind,
     ) -> Result<Option<&'static str>, KeyError> {
-        match evaluate_algorithm(self.pqc_preset(), alg_id.as_str(), op) {
+        match evaluate_algorithm(self.pqc_preset(), alg_id, op) {
             AlgCheck::Allow => Ok(None),
             AlgCheck::AllowWithWarning(w) => Ok(Some(w)),
             AlgCheck::Deny(msg) => Err(KeyError::PqcDenied(msg)),
@@ -496,7 +496,7 @@ impl KeyManager {
             }
             KeyOperation::Verify => (alg.is_signature(), false, "verify"),
             KeyOperation::Encapsulate => (alg.is_kem(), true, "encapsulate"),
-            KeyOperation::Decapsulate => (alg.is_kem(), false, "decapsulate"),
+            KeyOperation::Decapsulate(_) => (alg.is_kem(), false, "decapsulate"),
             KeyOperation::HpkeOpen(expected) => {
                 (alg.is_kem() && alg == expected, false, "hpke_open")
             }
@@ -508,6 +508,9 @@ impl KeyManager {
             return Err(KeyError::UsageMismatch(format!(
                 "key algorithm cannot {op}"
             )));
+        }
+        if let KeyOperation::Decapsulate(length) = operation {
+            kms_core::kem::validate_kem_ciphertext_len(alg, length)?;
         }
         let version = version.unwrap_or(record.active_version);
         let state = Self::version_state(&record, version)?;
@@ -674,6 +677,7 @@ impl KeyManager {
 
     /// Generates private material and, for asymmetric keys, the authenticated public row.
     fn generate_version_record(
+        store: &KmsStore,
         alg_id: AlgId,
         key_uuid: Uuid,
         version: u32,
@@ -698,6 +702,7 @@ impl KeyManager {
             AlgId::Aes256Gcm => {
                 let mut raw = Zeroizing::new([0u8; 32]);
                 fill_random(raw.as_mut())?;
+                store.consume_aes_gcm_invocation(raw.as_slice())?;
                 let env = seal_direct_envelope(
                     &raw,
                     key_uuid,
@@ -714,6 +719,7 @@ impl KeyManager {
             AlgId::Aes128GcmLegacy => {
                 let mut raw = Zeroizing::new([0u8; 16]);
                 fill_random(raw.as_mut())?;
+                store.consume_aes_gcm_invocation(raw.as_slice())?;
                 let env = seal_aes128_legacy_envelope(
                     &raw,
                     key_uuid,
@@ -966,7 +972,7 @@ impl KeyManager {
         }
 
         let uuid = Uuid::new_v4();
-        let (ver_rec, public_key) = Self::generate_version_record(alg_id, uuid, 1)?;
+        let (ver_rec, public_key) = Self::generate_version_record(&self.store, alg_id, uuid, 1)?;
         Self::verify_version_material(&ver_rec, alg_id, uuid, 1, public_key.as_deref())?;
 
         let now = kms_os::unix_now_secs();
@@ -1354,7 +1360,7 @@ impl KeyManager {
             .checked_add(1)
             .ok_or_else(|| KeyError::RotationVerifyFailed("key version overflow".into()))?;
         let (new_ver_rec, public_key) =
-            Self::generate_version_record(rec.alg_id, rec.key_uuid, new_ver)?;
+            Self::generate_version_record(&self.store, rec.alg_id, rec.key_uuid, new_ver)?;
         Self::verify_version_material(
             &new_ver_rec,
             rec.alg_id,
@@ -1822,10 +1828,12 @@ impl KeyManager {
         let env = match vr.material {
             KeyMaterialPayload::Symmetric(r) if rec.alg_id == AlgId::Aes256Gcm => {
                 let key = checked_key_32(r.as_slice())?;
+                self.store.consume_aes_gcm_invocation(key.as_slice())?;
                 seal_direct_envelope(&key, rec.key_uuid, rec.active_version, plaintext, ctx)?
             }
             KeyMaterialPayload::Symmetric(r) if rec.alg_id == AlgId::Aes128GcmLegacy => {
                 let key = checked_key_16(r.as_slice())?;
+                self.store.consume_aes_gcm_invocation(key.as_slice())?;
                 seal_aes128_legacy_envelope(&key, rec.key_uuid, rec.active_version, plaintext, ctx)?
             }
             _ => {
@@ -2293,13 +2301,15 @@ mod tests {
     #[test]
     fn key_version_encoding_preserves_bytes_and_bounds_output()
     -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
         for algorithm in [
             AlgId::Aes256Gcm,
             AlgId::HmacSha512,
             AlgId::MlKem1024P384,
             AlgId::MlDsa87,
         ] {
-            let (record, _) = KeyManager::generate_version_record(algorithm, Uuid::new_v4(), 1)?;
+            let (record, _) =
+                KeyManager::generate_version_record(&store, algorithm, Uuid::new_v4(), 1)?;
             let expected = Zeroizing::new(serde_json::to_vec(&record)?);
             assert!(record.encode()?.as_ref() == expected.as_slice());
         }
@@ -2315,6 +2325,8 @@ mod tests {
             return Err("serialization accepted an oversized key version".into());
         };
         assert_eq!(error.io_error_kind(), Some(std::io::ErrorKind::InvalidData));
+        drop(store);
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 
@@ -2327,11 +2339,49 @@ mod tests {
         let uuid = Uuid::new_v4();
         let store = Arc::new(KmsStore::create(
             &path,
+            &path.with_extension("invocations.redb"),
             uuid,
             derive_mek_subkeys(&mek, uuid.as_bytes())?,
             "pq-hybrid",
         )?);
         Ok((dir, store))
+    }
+
+    #[test]
+    fn managed_aes_canaries_and_seals_share_one_invocation_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        store.set_managed_aes_gcm_limit_for_test(2);
+        let keys = KeyManager::new(store.clone(), PqcPreset::AuditWarn);
+        let context = EncryptionContext::new();
+        for (alias, alg) in [
+            ("prod/ledger/aes256", AlgId::Aes256Gcm),
+            ("prod/ledger/aes128", AlgId::Aes128GcmLegacy),
+        ] {
+            keys.create_key(alias, alg, KeyUsage::EncryptDecrypt)?;
+            let (envelope, _) =
+                keys.encrypt(alias, b"covered by the limit", &context, "svc:fixture")?;
+            assert!(matches!(
+                keys.encrypt(alias, b"refused", &context, "svc:fixture"),
+                Err(KeyError::Store(StoreError::AesGcmInvocationLimit))
+            ));
+            assert_eq!(
+                keys.decrypt(&envelope, &context, "svc:fixture")?
+                    .0
+                    .as_slice(),
+                b"covered by the limit"
+            );
+            assert_eq!(keys.rotate_key_verified(alias, 1)?.2, 2);
+            keys.encrypt(alias, b"new key budget", &context, "svc:fixture")?;
+            assert!(matches!(
+                keys.encrypt(alias, b"refused again", &context, "svc:fixture"),
+                Err(KeyError::Store(StoreError::AesGcmInvocationLimit))
+            ));
+        }
+        drop(keys);
+        drop(store);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
     }
 
     #[test]
@@ -2451,7 +2501,13 @@ mod tests {
         let uuid = Uuid::new_v4();
         let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
         let db_path = path.join("state.redb");
-        let store = Arc::new(KmsStore::create(&db_path, uuid, derive()?, "pq-hybrid")?);
+        let store = Arc::new(KmsStore::create(
+            &db_path,
+            &db_path.with_extension("invocations.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?);
         let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
         let rec = mgr.create_key(
             "prod/payments/window-key",
@@ -2536,12 +2592,16 @@ mod tests {
             "00".repeat(48),
             kms_store::BackupOptions::default(),
         )?;
+        let ledger_path = db_path.with_extension("invocations.redb");
+        drop(mgr);
+        drop(store);
         let (_, restored) = kms_store::restore_encrypted_backup_verified(
             &archive,
             derive()?,
             &target,
             None,
             &created.identity,
+            &ledger_path,
         )?;
         let restored = KeyManager::new(Arc::new(restored), PqcPreset::PqHybrid);
         assert!(restored.purge_expired_deletions()?.is_empty());
@@ -2564,6 +2624,8 @@ mod tests {
         ));
         drop(restored);
 
+        let store = Arc::new(KmsStore::open(&db_path, &ledger_path, derive()?)?);
+        let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
         let receipts = mgr.purge_expired_deletions()?;
         assert_eq!(receipts.len(), 1);
         assert_eq!(
@@ -2583,16 +2645,21 @@ mod tests {
             "00".repeat(48),
             kms_store::BackupOptions::default(),
         )?;
+        drop(mgr);
+        drop(store);
         let (_, restored) = kms_store::restore_encrypted_backup_verified(
             &archive_with_receipt,
             derive()?,
             &target_with_receipt,
             None,
             &created.identity,
+            &ledger_path,
         )?;
         let restored = KeyManager::new(Arc::new(restored), PqcPreset::PqHybrid);
         assert_eq!(restored.pending_purge_receipts()?, receipts);
         drop(restored);
+        let store = Arc::new(KmsStore::open(&db_path, &ledger_path, derive()?)?);
+        let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
         let after = mgr.get_key_by_uuid(rec.key_uuid)?;
         assert_eq!(after.versions[0].state, KeyVersionState::Destroyed);
         assert!(after.versions[0].deletion_deadline_unix.is_none());
@@ -2606,7 +2673,11 @@ mod tests {
         let keys = Arc::try_unwrap(store)
             .map_err(|_| "store still shared")?
             .into_subkeys();
-        let mut reopened = KmsStore::open(&path.join("state.redb"), keys)?;
+        let mut reopened = KmsStore::open(
+            &path.join("state.redb"),
+            &path.join("state.redb").with_extension("invocations.redb"),
+            keys,
+        )?;
         assert!(reopened.check_integrity()?);
         let mgr = KeyManager::new(Arc::new(reopened), PqcPreset::PqHybrid);
         assert_eq!(
@@ -2890,7 +2961,11 @@ mod tests {
         let keys = Arc::try_unwrap(store)
             .map_err(|_| "store still shared")?
             .into_subkeys();
-        let mut reopened = KmsStore::open(&path.join("state.redb"), keys)?;
+        let mut reopened = KmsStore::open(
+            &path.join("state.redb"),
+            &path.join("state.redb").with_extension("invocations.redb"),
+            keys,
+        )?;
         assert!(reopened.check_integrity()?);
         let mgr = KeyManager::new(Arc::new(reopened), PqcPreset::PqHybrid);
         for key_ref in [alias, key.key_uuid.to_string().as_str()] {
@@ -2980,7 +3055,11 @@ mod tests {
         let mek = kms_os::LockedBuf::from_slice_secret_mem(&[21; 32])?;
         let subkeys = || derive_mek_subkeys(&mek, instance.as_bytes());
         if let Some(path) = std::env::var_os(CHILD_DB) {
-            let store = Arc::new(KmsStore::open(std::path::Path::new(&path), subkeys()?)?);
+            let store = Arc::new(KmsStore::open(
+                std::path::Path::new(&path),
+                &std::path::Path::new(&path).with_extension("invocations.redb"),
+                subkeys()?,
+            )?);
             let manager = KeyManager::new(store, PqcPreset::PqHybrid);
             manager.encrypt(ALIAS, b"fixture", &EncryptionContext::new(), "svc:child")?;
             std::process::exit(0);
@@ -2989,7 +3068,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kms-usage-exit-{}", Uuid::new_v4()));
         kms_os::offline::private_dir(&dir)?;
         let path = dir.join("state.redb");
-        let store = Arc::new(KmsStore::create(&path, instance, subkeys()?, "pq-hybrid")?);
+        let store = Arc::new(KmsStore::create(
+            &path,
+            &path.with_extension("invocations.redb"),
+            instance,
+            subkeys()?,
+            "pq-hybrid",
+        )?);
         let manager = KeyManager::new(store, PqcPreset::PqHybrid);
         manager.create_key(ALIAS, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
         drop(manager);
@@ -3002,7 +3087,11 @@ mod tests {
             "usage child failed: {:?}",
             output.status
         );
-        let store = Arc::new(KmsStore::open(&path, subkeys()?)?);
+        let store = Arc::new(KmsStore::open(
+            &path,
+            &path.with_extension("invocations.redb"),
+            subkeys()?,
+        )?);
         let manager = KeyManager::new(store, PqcPreset::PqHybrid);
         let usage = manager.get_usage(ALIAS)?;
         assert_eq!(usage.len(), 1);
@@ -3050,7 +3139,11 @@ mod tests {
         let keys = Arc::try_unwrap(mgr.store)
             .map_err(|_| "store still shared")?
             .into_subkeys();
-        let store = KmsStore::open(&path.join("state.redb"), keys)?;
+        let store = KmsStore::open(
+            &path.join("state.redb"),
+            &path.join("state.redb").with_extension("invocations.redb"),
+            keys,
+        )?;
         let mgr = KeyManager::new(Arc::new(store), PqcPreset::PqHybrid);
         let entries = mgr.get_usage(alias)?;
         assert_eq!(entries.len(), 1);
@@ -3087,7 +3180,11 @@ mod tests {
             .map_err(|_| "store still shared")?
             .into_subkeys();
         let mgr = KeyManager::new(
-            Arc::new(KmsStore::open(&path.join("state.redb"), subkeys)?),
+            Arc::new(KmsStore::open(
+                &path.join("state.redb"),
+                &path.join("state.redb").with_extension("invocations.redb"),
+                subkeys,
+            )?),
             PqcPreset::PqHybrid,
         );
         for key in [source, destination] {
@@ -3151,7 +3248,11 @@ mod tests {
         let keys = Arc::try_unwrap(mgr.store)
             .map_err(|_| "store still shared")?
             .into_subkeys();
-        let store = KmsStore::open(&path.join("state.redb"), keys)?;
+        let store = KmsStore::open(
+            &path.join("state.redb"),
+            &path.join("state.redb").with_extension("invocations.redb"),
+            keys,
+        )?;
         let mgr = KeyManager::new(Arc::new(store), PqcPreset::PqHybrid);
         let entries = mgr.get_usage(alias)?;
         assert_eq!(entries.len(), 1);

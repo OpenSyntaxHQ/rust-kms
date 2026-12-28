@@ -1,6 +1,6 @@
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use kms_core::{Aes256GcmKey, CoreError, DerivedSubkeys, HmacSha384Key, fill_random, sha384};
 use redb::{
@@ -12,22 +12,23 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::aead::{open_record_with_key, seal_record_with_key};
+use crate::invocation::{InvocationLedger, LedgerWatermark};
 use crate::recovery_evidence::{
     AcceptedEvidence, BackupHealth, BackupIdentity, BackupStatus, RecoveryEvidence,
     RecoveryVerifier,
 };
 use crate::schema::{
     META_BACKUP_STATUS, META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID,
-    META_POLICIES_MANAGED, META_PQC_PRESET, META_RECORD_EPOCH, META_SCHEMA_VERSION,
-    META_SECURITY_HISTORY, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS,
-    T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_PUBLIC_KEYS, T_PURGE_OUTBOX, T_USAGE_INDEX,
-    T_USED_NONCES,
+    META_LEDGER_WATERMARK, META_POLICIES_MANAGED, META_PQC_PRESET, META_RECORD_EPOCH,
+    META_SCHEMA_VERSION, META_SECURITY_HISTORY, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES,
+    T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_PUBLIC_KEYS,
+    T_PURGE_OUTBOX, T_USAGE_INDEX, T_USED_NONCES,
 };
 
 const CANARY_KEY_NAME: &[u8] = b"__meta_canary__";
 const META_MAC_DOMAIN_V2: &[u8] = b"rust-kms-meta-v2\0";
 const ROW_MAC_DOMAIN_V1: &[u8] = b"rust-kms-row-v1\0";
-const STATE_ROOT_DOMAIN_V2: &[u8] = b"rust-kms-state-root-v2\0";
+const STATE_ROOT_DOMAIN_V3: &[u8] = b"rust-kms-state-root-v3\0";
 
 #[derive(Clone, Copy)]
 struct SecurityHistory {
@@ -62,6 +63,7 @@ impl SecurityHistory {
 
 struct RootInputs {
     epoch: u64,
+    ledger_watermark: LedgerWatermark,
     preset: Vec<u8>,
     managed: bool,
     history: SecurityHistory,
@@ -79,6 +81,7 @@ fn read_root_inputs(
                 .try_into()
                 .map_err(|_| StoreError::StateRootMismatch)?,
         ),
+        ledger_watermark: LedgerWatermark::decode(&required(META_LEDGER_WATERMARK)?)?,
         preset: required(META_PQC_PRESET)?,
         managed: required(META_POLICIES_MANAGED)? == b"1",
         history: SecurityHistory::decode(&required(META_SECURITY_HISTORY)?)?,
@@ -114,6 +117,9 @@ pub enum StoreError {
 
     #[error("backup was not published and the backup status is pending")]
     BackupPending(#[source] Box<StoreError>),
+
+    #[error("backup identity custody was not acknowledged and the archive was not published")]
+    BackupIdentityUnconfirmed(#[source] Box<StoreError>),
 
     #[error("backup database image exceeds {limit_bytes} bytes")]
     BackupCapacity { limit_bytes: u64 },
@@ -160,6 +166,24 @@ pub enum StoreError {
     #[error("database already exists at `{0}`")]
     AlreadyExists(String),
 
+    #[error("AES-GCM invocation limit reached for this key")]
+    AesGcmInvocationLimit,
+
+    #[error("invocation ledger is unavailable")]
+    InvocationLedgerUnavailable(#[source] Box<StoreError>),
+
+    #[error("invocation ledger does not match the authenticated instance or image")]
+    InvocationLedgerMismatch,
+
+    #[error("invocation ledger predates the authenticated image watermark")]
+    InvocationLedgerTooOld,
+
+    #[error("invocation ledger reservation outcome unknown, close and verify it before retrying")]
+    InvocationLedgerUncertain,
+
+    #[error("store record epoch exhausted")]
+    RecordEpochExhausted,
+
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -170,6 +194,7 @@ pub enum StoreError {
 /// Plaintext key material never enters `redb` CoW pages or the OS page cache.
 pub struct KmsStore {
     db: Database,
+    ledger: Arc<InvocationLedger>,
     instance_uuid: Uuid,
     subkeys: DerivedSubkeys,
     aead_key: Aes256GcmKey,
@@ -177,6 +202,8 @@ pub struct KmsStore {
     epoch: AtomicU64,
     history: SecurityHistory,
     needs_reopen: AtomicBool,
+    #[cfg(feature = "test-fault-injection")]
+    managed_invocation_limit: AtomicU64,
     #[cfg(any(test, feature = "test-fault-injection"))]
     lose_commit_ack: AtomicBool,
     #[cfg(test)]
@@ -266,15 +293,17 @@ fn compute_final_state_root(
 ) -> [u8; 48] {
     let pqc_preset = &inputs.preset;
     let plen = u32::try_from(pqc_preset.len()).unwrap_or(u32::MAX);
-    let mut buf =
-        Vec::with_capacity(STATE_ROOT_DOMAIN_V2.len() + 48 + 8 + 4 + pqc_preset.len() + 1 + 24);
-    buf.extend_from_slice(STATE_ROOT_DOMAIN_V2);
+    let mut buf = Vec::with_capacity(
+        STATE_ROOT_DOMAIN_V3.len() + 48 + 8 + 4 + pqc_preset.len() + 1 + 24 + 24,
+    );
+    buf.extend_from_slice(STATE_ROOT_DOMAIN_V3);
     buf.extend_from_slice(tables_xor);
     buf.extend_from_slice(&inputs.epoch.to_be_bytes());
     buf.extend_from_slice(&plen.to_be_bytes());
     buf.extend_from_slice(pqc_preset);
     buf.push(u8::from(inputs.managed));
     buf.extend_from_slice(&inputs.history.encode());
+    buf.extend_from_slice(&inputs.ledger_watermark.encode());
     mac.sign(&buf)
 }
 
@@ -398,35 +427,41 @@ fn verify_schema(raw: &[u8]) -> Result<(), StoreError> {
     Ok(())
 }
 
-fn verify_schema_in(
+fn read_preflight_binding(
     db: &impl ReadableDatabase,
     meta_mac: &HmacSha384Key,
-) -> Result<(), StoreError> {
+) -> Result<(Uuid, LedgerWatermark), StoreError> {
     let txn = db.begin_read()?;
     let meta = txn.open_table(T_META)?;
-    let raw = meta
-        .get(META_SCHEMA_VERSION)?
-        .ok_or_else(|| StoreError::MetaMacMismatch("missing schema_version".into()))?;
-    verify_schema(&meta_mac_verify(
-        meta_mac,
-        META_SCHEMA_VERSION,
-        raw.value(),
-    )?)
+    let required = |name: &str| {
+        let raw = meta
+            .get(name)?
+            .ok_or_else(|| StoreError::MetaMacMismatch(format!("missing {name}")))?;
+        meta_mac_verify(meta_mac, name, raw.value())
+    };
+    verify_schema(&required(META_SCHEMA_VERSION)?)?;
+    let id = Uuid::from_slice(&required(META_INSTANCE_UUID)?)
+        .map_err(|_| StoreError::MetaMacMismatch("invalid instance_uuid length".into()))?;
+    let floor = LedgerWatermark::decode(&required(META_LEDGER_WATERMARK)?)?;
+    Ok((id, floor))
 }
 
-fn preflight_schema(path: &Path, meta_mac: &HmacSha384Key) -> Result<(), StoreError> {
+fn preflight_binding(
+    path: &Path,
+    meta_mac: &HmacSha384Key,
+) -> Result<(Uuid, LedgerWatermark), StoreError> {
     match Database::builder()
         .set_check_integrity_on_open(true)
         .open_read_only(path)
     {
         Ok(db) => {
-            verify_schema_in(&db, meta_mac)?;
+            let binding = read_preflight_binding(&db, meta_mac)?;
             db.close()?;
-            Ok(())
+            Ok(binding)
         }
         Err(redb::DatabaseError::RepairAborted) => {
             // After an interrupted writer, redb may have to repair before it can read metadata.
-            // Repair a private copy first so an obsolete schema is rejected byte-for-byte intact.
+            // Repair a private copy first so rejected images remain byte-for-byte intact.
             struct Probe(std::path::PathBuf);
             impl Drop for Probe {
                 fn drop(&mut self) {
@@ -439,7 +474,7 @@ fn preflight_schema(path: &Path, meta_mac: &HmacSha384Key) -> Result<(), StoreEr
             let image = probe.0.join("state.redb");
             std::fs::copy(path, &image)?;
             let db = Database::open(&image)?;
-            verify_schema_in(&db, meta_mac)
+            read_preflight_binding(&db, meta_mac)
         }
         Err(error) => Err(error.into()),
     }
@@ -499,6 +534,7 @@ fn renew_security_history(
     mac: &HmacSha384Key,
     inputs: &mut RootInputs,
     generation: Uuid,
+    watermark: LedgerWatermark,
 ) -> Result<[u8; 48], StoreError> {
     txn.open_table(T_LEASES)?.retain(|_, _| false)?;
     txn.open_table(T_USED_NONCES)?.retain(|_, _| false)?;
@@ -507,12 +543,15 @@ fn renew_security_history(
         usage_since_unix: kms_os::unix_now_secs().max(1),
     };
     inputs.history = history;
+    inputs.ledger_watermark = watermark;
     txn.open_table(T_META)?.remove(META_BACKUP_STATUS)?;
     let tables_xor = scan_tables_xor!(mac, txn);
     let root = compute_final_state_root(mac, &tables_xor, inputs);
     let mut meta = txn.open_table(T_META)?;
     let entry = meta_mac_encode(mac, META_SECURITY_HISTORY, &history.encode());
     meta.insert(META_SECURITY_HISTORY, entry.as_slice())?;
+    let entry = meta_mac_encode(mac, META_LEDGER_WATERMARK, &watermark.encode());
+    meta.insert(META_LEDGER_WATERMARK, entry.as_slice())?;
     let entry = meta_mac_encode(mac, META_STATE_ROOT, &root);
     meta.insert(META_STATE_ROOT, entry.as_slice())?;
     Ok(tables_xor)
@@ -524,6 +563,7 @@ impl KmsStore {
     /// Refuses to overwrite an existing file or symlink and restricts file mode to `0600` on Unix.
     pub fn create(
         path: &Path,
+        ledger_path: &Path,
         instance_uuid: Uuid,
         subkeys: DerivedSubkeys,
         initial_pqc_preset: &str,
@@ -534,26 +574,29 @@ impl KmsStore {
             kms_os::verify_private_directory(parent)
                 .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
         }
-        if std::fs::symlink_metadata(path).is_ok() {
-            return Err(StoreError::AlreadyExists(path.display().to_string()));
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true).mode(0o600);
-            let _f = kms_os::open_file_nofollow(path, &mut opts)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        }
-        let db = match Database::create(path) {
-            Ok(db) => db,
-            Err(e) => {
+        let file = match kms_os::offline::create_private_file(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(StoreError::AlreadyExists(path.display().to_string()));
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let ledger = match InvocationLedger::create(ledger_path, instance_uuid, &subkeys) {
+            Ok(ledger) => ledger,
+            Err(error) => {
+                drop(file);
                 let _ = std::fs::remove_file(path);
-                return Err(e.into());
+                return Err(error);
             }
         };
-        kms_os::set_private_path_permissions(path, 0o600)
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        let db =
+            match Database::builder().create_with_backend(redb::backends::FileBackend::new(file)) {
+                Ok(db) => db,
+                Err(e) => {
+                    let _ = std::fs::remove_file(path);
+                    return Err(e.into());
+                }
+            };
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
         let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
         let history = SecurityHistory {
@@ -601,6 +644,9 @@ impl KmsStore {
             let mut canary = Zeroizing::new([0u8; 32]);
             fill_random(canary.as_mut())?;
             let canary_digest = sha384(canary.as_slice());
+            ledger.consume(subkeys.store_aead_key.as_bytes())?;
+            let ledger_watermark = ledger.watermark()?;
+            put_m(&mut meta, META_LEDGER_WATERMARK, &ledger_watermark.encode())?;
             let canary_blob = seal_record_with_key(
                 &aead_key,
                 instance_uuid.as_bytes(),
@@ -617,6 +663,7 @@ impl KmsStore {
                 &[0u8; 48],
                 &RootInputs {
                     epoch: 1,
+                    ledger_watermark,
                     preset: initial_pqc_preset.as_bytes().to_vec(),
                     managed: false,
                     history,
@@ -625,12 +672,19 @@ impl KmsStore {
             put_m(&mut meta, META_STATE_ROOT, &root)?;
         }
         if let Err(e) = wtxn.commit() {
+            drop(db);
             let _ = std::fs::remove_file(path);
             return Err(e.into());
         }
+        let parent = path
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        kms_os::offline::sync_dir(parent)?;
 
         Ok(Self {
             db,
+            ledger,
             instance_uuid,
             subkeys,
             aead_key,
@@ -638,6 +692,8 @@ impl KmsStore {
             epoch: AtomicU64::new(1),
             history,
             needs_reopen: AtomicBool::new(false),
+            #[cfg(feature = "test-fault-injection")]
+            managed_invocation_limit: AtomicU64::new(u64::MAX),
             #[cfg(any(test, feature = "test-fault-injection"))]
             lose_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
@@ -647,10 +703,24 @@ impl KmsStore {
         })
     }
 
-    /// Opens an existing database, verifying file/dir permissions, schema version, `T_META` HMACs,
-    /// canary decryption, and the current table-state integrity root.
-    pub fn open(path: &Path, subkeys: DerivedSubkeys) -> Result<Self, StoreError> {
-        Self::open_image(path, subkeys, None)
+    /// Opens an existing store and holds the exclusive invocation-ledger writer lock.
+    pub fn open(
+        path: &Path,
+        ledger_path: &Path,
+        subkeys: DerivedSubkeys,
+    ) -> Result<Self, StoreError> {
+        Self::open_image(path, subkeys, None, |instance, keys| {
+            InvocationLedger::open(ledger_path, instance, keys)
+        })
+    }
+
+    /// Opens the store using an invocation ledger already held by an offline operation.
+    pub fn open_with_ledger(
+        path: &Path,
+        subkeys: DerivedSubkeys,
+        ledger: Arc<InvocationLedger>,
+    ) -> Result<Self, StoreError> {
+        Self::open_image(path, subkeys, None, |_, _| Ok(ledger))
     }
 
     pub(crate) fn open_restored(
@@ -658,35 +728,54 @@ impl KmsStore {
         subkeys: DerivedSubkeys,
         instance: Uuid,
         generation: Uuid,
+        archive_watermark: LedgerWatermark,
+        ledger: Arc<InvocationLedger>,
     ) -> Result<Self, StoreError> {
-        Self::open_image(path, subkeys, Some((instance, generation)))
+        Self::open_image(
+            path,
+            subkeys,
+            Some((instance, generation, archive_watermark)),
+            |_, _| Ok(ledger),
+        )
     }
 
     fn open_image(
         path: &Path,
         subkeys: DerivedSubkeys,
-        restore: Option<(Uuid, Uuid)>,
+        restore: Option<(Uuid, Uuid, LedgerWatermark)>,
+        open_ledger: impl FnOnce(Uuid, &DerivedSubkeys) -> Result<Arc<InvocationLedger>, StoreError>,
     ) -> Result<Self, StoreError> {
         verify_store_path(path)?;
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
         let meta_mac = HmacSha384Key::new(subkeys.meta_mac_key.as_bytes());
-        preflight_schema(path, &meta_mac)?;
+        let (expected_instance, floor) = preflight_binding(path, &meta_mac)?;
+        let ledger = open_ledger(expected_instance, &subkeys)?;
+        ledger.require(expected_instance, floor)?;
         let mut db = Database::open(path)?;
         let (instance_uuid, mut inputs, mut tables_xor) =
             verify_read_transaction(&db.begin_read()?, &aead_key, &meta_mac)?;
+        if instance_uuid != expected_instance {
+            return Err(StoreError::InvocationLedgerMismatch);
+        }
+        let watermark = ledger.require(instance_uuid, inputs.ledger_watermark)?;
 
-        if let Some((instance, generation)) = restore {
+        if let Some((instance, generation, archive_watermark)) = restore {
+            if inputs.ledger_watermark != archive_watermark {
+                return Err(StoreError::InvocationLedgerMismatch);
+            }
             if instance_uuid != instance || !db.check_integrity()? {
                 return Err(StoreError::StateRootMismatch);
             }
             let mut txn = db.begin_write()?;
             txn.set_durability(Durability::Immediate)?;
-            tables_xor = renew_security_history(&txn, &meta_mac, &mut inputs, generation)?;
+            tables_xor =
+                renew_security_history(&txn, &meta_mac, &mut inputs, generation, watermark)?;
             txn.commit()?;
         }
 
         Ok(Self {
             db,
+            ledger,
             instance_uuid,
             subkeys,
             aead_key,
@@ -694,6 +783,8 @@ impl KmsStore {
             epoch: AtomicU64::new(inputs.epoch),
             history: inputs.history,
             needs_reopen: AtomicBool::new(false),
+            #[cfg(feature = "test-fault-injection")]
+            managed_invocation_limit: AtomicU64::new(u64::MAX),
             #[cfg(any(test, feature = "test-fault-injection"))]
             lose_commit_ack: AtomicBool::new(false),
             #[cfg(test)]
@@ -705,22 +796,33 @@ impl KmsStore {
 
     /// Verify an offline image without modifying redb's on-disk bookkeeping.
     pub fn verify_offline(path: &Path, subkeys: &DerivedSubkeys) -> Result<Uuid, StoreError> {
-        Self::verify_offline_image(path, subkeys, None)
+        Self::verify_offline_image(path, subkeys, None, None)
     }
 
-    /// Verify the authenticated generation and absence of credentials for a published restore.
+    /// Verify a read-only offline image against an already locked invocation ledger.
+    pub fn verify_offline_with_ledger(
+        path: &Path,
+        subkeys: &DerivedSubkeys,
+        ledger: &InvocationLedger,
+    ) -> Result<Uuid, StoreError> {
+        Self::verify_offline_image(path, subkeys, None, Some(ledger))
+    }
+
+    /// Verify the authenticated generation, reset credentials and ledger floor for a restore.
     pub fn verify_restored_offline(
         path: &Path,
         subkeys: &DerivedSubkeys,
         generation: Uuid,
+        ledger: &InvocationLedger,
     ) -> Result<Uuid, StoreError> {
-        Self::verify_offline_image(path, subkeys, Some(generation))
+        Self::verify_offline_image(path, subkeys, Some(generation), Some(ledger))
     }
 
     fn verify_offline_image(
         path: &Path,
         subkeys: &DerivedSubkeys,
         generation: Option<Uuid>,
+        ledger: Option<&InvocationLedger>,
     ) -> Result<Uuid, StoreError> {
         verify_store_path(path)?;
         let aead_key = Aes256GcmKey::new(subkeys.store_aead_key.as_bytes())?;
@@ -731,6 +833,9 @@ impl KmsStore {
         let instance_uuid = {
             let txn = db.begin_read()?;
             let (instance_uuid, inputs, _) = verify_read_transaction(&txn, &aead_key, &meta_mac)?;
+            if let Some(ledger) = ledger {
+                ledger.require(instance_uuid, inputs.ledger_watermark)?;
+            }
             if let Some(generation) = generation
                 && (inputs.history.approval_generation != generation
                     || !txn.open_table(T_LEASES)?.is_empty()?
@@ -788,8 +893,22 @@ impl KmsStore {
             .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))
     }
 
-    pub fn next_epoch(&self) -> u64 {
-        self.epoch.fetch_add(1, Ordering::AcqRel) + 1
+    fn next_epoch(&self) -> Result<u64, StoreError> {
+        let mut current = self.epoch.load(Ordering::Acquire);
+        loop {
+            let next = current
+                .checked_add(1)
+                .ok_or(StoreError::RecordEpochExhausted)?;
+            match self.epoch.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Ok(next),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     pub fn current_epoch(&self) -> u64 {
@@ -847,6 +966,32 @@ impl KmsStore {
         self.commit_write_txn(txn, Some(delta))
     }
 
+    pub(crate) fn read_ledger_watermark(
+        &self,
+        txn: &redb::ReadTransaction,
+    ) -> Result<LedgerWatermark, StoreError> {
+        let meta = txn.open_table(T_META)?;
+        let value = meta
+            .get(META_LEDGER_WATERMARK)?
+            .ok_or(StoreError::InvocationLedgerMismatch)?;
+        LedgerWatermark::decode(&meta_mac_verify(
+            &self.meta_mac,
+            META_LEDGER_WATERMARK,
+            value.value(),
+        )?)
+    }
+
+    // Include recent reservations even when no record transaction followed a provider call.
+    pub(crate) fn checkpoint_invocation_ledger(&self) -> Result<(), StoreError> {
+        let mut txn = self.db.begin_write()?;
+        let floor = self.root_inputs(&txn)?.ledger_watermark;
+        if self.ledger.require(self.instance_uuid, floor)? != floor {
+            txn.set_durability(Durability::Immediate)?;
+            self.finalize(txn, None, false, || {})?;
+        }
+        Ok(())
+    }
+
     fn root_inputs(&self, txn: &redb::WriteTransaction) -> Result<RootInputs, StoreError> {
         let meta = txn.open_table(T_META)?;
         read_root_inputs(|key| {
@@ -885,6 +1030,15 @@ impl KmsStore {
                 );
                 meta.insert(META_RECORD_EPOCH, enc.as_slice())?;
             }
+            inputs.ledger_watermark = self
+                .ledger
+                .require(self.instance_uuid, inputs.ledger_watermark)?;
+            let watermark = meta_mac_encode(
+                &self.meta_mac,
+                META_LEDGER_WATERMARK,
+                &inputs.ledger_watermark.encode(),
+            );
+            meta.insert(META_LEDGER_WATERMARK, watermark.as_slice())?;
             let root = compute_final_state_root(&self.meta_mac, &next, &inputs);
             let enc = meta_mac_encode(&self.meta_mac, META_STATE_ROOT, &root);
             meta.insert(META_STATE_ROOT, enc.as_slice())?;
@@ -1092,6 +1246,29 @@ impl KmsStore {
         ))
     }
 
+    /// Debits a durable randomized AES-GCM budget before a managed provider seal.
+    pub fn consume_aes_gcm_invocation(&self, key_bytes: &[u8]) -> Result<(), StoreError> {
+        if self.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        #[cfg(feature = "test-fault-injection")]
+        {
+            let limit = self.managed_invocation_limit.load(Ordering::Acquire);
+            if limit != u64::MAX {
+                return self.ledger.consume_with_test_limit(key_bytes, limit);
+            }
+        }
+        self.ledger.consume(key_bytes)
+    }
+
+    /// Sets a synthetic managed-key limit before any invocation for that test key.
+    #[doc(hidden)]
+    #[cfg(feature = "test-fault-injection")]
+    pub fn set_managed_aes_gcm_limit_for_test(&self, limit: u64) {
+        self.managed_invocation_limit
+            .store(limit, Ordering::Release);
+    }
+
     /// Encrypts a record value bound to `(table_name, encoded_key)` and returns the wire blob.
     pub fn seal_value(
         &self,
@@ -1099,7 +1276,12 @@ impl KmsStore {
         encoded_key: &[u8],
         plaintext: &[u8],
     ) -> Result<Vec<u8>, StoreError> {
-        let epoch = self.next_epoch();
+        if self.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown);
+        }
+        let epoch = self.next_epoch()?;
+        self.ledger
+            .consume(self.subkeys.store_aead_key.as_bytes())?;
         Ok(seal_record_with_key(
             &self.aead_key,
             self.instance_uuid.as_bytes(),
@@ -1166,7 +1348,16 @@ impl KmsStore {
                 return Err(StoreError::StateRootMismatch);
             }
         }
-        let restored = renew_security_history(&wtxn, &self.meta_mac, &mut inputs, Uuid::new_v4())?;
+        let watermark = self
+            .ledger
+            .require(self.instance_uuid, inputs.ledger_watermark)?;
+        let restored = renew_security_history(
+            &wtxn,
+            &self.meta_mac,
+            &mut inputs,
+            Uuid::new_v4(),
+            watermark,
+        )?;
         let mut guard = self
             .tables_xor
             .lock()
@@ -1264,6 +1455,89 @@ mod integrity_tests {
     use super::*;
 
     #[test]
+    fn savepoint_preserves_ledger_floor_and_startup_refuses_bad_ledger()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let db_path = dir.path().join("state.redb");
+        let ledger_path = dir.path().join("current.redb");
+        let old_ledger = dir.path().join("old.redb");
+        let foreign_ledger = dir.path().join("foreign.redb");
+        let missing_ledger = dir.path().join("missing.redb");
+        let uuid = Uuid::new_v4();
+        let mek = kms_core::random_locked::<32>(true)?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
+        let store = KmsStore::create(&db_path, &ledger_path, uuid, derive()?, "pq-hybrid")?;
+        let initial = store.read_ledger_watermark(&store.db().begin_read()?)?;
+        assert_eq!(
+            initial.reservation, 1,
+            "initialization must debit the canary"
+        );
+        let savepoint = store.create_migration_savepoint()?;
+        drop(store);
+        std::fs::copy(&ledger_path, &old_ledger)?;
+        kms_os::set_private_path_permissions(&old_ledger, 0o600)?;
+        drop(InvocationLedger::create(&foreign_ledger, uuid, &derive()?)?);
+
+        let mut store = KmsStore::open(&db_path, &ledger_path, derive()?)?;
+        store.consume_aes_gcm_invocation(&[4; 16])?;
+        store.put_str_encrypted(T_POLICIES, "policies", "rollback", b"discard")?;
+        let advanced = store.read_ledger_watermark(&store.db().begin_read()?)?;
+        assert_eq!(advanced.reservation, initial.reservation + 2);
+        store.restore_persistent_savepoint(savepoint)?;
+        assert!(
+            store
+                .get_str_encrypted(T_POLICIES, "policies", "rollback")?
+                .is_none()
+        );
+        assert_eq!(
+            store.read_ledger_watermark(&store.db().begin_read()?)?,
+            advanced
+        );
+        assert!(matches!(
+            KmsStore::open(&db_path, &ledger_path, derive()?),
+            Err(StoreError::Db(redb::DatabaseError::DatabaseAlreadyOpen))
+        ));
+        drop(store);
+
+        let original_db = std::fs::read(&db_path)?;
+        assert!(matches!(
+            KmsStore::open(&db_path, &missing_ledger, derive()?),
+            Err(StoreError::InvocationLedgerUnavailable(_))
+        ));
+        assert!(matches!(
+            KmsStore::open(&db_path, &foreign_ledger, derive()?),
+            Err(StoreError::InvocationLedgerMismatch)
+        ));
+        assert!(matches!(
+            KmsStore::open(&db_path, &old_ledger, derive()?),
+            Err(StoreError::InvocationLedgerTooOld)
+        ));
+        assert_eq!(KmsStore::verify_offline(&db_path, &derive()?)?, uuid);
+        let old = InvocationLedger::open(&old_ledger, uuid, &derive()?)?;
+        assert!(matches!(
+            KmsStore::verify_offline_with_ledger(&db_path, &derive()?, &old),
+            Err(StoreError::InvocationLedgerTooOld)
+        ));
+        assert!(std::fs::read(&db_path)? == original_db);
+        let current = InvocationLedger::open(&ledger_path, uuid, &derive()?)?;
+        assert_eq!(
+            KmsStore::verify_offline_with_ledger(&db_path, &derive()?, &current)?,
+            uuid
+        );
+        assert!(std::fs::read(&db_path)? == original_db);
+
+        let reopened = KmsStore::open_with_ledger(&db_path, derive()?, current)?;
+        reopened.epoch.store(u64::MAX, Ordering::Release);
+        assert!(matches!(
+            reopened.seal_value("policies", b"overflow", b"not sealed"),
+            Err(StoreError::RecordEpochExhausted)
+        ));
+        assert_eq!(reopened.current_epoch(), u64::MAX);
+        Ok(())
+    }
+
+    #[test]
     fn ordinary_reopen_verifies_the_selected_authenticated_image()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = tempfile::tempdir()?;
@@ -1273,16 +1547,27 @@ mod integrity_tests {
         let uuid = Uuid::new_v4();
         let mek = kms_core::random_locked::<32>(true)?;
         let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
-        let store = KmsStore::create(&current, uuid, derive()?, "pq-hybrid")?;
+        let store = KmsStore::create(
+            &current,
+            &current.with_extension("invocation.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?;
         store.put_str_encrypted(T_POLICIES, "policies", "rule", b"before")?;
         drop(store);
         std::fs::copy(&current, &earlier)?;
         kms_os::set_private_path_permissions(&earlier, 0o600)?;
-        let store = KmsStore::open(&current, derive()?)?;
+        let store = KmsStore::open(
+            &current,
+            &current.with_extension("invocation.redb"),
+            derive()?,
+        )?;
         store.put_str_encrypted(T_POLICIES, "policies", "rule", b"after")?;
         drop(store);
         for (path, expected) in [(&earlier, b"before".as_slice()), (&current, b"after")] {
-            let store = KmsStore::open(path, derive()?)?;
+            let store =
+                KmsStore::open(path, &current.with_extension("invocation.redb"), derive()?)?;
             assert_eq!(store.instance_uuid(), uuid);
             assert_eq!(
                 store
@@ -1306,13 +1591,23 @@ mod integrity_tests {
         let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
         for modification in ["remove", "substitute", "add"] {
             let path = dir.path().join(modification);
-            let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+            let store = KmsStore::create(
+                &path,
+                &path.with_extension("invocation.redb"),
+                uuid,
+                derive()?,
+                "pq-hybrid",
+            )?;
             let txn = store.db().begin_write()?;
             txn.open_table(T_PUBLIC_KEYS)?
                 .insert(key, b"public".as_slice())?;
             store.commit_write_txn(txn, Some(store.row_mac("public_keys", &encoded, b"public")))?;
             drop(store);
-            drop(KmsStore::open(&path, derive()?)?);
+            drop(KmsStore::open(
+                &path,
+                &path.with_extension("invocation.redb"),
+                derive()?,
+            )?);
             let db = Database::open(&path)?;
             let txn = db.begin_write()?;
             {
@@ -1332,7 +1627,7 @@ mod integrity_tests {
             txn.commit()?;
             drop(db);
             assert!(matches!(
-                KmsStore::open(&path, derive()?),
+                KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?),
                 Err(StoreError::StateRootMismatch)
             ));
         }
@@ -1366,7 +1661,13 @@ mod integrity_tests {
         let uuid = Uuid::new_v4();
         let mek = kms_core::random_locked::<32>(true)?;
         let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
-        let mut store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let mut store = KmsStore::create(
+            &path,
+            &path.with_extension("invocation.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?;
         let write_version = |store: &KmsStore, version: u32| -> Result<(), StoreError> {
             let txn = store.db().begin_write()?;
             let value =
@@ -1380,12 +1681,12 @@ mod integrity_tests {
             matches!(
                 error,
                 StoreError::SchemaMismatch {
-                    found: 1,
+                    found: 3,
                     expected: SCHEMA_VERSION
                 }
             )
         };
-        write_version(&store, 1)?;
+        write_version(&store, 3)?;
         let savepoint = store.create_migration_savepoint()?;
         // Form an authenticated test archive whose outer schema is current but whose image is old.
         let created = create_encrypted_backup_with_options(
@@ -1406,16 +1707,19 @@ mod integrity_tests {
                     .is_err_and(obsolete)
             );
             assert_eq!(store.approval_generation(), generation);
-            verify_schema_in(store.db(), &store.meta_mac)?;
+            read_preflight_binding(store.db(), &store.meta_mac)?;
         }
         let archived = std::fs::read(&archive)?;
+        write_version(&store, 3)?;
+        drop(store);
         assert!(
             restore_encrypted_backup_verified(
                 &archive,
                 derive()?,
                 &target,
                 None,
-                &created.identity
+                &created.identity,
+                &path.with_extension("invocation.redb"),
             )
             .is_err_and(obsolete)
         );
@@ -1433,11 +1737,12 @@ mod integrity_tests {
         );
         drop(op);
 
-        write_version(&store, 1)?;
-        drop(store);
         let assert_untouched = || -> Result<(), Box<dyn std::error::Error>> {
             let bytes = std::fs::read(&path)?;
-            assert!(KmsStore::open(&path, derive()?).is_err_and(obsolete));
+            assert!(
+                KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?)
+                    .is_err_and(obsolete)
+            );
             assert_eq!(std::fs::read(&path)?, bytes);
             Ok(())
         };
@@ -1466,7 +1771,13 @@ mod integrity_tests {
         let mek = kms_core::random_locked::<32>(true)?;
         let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
         let database = dir.path().join("state.redb");
-        let store = KmsStore::create(&database, instance, derive()?, "pq-hybrid")?;
+        let store = KmsStore::create(
+            &database,
+            &database.with_extension("invocation.redb"),
+            instance,
+            derive()?,
+            "pq-hybrid",
+        )?;
         store.lose_commit_ack.store(true, Ordering::Release);
         assert!(matches!(
             store.put_meta(META_PQC_PRESET, b"pq-strict"),
@@ -1478,7 +1789,11 @@ mod integrity_tests {
             Err(StoreError::OutcomeUnknown)
         ));
         drop(store);
-        let reopened = KmsStore::open(&database, derive()?)?;
+        let reopened = KmsStore::open(
+            &database,
+            &database.with_extension("invocation.redb"),
+            derive()?,
+        )?;
         assert!(!reopened.needs_reopen());
         assert_eq!(
             reopened.get_meta(META_PQC_PRESET)?.as_deref(),
@@ -1490,37 +1805,85 @@ mod integrity_tests {
     #[test]
     fn backup_publication_is_reported_when_metadata_commit_is_unconfirmed()
     -> Result<(), Box<dyn std::error::Error>> {
-        let dir = tempfile::tempdir()?;
-        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
-        let instance = Uuid::new_v4();
-        let mek = kms_core::random_locked::<32>(true)?;
-        let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
-        let database = dir.path().join("state.redb");
-        let store = KmsStore::create(&database, instance, derive()?, "pq-hybrid")?;
-        let seal = dir.path().join("sealed.mek");
-        kms_os::offline::create_private(&seal, b"synthetic seal")?;
-        let archive = dir.path().join("archive.rkmsbak");
-        // The archive is durable when the publication commit encounters the latch.
-        store
-            .lose_backup_publication_ack
-            .store(true, Ordering::Release);
-        assert!(matches!(
-            crate::create_encrypted_backup_with_options(
-                &store, &database, &seal, &archive, 0, "00".repeat(48),
-                crate::BackupOptions::default(),
-            ),
-            Err(StoreError::BackupMetadataUnconfirmed(source))
-                if matches!(*source, StoreError::OutcomeUnknown)
-        ));
-        assert_eq!(
-            crate::BackupReader::open(&archive, None)?
-                .manifest()
-                .instance_uuid,
-            instance
-        );
-        drop(store);
-        let reopened = KmsStore::open(&database, derive()?)?;
-        assert_eq!(reopened.backup_health(None, 24)?.status, "pending");
+        use crate::{
+            BackupIdentity, BackupOptions, restore_encrypted_backup_pq_hpke_verified,
+            restore_encrypted_backup_verified,
+        };
+        use kms_core::{AlgId, generate_kem_keypair, sha384_reader};
+
+        for recipient in [None, Some(generate_kem_keypair(AlgId::MlKem768)?)] {
+            let dir = tempfile::tempdir()?;
+            kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+            let instance = Uuid::new_v4();
+            let mek = kms_core::random_locked::<32>(true)?;
+            let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
+            let database = dir.path().join("state.redb");
+            let store = KmsStore::create(
+                &database,
+                &database.with_extension("invocation.redb"),
+                instance,
+                derive()?,
+                "pq-hybrid",
+            )?;
+            let seal = dir.path().join("sealed.mek");
+            kms_os::offline::create_private(&seal, b"synthetic seal")?;
+            let custody = dir.path().join("custody");
+            kms_os::offline::private_dir(&custody)?;
+            let archive = dir.path().join("archive.rkmsbak");
+            let recipient_pk = recipient.as_ref().map(|key| key.public_key_bytes());
+            // The archive is durable when the publication commit encounters the latch.
+            store
+                .lose_backup_publication_ack
+                .store(true, Ordering::Release);
+            assert!(matches!(
+                crate::create_encrypted_backup_with_options(
+                    &store, &database, &seal, &archive, 0, "00".repeat(48),
+                    BackupOptions {
+                        identity_dir: Some(&custody),
+                        recipient_kem: recipient_pk.as_deref().map(|pk| (AlgId::MlKem768, pk)),
+                        ..BackupOptions::default()
+                    },
+                ),
+                Err(StoreError::BackupMetadataUnconfirmed(source))
+                    if matches!(*source, StoreError::OutcomeUnknown)
+            ));
+            let digest = hex::encode(sha384_reader(std::fs::File::open(&archive)?)?);
+            let identity: BackupIdentity = serde_json::from_reader(
+                kms_os::open_verified_private_file(&custody.join(format!("{digest}.identity")))?,
+            )?;
+            let restore = dir.path().join("restore");
+            kms_os::offline::private_dir(&restore)?;
+            drop(store);
+            let ledger_path = database.with_extension("invocation.redb");
+            let (_, recovered) = if let Some(key) = &recipient {
+                restore_encrypted_backup_pq_hpke_verified(
+                    &archive,
+                    key,
+                    derive()?,
+                    &restore,
+                    None,
+                    &identity,
+                    &ledger_path,
+                )?
+            } else {
+                restore_encrypted_backup_verified(
+                    &archive,
+                    derive()?,
+                    &restore,
+                    None,
+                    &identity,
+                    &ledger_path,
+                )?
+            };
+            assert_eq!(recovered.instance_uuid(), instance);
+            drop(recovered);
+            let reopened = KmsStore::open(
+                &database,
+                &database.with_extension("invocation.redb"),
+                derive()?,
+            )?;
+            assert_eq!(reopened.backup_health(None, 24)?.status, "pending");
+        }
         Ok(())
     }
 
@@ -1536,7 +1899,13 @@ mod integrity_tests {
         let mek = kms_core::random_locked::<32>(true)?;
         let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
         let path = dir.path().join("state.redb");
-        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let store = KmsStore::create(
+            &path,
+            &path.with_extension("invocation.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?;
         let signer = generate_signing_keypair(AlgId::MlDsa65)?;
         let verifier = RecoveryVerifier::new(signer.public_key.clone())?;
         let other_signer = generate_signing_keypair(AlgId::MlDsa65)?;
@@ -1587,7 +1956,7 @@ mod integrity_tests {
         assert!(matches!(record(&store), Err(StoreError::OutcomeUnknown)));
         assert!(store.backup_health(Some(&verifier), 24).is_err());
         drop(store);
-        let store = KmsStore::open(&path, derive()?)?;
+        let store = KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?)?;
         assert_eq!(store.backup_health(Some(&verifier), 24)?.status, "verified");
         assert_eq!(store.backup_health(Some(&verifier), 0)?.status, "stale");
         assert_eq!(store.backup_health(Some(&other), 24)?.status, "unverified");
@@ -1627,7 +1996,7 @@ mod integrity_tests {
         txn.commit()?;
         drop(db);
         assert!(matches!(
-            KmsStore::open(&path, derive()?),
+            KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?),
             Err(StoreError::StateRootMismatch)
         ));
         Ok(())
@@ -1651,7 +2020,13 @@ mod integrity_tests {
             "old usage",
         ] {
             let path = dir.path().join(modification);
-            let store = KmsStore::create(&path, instance, derive()?, "pq-hybrid")?;
+            let store = KmsStore::create(
+                &path,
+                &path.with_extension("invocation.redb"),
+                instance,
+                derive()?,
+                "pq-hybrid",
+            )?;
             let saved = store.seal_value("usage_index", &encoded, b"first usage")?;
             let latest = store.seal_value("usage_index", &encoded, b"more usage")?;
             let txn = store.db.begin_write()?;
@@ -1665,7 +2040,11 @@ mod integrity_tests {
             );
             store.commit_write_txn(txn, Some(delta))?;
             drop(store);
-            drop(KmsStore::open(&path, derive()?)?);
+            drop(KmsStore::open(
+                &path,
+                &path.with_extension("invocation.redb"),
+                derive()?,
+            )?);
             let db = Database::open(&path)?;
             let txn = db.begin_write()?;
             match modification {
@@ -1686,7 +2065,7 @@ mod integrity_tests {
             txn.commit()?;
             db.close()?;
             assert!(matches!(
-                KmsStore::open(&path, derive()?),
+                KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?),
                 Err(StoreError::StateRootMismatch)
             ));
         }
@@ -1701,7 +2080,13 @@ mod integrity_tests {
         let mek = kms_core::random_locked::<32>(true)?;
         let uuid = Uuid::new_v4();
         let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
-        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let store = KmsStore::create(
+            &path,
+            &path.with_extension("invocation.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?;
         let txn = store.db.begin_write()?;
         txn.open_table(T_META)?.remove(META_SECURITY_HISTORY)?;
         txn.commit()?;
@@ -1713,7 +2098,7 @@ mod integrity_tests {
         ));
         assert_eq!(std::fs::read(&path)?, original);
         assert!(matches!(
-            KmsStore::open(&path, derive()?),
+            KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?),
             Err(StoreError::MetaMacMismatch(_))
         ));
 
@@ -1728,7 +2113,13 @@ mod integrity_tests {
         let path = dir.path().join("state.redb");
         let mek = kms_core::random_locked::<32>(true)?;
         let derive = || kms_core::derive_mek_subkeys(&mek, uuid.as_bytes());
-        let store = KmsStore::create(&path, uuid, derive()?, "pq-hybrid")?;
+        let store = KmsStore::create(
+            &path,
+            &path.with_extension("invocation.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?;
         let txn = store.db.begin_write()?;
         let blob = store.seal_value("policies", b"a", b"one")?;
         txn.open_table(T_POLICIES)?.insert("a", blob.as_slice())?;
@@ -1746,7 +2137,7 @@ mod integrity_tests {
         txn.open_table(T_POLICIES)?.remove("a")?;
         txn.abort()?;
         drop(store);
-        let reopened = KmsStore::open(&path, derive()?)?;
+        let reopened = KmsStore::open(&path, &path.with_extension("invocation.redb"), derive()?)?;
         assert_eq!(
             reopened
                 .get_str_encrypted(T_POLICIES, "policies", "a")?

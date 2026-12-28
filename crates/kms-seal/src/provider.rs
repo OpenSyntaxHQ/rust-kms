@@ -94,33 +94,6 @@ impl SealedMekFile {
         Ok(out)
     }
 
-    /// Computes canonical AAD bytes covering header metadata.
-    ///
-    /// Prefer [`Self::try_canonical_aad`] so oversized metadata fails closed instead of saturating.
-    #[deprecated(note = "use try_canonical_aad for checked length encoding")]
-    pub fn canonical_aad(&self) -> Vec<u8> {
-        if let Ok(aad) = self.try_canonical_aad() {
-            return aad;
-        }
-        let pid_len = u16::try_from(self.provider_id.len()).unwrap_or(u16::MAX);
-        let meta_len = u32::try_from(self.provider_metadata.len()).unwrap_or(u32::MAX);
-        let mut out = Vec::with_capacity(
-            8 + 2 + 16 + usize::from(pid_len) + (meta_len as usize).min(1024) + 64,
-        );
-        out.extend_from_slice(&self.magic);
-        out.extend_from_slice(&self.format_version.to_be_bytes());
-        out.extend_from_slice(self.instance_uuid.as_bytes());
-        out.extend_from_slice(&pid_len.to_be_bytes());
-        out.extend_from_slice(&self.provider_id.as_bytes()[..usize::from(pid_len)]);
-        out.extend_from_slice(&self.created_at_unix.to_be_bytes());
-        out.extend_from_slice(&meta_len.to_be_bytes());
-        out.extend_from_slice(
-            &self.provider_metadata[..(meta_len as usize).min(self.provider_metadata.len())],
-        );
-        out.extend_from_slice(&self.mek_check);
-        out
-    }
-
     /// Validates magic bytes and format version.
     pub fn validate_header(&self) -> Result<(), SealError> {
         if self.magic != SEAL_MAGIC {
@@ -178,4 +151,38 @@ pub trait SealProvider: Send + Sync {
         sealed: &SealedMekFile,
         input: UnsealInput<'_>,
     ) -> Result<LockedBuf<32>, SealError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_algorithm_contract_checked_sealed_aad_rejects_provider_id_overflow()
+    -> Result<(), SealError> {
+        let mut sealed = SealedMekFile {
+            magic: SEAL_MAGIC,
+            format_version: SEAL_FORMAT_VERSION,
+            instance_uuid: Uuid::nil(),
+            provider_id: "p".repeat(usize::from(u16::MAX)),
+            created_at_unix: 0,
+            provider_metadata: Vec::new(),
+            ciphertext: Vec::new(),
+            mek_check: [0; 48],
+            header_mac: [0; 48],
+        };
+        let aad = sealed.try_canonical_aad()?;
+        assert_eq!(&aad[26..28], &u16::MAX.to_be_bytes());
+        assert_eq!(
+            &aad[28..28 + usize::from(u16::MAX)],
+            sealed.provider_id.as_bytes()
+        );
+
+        sealed.provider_id.push('p');
+        assert!(matches!(
+            sealed.try_canonical_aad(),
+            Err(SealError::InvalidFormat(reason)) if reason == "provider_id exceeds u16 length"
+        ));
+        Ok(())
+    }
 }

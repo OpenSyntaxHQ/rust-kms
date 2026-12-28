@@ -232,20 +232,13 @@ pub fn kem_decapsulate_secret(
     secret: &StoredKemSecret,
     kem_ciphertext: &[u8],
 ) -> Result<LockedBuf<32>, CoreError> {
+    validate_kem_ciphertext_len(secret.alg_id, kem_ciphertext.len())?;
     let pq = pq_alg(secret.alg_id)?;
     let (_, pq_ct_len) = pq_sizes(secret.alg_id)?;
     let dk = DecapsulationKey::new(pq, secret.pq_secret.as_slice())
         .map_err(|_| CoreError::KeyRejected("invalid ML-KEM decapsulation key".into()))?;
 
     if let Some(c_alg) = classical_alg(secret.alg_id) {
-        let c_ct_len = classical_public_len(secret.alg_id);
-        let expected_len = pq_ct_len + c_ct_len;
-        if kem_ciphertext.len() != expected_len {
-            return Err(CoreError::InvalidLength {
-                expected: expected_len,
-                got: kem_ciphertext.len(),
-            });
-        }
         let pq_ct = &kem_ciphertext[..pq_ct_len];
         let c_ct = &kem_ciphertext[pq_ct_len..];
         let pq_ss = dk
@@ -275,12 +268,6 @@ pub fn kem_decapsulate_secret(
             )
         })
     } else {
-        if kem_ciphertext.len() != pq_ct_len {
-            return Err(CoreError::InvalidLength {
-                expected: pq_ct_len,
-                got: kem_ciphertext.len(),
-            });
-        }
         let ss = dk
             .decapsulate(Ciphertext::from(kem_ciphertext))
             .map_err(|_| CoreError::CryptoFailed)?;
@@ -294,6 +281,19 @@ pub fn kem_decapsulate_secret(
         locked.as_bytes_mut().copy_from_slice(ss.as_ref());
         Ok(locked)
     }
+}
+
+/// Validates the public framing before any private KEM operation.
+pub fn validate_kem_ciphertext_len(alg_id: AlgId, length: usize) -> Result<(), CoreError> {
+    let (_, pq_len) = pq_sizes(alg_id)?;
+    let expected = pq_len + classical_public_len(alg_id);
+    if length != expected {
+        return Err(CoreError::InvalidLength {
+            expected,
+            got: length,
+        });
+    }
+    Ok(())
 }
 
 /// Domain-separated HKDF-SHA-384 hybrid combiner binding both shared secrets, both ciphertexts,

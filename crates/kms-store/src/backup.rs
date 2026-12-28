@@ -18,16 +18,16 @@ use redb::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::BackupIdentity;
 use crate::schema::{
     SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES,
     T_PUBLIC_KEYS, T_PURGE_OUTBOX, T_USAGE_INDEX, T_USED_NONCES,
 };
 use crate::store::{KmsStore, StoreError};
+use crate::{BackupIdentity, InvocationLedger, LedgerWatermark};
 
 /// Binary-framed backup bundle magic exposing `sealed.mek` in the authenticated outer header
 /// (resolving Drill A chicken-and-egg recovery) and encrypting raw `db_bytes` without JSON bloat.
-pub const BACKUP_MAGIC_V2: [u8; 8] = *b"RKMSBAK2";
+pub const BACKUP_MAGIC_V3: [u8; 8] = *b"RKMSBAK3";
 
 pub const BACKUP_MODE_MEK_SEED: &str = "mek-seed";
 pub const BACKUP_MODE_PQ_HPKE: &str = "pq-hpke";
@@ -44,6 +44,7 @@ const MAX_BACKUP_DB_BYTES: usize = 512 * 1024 * 1024;
 pub struct BackupManifest {
     pub instance_uuid: Uuid,
     pub schema_version: u32,
+    pub ledger_watermark: LedgerWatermark,
     pub created_at_unix: u64,
     pub audit_seq: u64,
     pub audit_tip_hash: String,
@@ -87,7 +88,7 @@ pub struct CreatedBackup {
 type HeaderSignFn<'a> = Box<dyn FnOnce(&[u8]) -> Result<Vec<u8>, StoreError> + 'a>;
 
 /// Non-exportable header-signing callback allowing callers (such as `KeyManager`) to sign the
-/// authenticated `RKMSBAK2` outer header prefix without exposing private key material.
+/// authenticated `RKMSBAK3` outer header prefix without exposing private key material.
 pub struct BackupHeaderSigner<'a> {
     pub alg_id: AlgId,
     pub public_key: Vec<u8>,
@@ -106,6 +107,8 @@ impl std::fmt::Debug for BackupHeaderSigner<'_> {
 /// Optional PQ-HPKE encryption and ML-DSA manifest signing controls for backup creation.
 #[derive(Default)]
 pub struct BackupOptions<'a> {
+    /// Origin-side custody directory for a durable identity before archive publication.
+    pub identity_dir: Option<&'a Path>,
     /// Offline recipient KEM public key (`(AlgId, raw_public_key_bytes)`) for `"pq-hpke"` mode.
     pub recipient_kem: Option<(AlgId, &'a [u8])>,
     /// Optional signing key (e.g. `ML-DSA-65`) authenticating the full outer header prefix.
@@ -119,6 +122,7 @@ pub struct BackupOptions<'a> {
 impl std::fmt::Debug for BackupOptions<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("BackupOptions")
+            .field("identity_dir", &self.identity_dir)
             .field(
                 "recipient_kem",
                 &self.recipient_kem.map(|(a, pk)| (a, pk.len())),
@@ -130,7 +134,7 @@ impl std::fmt::Debug for BackupOptions<'_> {
     }
 }
 
-struct ParsedBackupV2<'a> {
+struct ParsedBackupV3<'a> {
     manifest: BackupManifest,
     sealed_mek_bytes: &'a [u8],
     wrapped_cek_bytes: &'a [u8],
@@ -186,37 +190,18 @@ fn write_file_atomic_exclusive(path: &Path, bytes: &[u8]) -> Result<(), StoreErr
     let tmp = parent.join(format!(".{fname}.{}.tmp", Uuid::new_v4()));
 
     let write_res = (|| -> Result<(), StoreError> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            kms_os::open_file_nofollow(&tmp, &mut opts)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-        };
-        #[cfg(not(unix))]
-        let mut f = opts.open(&tmp)?;
-
+        let mut f = kms_os::offline::create_private_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        #[cfg(target_os = "windows")]
-        kms_os::set_private_path_permissions(&tmp, 0o600)
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             // hard_link atomically refuses to overwrite any pre-existing target file.
             std::fs::hard_link(&tmp, path)?;
             std::fs::remove_file(&tmp)?;
         }
-        #[cfg(not(unix))]
-        {
-            if std::fs::symlink_metadata(path).is_ok() {
-                return Err(StoreError::AlreadyExists(path.display().to_string()));
-            }
-            std::fs::rename(&tmp, path)?;
-        }
+        #[cfg(any(windows, target_os = "linux"))]
+        kms_os::offline::rename(&tmp, path, false)?;
         sync_dir(parent)?;
         Ok(())
     })();
@@ -283,15 +268,15 @@ fn take_slice<'a>(
     Ok(slice)
 }
 
-fn parse_backup_v2(raw: &[u8]) -> Result<ParsedBackupV2<'_>, StoreError> {
+fn parse_backup_v3(raw: &[u8]) -> Result<ParsedBackupV3<'_>, StoreError> {
     if raw.len() < 8 + 4 + 4 + 4 + 4 + AEAD_NONCE_LEN + 8 {
         return Err(StoreError::MetaMacMismatch(
             "truncated backup bundle".into(),
         ));
     }
-    if raw[0..8] != BACKUP_MAGIC_V2 {
+    if raw[0..8] != BACKUP_MAGIC_V3 {
         return Err(StoreError::MetaMacMismatch(
-            "unsupported backup magic (expected RKMSBAK2)".into(),
+            "unsupported backup magic (expected RKMSBAK3)".into(),
         ));
     }
     let mut cursor = 8usize;
@@ -337,7 +322,7 @@ fn parse_backup_v2(raw: &[u8]) -> Result<ParsedBackupV2<'_>, StoreError> {
     }
     let ct_bytes = &raw[cursor..];
     let manifest: BackupManifest = serde_json::from_slice(manifest_bytes)?;
-    Ok(ParsedBackupV2 {
+    Ok(ParsedBackupV3 {
         manifest,
         sealed_mek_bytes,
         wrapped_cek_bytes,
@@ -350,7 +335,7 @@ fn parse_backup_v2(raw: &[u8]) -> Result<ParsedBackupV2<'_>, StoreError> {
 }
 
 fn verify_manifest_signature(
-    parsed: &ParsedBackupV2<'_>,
+    parsed: &ParsedBackupV3<'_>,
     expected_pubkey: Option<(AlgId, &[u8])>,
 ) -> Result<(), StoreError> {
     match (&parsed.manifest.manifest_sig_alg, expected_pubkey) {
@@ -401,7 +386,7 @@ fn verify_manifest_signature(
 
 fn hpke_backup_context(instance_uuid: Uuid) -> EncryptionContext {
     EncryptionContext::new()
-        .insert("purpose", "rkmsbak-v2")
+        .insert("purpose", "rkmsbak-v3")
         .insert("instance_uuid", instance_uuid.to_string())
         .insert("backup_mode", BACKUP_MODE_PQ_HPKE)
 }
@@ -420,7 +405,7 @@ fn derive_backup_enc_key(
     Ok(hkdf_sha384_locked::<32>(
         backup_kek_seed,
         &salt,
-        b"rust-kms-backup-v2-key",
+        b"rust-kms-backup-v3-key",
         true,
     )?)
 }
@@ -527,28 +512,19 @@ fn snapshot_db_bytes(
     snap_parent: &Path,
     limit: usize,
     after_read: impl FnOnce() -> Result<(), StoreError>,
-) -> Result<Vec<u8>, StoreError> {
+) -> Result<(Vec<u8>, LedgerWatermark), StoreError> {
     let snap_path = snap_parent.join(format!(".rust-kms-snap-{}.redb", Uuid::new_v4()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&snap_path)?;
+    let file = kms_os::offline::create_private_file(&snap_path)?;
     let _guard = TempSnapGuard(snap_path.clone());
     let capacity_reached = Arc::new(AtomicBool::new(false));
-    let copied = (|| -> Result<(), StoreError> {
+    let copied = (|| -> Result<LedgerWatermark, StoreError> {
         let snap_db = Database::builder().create_with_backend(SnapshotBackend {
             file: FileBackend::new(file),
             limit: limit as u64,
             capacity_reached: capacity_reached.clone(),
         })?;
-        #[cfg(windows)]
-        kms_os::set_private_path_permissions(&snap_path, 0o600)
-            .map_err(|error| std::io::Error::other(error.to_string()))?;
         let rtxn = store.db().begin_read()?;
+        let watermark = store.read_ledger_watermark(&rtxn)?;
         after_read()?;
         let wtxn = snap_db.begin_write()?;
         copy_table(&rtxn, &wtxn, T_META)?;
@@ -565,18 +541,18 @@ fn snapshot_db_bytes(
         drop(rtxn);
         wtxn.commit()?;
         snap_db.close()?;
-        Ok(())
+        Ok(watermark)
     })();
     if capacity_reached.load(Ordering::Relaxed) {
         return Err(StoreError::BackupCapacity {
             limit_bytes: limit as u64,
         });
     }
-    copied?;
-    read_file_capped(&snap_path, limit)
+    let watermark = copied?;
+    Ok((read_file_capped(&snap_path, limit)?, watermark))
 }
 
-/// Creates a `RKMSBAK2` encrypted backup supporting offline PQ-HPKE recipient encryption and
+/// Creates a `RKMSBAK3` encrypted backup supporting offline PQ-HPKE recipient encryption and
 /// optional `ML-DSA-65` manifest signing. The snapshot uses a single MVCC read transaction.
 #[allow(clippy::too_many_arguments)]
 pub fn create_encrypted_backup_with_options(
@@ -609,7 +585,7 @@ fn create_backup(
     audit_seq: u64,
     audit_tip_hash: String,
     options: BackupOptions<'_>,
-    snapshot: impl FnOnce(&KmsStore, &Path) -> Result<Vec<u8>, StoreError>,
+    snapshot: impl FnOnce(&KmsStore, &Path) -> Result<(Vec<u8>, LedgerWatermark), StoreError>,
 ) -> Result<CreatedBackup, StoreError> {
     let _creation = store
         .backup_creation
@@ -643,7 +619,8 @@ fn create_backup(
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| db_path.parent().filter(|p| !p.as_os_str().is_empty()))
         .unwrap_or_else(|| Path::new("."));
-    let db_bytes = snapshot(store, snap_parent)?;
+    store.checkpoint_invocation_ledger()?;
+    let (db_bytes, ledger_watermark) = snapshot(store, snap_parent)?;
     let sealed_mek_bytes = read_file_capped(sealed_mek_path, MAX_SEALED_MEK_LEN)?;
     let now = kms_os::unix_now_secs();
 
@@ -698,6 +675,7 @@ fn create_backup(
     let manifest = BackupManifest {
         instance_uuid: store.instance_uuid(),
         schema_version: SCHEMA_VERSION,
+        ledger_watermark,
         created_at_unix: now,
         audit_seq,
         audit_tip_hash,
@@ -727,7 +705,7 @@ fn create_backup(
     let mut header = Vec::with_capacity(
         8 + 4 + manifest_bytes.len() + 4 + sealed_mek_bytes.len() + 4 + wrapped_cek_bytes.len(),
     );
-    header.extend_from_slice(&BACKUP_MAGIC_V2);
+    header.extend_from_slice(&BACKUP_MAGIC_V3);
     header.extend_from_slice(&m_len.to_be_bytes());
     header.extend_from_slice(&manifest_bytes);
     header.extend_from_slice(&sm_len.to_be_bytes());
@@ -793,37 +771,38 @@ fn create_backup(
     let tmp = parent.join(format!(".{fname}.{}.tmp", Uuid::new_v4()));
 
     let write_res = (|| -> Result<(), StoreError> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        let mut f = {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            kms_os::open_file_nofollow(&tmp, &mut opts)
-                .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?
-        };
-        #[cfg(not(unix))]
-        let mut f = opts.open(&tmp)?;
-
+        let mut f = kms_os::offline::create_private_file(&tmp)?;
         f.write_all(&header)?;
         f.write_all(&nonce)?;
         f.write_all(&ct_len)?;
         f.write_all(&ct)?;
         f.sync_all()?;
         drop(f);
-        #[cfg(target_os = "windows")]
-        kms_os::set_private_path_permissions(&tmp, 0o600)
-            .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
+        if let Some(dir) = options.identity_dir {
+            let publish_identity = || -> Result<(), StoreError> {
+                kms_os::verify_private_directory(dir).map_err(std::io::Error::other)?;
+                let path = dir.join(format!("{}.identity", identity.archive_sha384));
+                write_file_atomic_exclusive(&path, &serde_json::to_vec(&identity)?)
+            };
+            publish_identity()
+                .map_err(|error| StoreError::BackupIdentityUnconfirmed(Box::new(error)))?;
+        }
         // Invalidate previous evidence before any new destination is visible.
         store.begin_backup(&identity)?;
-        std::fs::hard_link(&tmp, output_path).map_err(|error| {
+        #[cfg(unix)]
+        let publication = std::fs::hard_link(&tmp, output_path);
+        #[cfg(windows)]
+        let publication = kms_os::offline::rename(&tmp, output_path, false);
+        publication.map_err(|error| {
             if error.kind() == std::io::ErrorKind::AlreadyExists {
                 StoreError::BackupPending(Box::new(error.into()))
             } else {
                 StoreError::BackupPublicationUnknown(Box::new(error.into()))
             }
         })?;
-        let _ = std::fs::remove_file(&tmp);
+        #[cfg(unix)]
+        std::fs::remove_file(&tmp)
+            .map_err(|e| StoreError::BackupPublicationUnknown(Box::new(e.into())))?;
         sync_dir(parent).map_err(|e| StoreError::BackupPublicationUnknown(Box::new(e)))?;
         Ok(())
     })();
@@ -840,7 +819,7 @@ fn create_backup(
 }
 
 fn stage_restore_files(
-    parsed: &ParsedBackupV2<'_>,
+    parsed: &ParsedBackupV3<'_>,
     db_bytes: &[u8],
     staging_dir: &Path,
 ) -> Result<(), StoreError> {
@@ -892,7 +871,7 @@ impl BackupReader {
                 + MAX_SIG_LEN
                 + 1024,
         )?;
-        let parsed = parse_backup_v2(&bytes)?;
+        let parsed = parse_backup_v3(&bytes)?;
         let m = &parsed.manifest;
         if m.schema_version != SCHEMA_VERSION {
             return Err(StoreError::SchemaMismatch {
@@ -961,9 +940,14 @@ impl BackupReader {
         &self.sealed
     }
 
-    fn stage(&self, unlock: Unlock<'_>, dir: &Path) -> Result<(), StoreError> {
+    fn stage(
+        &self,
+        unlock: Unlock<'_>,
+        dir: &Path,
+        ledger: &InvocationLedger,
+    ) -> Result<(), StoreError> {
         ensure_dir_empty(dir)?;
-        let parsed = parse_backup_v2(&self.bytes)?;
+        let parsed = parse_backup_v3(&self.bytes)?;
         let plain = match unlock {
             Unlock::Seed(seed) if self.manifest.backup_mode == BACKUP_MODE_MEK_SEED => {
                 let key = derive_backup_enc_key(seed, &self.manifest)?;
@@ -996,6 +980,7 @@ impl BackupReader {
                 ));
             }
         };
+        ledger.require(self.manifest.instance_uuid, self.manifest.ledger_watermark)?;
         stage_restore_files(&parsed, &plain, dir)
     }
 
@@ -1005,6 +990,7 @@ impl BackupReader {
         op: &crate::install::Install,
         keys: DerivedSubkeys,
         recipient: Option<&StoredKemSecret>,
+        ledger: Arc<InvocationLedger>,
     ) -> Result<KmsStore, StoreError> {
         if op.journal().instance != self.manifest.instance_uuid
             || op.journal().phase != crate::install::Phase::Preparing
@@ -1022,12 +1008,14 @@ impl BackupReader {
             Unlock::Recipient,
         );
         let staging = op.stage();
-        self.stage(unlock, &staging)?;
+        self.stage(unlock, &staging, &ledger)?;
         KmsStore::open_restored(
             &staging.join("state.redb"),
             keys,
             self.manifest.instance_uuid,
             op.journal().id,
+            self.manifest.ledger_watermark,
+            ledger,
         )
     }
 
@@ -1061,9 +1049,12 @@ impl BackupReader {
         keys: DerivedSubkeys,
         recipient: Option<&StoredKemSecret>,
         expected: &BackupIdentity,
+        ledger_path: &Path,
     ) -> Result<(BackupManifest, KmsStore), StoreError> {
+        self.verify_identity(expected)?;
+        let ledger = InvocationLedger::open(ledger_path, self.manifest.instance_uuid, &keys)?;
         let mut op = self.begin(dir, expected)?;
-        let staged = match self.stage_verified(&op, keys, recipient) {
+        let staged = match self.stage_verified(&op, keys, recipient, Arc::clone(&ledger)) {
             Ok(store) => store,
             Err(error @ StoreError::SchemaMismatch { .. }) => return Err(error),
             Err(error) => {
@@ -1075,9 +1066,13 @@ impl BackupReader {
         op.prepare()?;
         let generation = op.journal().id;
         op.publish(|target| {
-            let uuid =
-                KmsStore::verify_restored_offline(&target.join("state.redb"), &keys, generation)
-                    .map_err(std::io::Error::other)?;
+            let uuid = KmsStore::verify_restored_offline(
+                &target.join("state.redb"),
+                &keys,
+                generation,
+                &ledger,
+            )
+            .map_err(std::io::Error::other)?;
             if uuid != self.manifest.instance_uuid {
                 return Err(std::io::Error::other(
                     "installed database identity mismatch",
@@ -1086,7 +1081,7 @@ impl BackupReader {
             Ok(())
         })?;
         let lock = op.finish()?;
-        let store = KmsStore::open(&lock.dir().join("state.redb"), keys)?;
+        let store = KmsStore::open_with_ledger(&lock.dir().join("state.redb"), keys, ledger)?;
         Ok((self.manifest, store))
     }
 }
@@ -1097,8 +1092,9 @@ pub fn restore_encrypted_backup_verified(
     dir: &Path,
     pin: Option<(AlgId, &[u8])>,
     expected: &BackupIdentity,
+    ledger_path: &Path,
 ) -> Result<(BackupManifest, KmsStore), StoreError> {
-    BackupReader::open(path, pin)?.restore(dir, keys, None, expected)
+    BackupReader::open(path, pin)?.restore(dir, keys, None, expected, ledger_path)
 }
 
 pub fn restore_encrypted_backup_pq_hpke_verified(
@@ -1108,8 +1104,9 @@ pub fn restore_encrypted_backup_pq_hpke_verified(
     dir: &Path,
     pin: Option<(AlgId, &[u8])>,
     expected: &BackupIdentity,
+    ledger_path: &Path,
 ) -> Result<(BackupManifest, KmsStore), StoreError> {
-    BackupReader::open(path, pin)?.restore(dir, keys, Some(secret), expected)
+    BackupReader::open(path, pin)?.restore(dir, keys, Some(secret), expected, ledger_path)
 }
 
 #[cfg(test)]
@@ -1125,17 +1122,32 @@ mod snapshot_tests {
         let instance = Uuid::new_v4();
         let mek = random_locked::<32>(true)?;
         let keys = kms_core::derive_mek_subkeys(&mek, instance.as_bytes())?;
-        let store = KmsStore::create(&path, instance, keys, "pq-hybrid")?;
+        let store = KmsStore::create(
+            &path,
+            &path.with_extension("invocation.redb"),
+            instance,
+            keys,
+            "pq-hybrid",
+        )?;
         store.put_str_encrypted(T_POLICIES, "policies", "fixture", b"retained policy")?;
         let enough = 8 * 1024 * 1024;
-        assert!(!snapshot_db_bytes(&store, dir.path(), enough, || Ok(()))?.is_empty());
+        assert!(
+            !snapshot_db_bytes(&store, dir.path(), enough, || Ok(()))?
+                .0
+                .is_empty()
+        );
         assert!(matches!(
             snapshot_db_bytes(&store, dir.path(), 1, || Ok(())),
             Err(StoreError::BackupCapacity { limit_bytes: 1 })
         ));
         let names = std::fs::read_dir(dir.path())?.collect::<std::io::Result<Vec<_>>>()?;
-        assert_eq!(names.len(), 1);
-        assert_eq!(names[0].path(), path);
+        assert_eq!(names.len(), 2);
+        assert!(names.iter().any(|entry| entry.path() == path));
+        assert!(
+            names
+                .iter()
+                .any(|entry| entry.path() == path.with_extension("invocation.redb"))
+        );
         assert!(
             store
                 .get_str_encrypted(T_POLICIES, "policies", "fixture")?
@@ -1156,14 +1168,21 @@ mod snapshot_tests {
         let instance = Uuid::new_v4();
         let mek = random_locked::<32>(true)?;
         let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
-        let store = Arc::new(KmsStore::create(&db, instance, derive()?, "pq-hybrid")?);
+        let store = Arc::new(KmsStore::create(
+            &db,
+            &db.with_extension("invocation.redb"),
+            instance,
+            derive()?,
+            "pq-hybrid",
+        )?);
         let put = |store: &KmsStore, value: &[u8]| {
             store.put_str_encrypted(T_POLICIES, "policies", "fixture", value)
         };
         let get = |store: &KmsStore| store.get_str_encrypted(T_POLICIES, "policies", "fixture");
         put(&store, b"before")?;
-        let small_limit =
-            snapshot_db_bytes(&store, dir.path(), MAX_BACKUP_DB_BYTES, || Ok(()))?.len();
+        let small_limit = snapshot_db_bytes(&store, dir.path(), MAX_BACKUP_DB_BYTES, || Ok(()))?
+            .0
+            .len();
         put(&store, &vec![0xA5; small_limit])?;
         let result = create_backup(
             &store,
@@ -1180,7 +1199,7 @@ mod snapshot_tests {
             Err(StoreError::BackupCapacity { limit_bytes }) if limit_bytes == small_limit as u64
         ));
         assert!(!archive.exists());
-        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 3);
         put(&store, b"before")?;
 
         let written = create_backup(
@@ -1196,13 +1215,30 @@ mod snapshot_tests {
                     let (tx, rx) = std::sync::mpsc::channel();
                     let live = store.clone();
                     std::thread::spawn(move || {
-                        let _ = tx.send(put(&live, b"after"));
+                        let result = live
+                            .consume_aes_gcm_invocation(&[3; 16])
+                            .and_then(|()| put(&live, b"after"));
+                        let _ = tx.send(result);
                     });
                     rx.recv_timeout(std::time::Duration::from_secs(5))
                         .map_err(std::io::Error::other)?
                 })
             },
         )?;
+        assert_eq!(
+            get(&store)?.ok_or("live value missing")?.as_slice(),
+            b"after"
+        );
+        let live_watermark = store.read_ledger_watermark(&store.db().begin_read()?)?;
+        assert_eq!(
+            live_watermark.ledger_id,
+            written.manifest.ledger_watermark.ledger_id
+        );
+        assert_eq!(
+            live_watermark.reservation,
+            written.manifest.ledger_watermark.reservation + 1
+        );
+        drop(store);
         let restored = tempfile::tempdir()?;
         kms_os::set_private_path_permissions(restored.path(), 0o700)?;
         let (_, recovered) = restore_encrypted_backup_verified(
@@ -1211,15 +1247,59 @@ mod snapshot_tests {
             restored.path(),
             None,
             &written.identity,
+            &db.with_extension("invocation.redb"),
         )?;
-        assert_eq!(
-            get(&store)?.ok_or("live value missing")?.as_slice(),
-            b"after"
-        );
         assert_eq!(
             get(&recovered)?.ok_or("snapshot value missing")?.as_slice(),
             b"before"
         );
+        assert_eq!(
+            recovered.read_ledger_watermark(&recovered.db().begin_read()?)?,
+            live_watermark
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn backup_publication_race_keeps_destination_and_staged_identity()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let db = dir.path().join("state.redb");
+        let seal = dir.path().join("sealed.mek");
+        let archive = dir.path().join("backup.rkmsbak");
+        let custody = dir.path().join("custody");
+        kms_os::offline::create_private(&seal, b"synthetic seal")?;
+        kms_os::offline::private_dir(&custody)?;
+        let instance = Uuid::new_v4();
+        let mek = random_locked::<32>(true)?;
+        let store = KmsStore::create(
+            &db,
+            &db.with_extension("invocation.redb"),
+            instance,
+            kms_core::derive_mek_subkeys(&mek, instance.as_bytes())?,
+            "pq-hybrid",
+        )?;
+        let result = create_backup(
+            &store,
+            &db,
+            &seal,
+            &archive,
+            0,
+            hex::encode([0; 48]),
+            BackupOptions {
+                identity_dir: Some(&custody),
+                ..BackupOptions::default()
+            },
+            |store, parent| {
+                kms_os::offline::create_private(&archive, b"won publication race")?;
+                snapshot_db_bytes(store, parent, MAX_BACKUP_DB_BYTES, || Ok(()))
+            },
+        );
+        assert!(matches!(result, Err(StoreError::BackupPending(_))));
+        assert_eq!(std::fs::read(&archive)?, b"won publication race");
+        assert_eq!(std::fs::read_dir(&custody)?.count(), 1);
+        assert_eq!(store.backup_health(None, 24)?.status, "pending");
         Ok(())
     }
 
@@ -1237,6 +1317,7 @@ mod snapshot_tests {
         let mek = random_locked::<32>(true)?;
         let store = KmsStore::create(
             &db,
+            &db.with_extension("invocation.redb"),
             instance,
             kms_core::derive_mek_subkeys(&mek, instance.as_bytes())?,
             "pq-hybrid",
@@ -1266,7 +1347,7 @@ mod snapshot_tests {
             })
         ));
         assert!(!archive.exists());
-        assert_eq!(std::fs::read_dir(dir.path())?.count(), 2);
+        assert_eq!(std::fs::read_dir(dir.path())?.count(), 3);
         store.put_str_encrypted(T_POLICIES, "policies", "live", b"after capacity error")?;
         assert!(
             store

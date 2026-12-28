@@ -1,5 +1,4 @@
-use std::borrow::Cow;
-
+use kms_core::AlgId;
 use serde::{Deserialize, Serialize};
 
 /// Global cryptographic policy presets enforced at BOTH key creation and runtime use
@@ -12,7 +11,7 @@ pub enum PqcPreset {
     /// Default: requires PQC for new keys; allows existing classical keys for Decrypt/Verify only.
     #[default]
     PqHybrid,
-    /// Requires the CNSA 2.0 preset's algorithm floor. Core support is checked separately.
+    /// Requires the CNSA 2.0 preset's algorithm floor.
     Cnsa2,
     /// Executes all calls but attaches `"policy_warning": "NON_PQC_KEY_USED"` to audit logs.
     AuditWarn,
@@ -34,69 +33,10 @@ pub enum AlgCheck {
     Deny(String),
 }
 
-/// Normalizes algorithm aliases to canonical uppercase hyphenated names.
-///
-/// Note: `"X-WING"` is intentionally NOT aliased to `HYBRID-X25519-MLKEM768`, because the
-/// workspace hybrid uses an HKDF-SHA-384 combiner rather than draft-connolly-cfrg-xwing-kem
-/// (`0x647A` / SHAKE256).
-pub fn normalize_algorithm_name(alg_name: &str) -> Cow<'static, str> {
-    let normalized = alg_name.trim().to_ascii_uppercase().replace('_', "-");
-    let canonical = match normalized.as_str() {
-        "AES-256-GCM" | "AES256GCM" => "AES-256-GCM",
-        "AES-128-GCM" | "AES128GCM" | "AES-128-GCM-LEGACY" => "AES-128-GCM",
-        "ML-KEM-768" | "MLKEM768" => "ML-KEM-768",
-        "ML-KEM-1024" | "MLKEM1024" => "ML-KEM-1024",
-        "MLKEM768-P256" | "ML-KEM-768-P256" => "MLKEM768-P256",
-        "MLKEM1024-P384" | "ML-KEM-1024-P384" => "MLKEM1024-P384",
-        "HYBRID-X25519-MLKEM768" | "X25519-MLKEM768" | "X25519MLKEM768" => "HYBRID-X25519-MLKEM768",
-        "ML-DSA-44" | "MLDSA44" => "ML-DSA-44",
-        "ML-DSA-65" | "MLDSA65" => "ML-DSA-65",
-        "ML-DSA-87" | "MLDSA87" => "ML-DSA-87",
-        "SLH-DSA-128S" | "SLHDSA128S" => "SLH-DSA-128S",
-        "SLH-DSA-128F" | "SLHDSA128F" => "SLH-DSA-128F",
-        "SLH-DSA-256S" | "SLHDSA256S" => "SLH-DSA-256S",
-        "SLH-DSA-256F" | "SLHDSA256F" => "SLH-DSA-256F",
-        "ECDSA-P384-SHA384" | "ECDSA-P384" => "ECDSA-P384-SHA384",
-        "HMAC-SHA-384" | "HMAC-SHA384" => "HMAC-SHA-384",
-        "HMAC-SHA-512" | "HMAC-SHA512" => "HMAC-SHA-512",
-        "SHA-384" | "SHA384" => "SHA-384",
-        "SHA-512" | "SHA512" => "SHA-512",
-        _ => return Cow::Owned(normalized),
-    };
-    Cow::Borrowed(canonical)
-}
-
-/// Pure-logic evaluation using canonical algorithm names (keeps `kms-policy` free of crypto deps).
-pub fn evaluate_algorithm(preset: PqcPreset, alg_name: &str, op: CryptoOpKind) -> AlgCheck {
-    let canonical = normalize_algorithm_name(alg_name);
-    let is_cnsa2 = matches!(
-        canonical.as_ref(),
-        "AES-256-GCM"
-            | "ML-KEM-1024"
-            | "MLKEM1024-P384"
-            | "ML-DSA-87"
-            | "SLH-DSA-256S"
-            | "SLH-DSA-256F"
-            | "HMAC-SHA-384"
-            | "HMAC-SHA-512"
-            | "SHA-384"
-            | "SHA-512"
-    );
-    let is_pqc = is_cnsa2
-        || matches!(
-            canonical.as_ref(),
-            "ML-KEM-768"
-                | "MLKEM768-P256"
-                | "HYBRID-X25519-MLKEM768"
-                | "ML-DSA-44"
-                | "ML-DSA-65"
-                | "SLH-DSA-128S"
-                | "SLH-DSA-128F"
-                | "SHA3-256"
-                | "SHA3-384"
-                | "SHA3-512"
-        );
-    let is_classical_or_weak = !is_pqc;
+/// Evaluates a managed algorithm against the active preset.
+pub fn evaluate_algorithm(preset: PqcPreset, algorithm: AlgId, op: CryptoOpKind) -> AlgCheck {
+    let alg_name = algorithm.as_str();
+    let is_classical_or_weak = !algorithm.is_pqc_compliant();
 
     match preset {
         PqcPreset::PqStrict => {
@@ -109,9 +49,9 @@ pub fn evaluate_algorithm(preset: PqcPreset, alg_name: &str, op: CryptoOpKind) -
             }
         }
         PqcPreset::Cnsa2 => {
-            if !is_cnsa2 {
+            if !algorithm.is_cnsa2_compliant() {
                 AlgCheck::Deny(format!(
-                    "preset `cnsa-2.0` requires NIST Category 5 algorithm; refused `{alg_name}`"
+                    "preset `cnsa2` requires NIST Category 5 algorithm; refused `{alg_name}`"
                 ))
             } else {
                 AlgCheck::Allow

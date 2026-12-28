@@ -68,30 +68,31 @@ impl AlgId {
         }
     }
 
-    /// Parses a human-readable CLI/API algorithm identifier.
+    const APPLICATION_ALGORITHMS: [Self; 14] = [
+        Self::Aes256Gcm,
+        Self::Aes128GcmLegacy,
+        Self::MlKem768,
+        Self::MlKem1024,
+        Self::MlKem768P256,
+        Self::MlKem1024P384,
+        Self::HybridX25519MlKem768,
+        Self::MlDsa44,
+        Self::MlDsa65,
+        Self::MlDsa87,
+        Self::Ed25519,
+        Self::EcdsaP384Sha384,
+        Self::HmacSha384,
+        Self::HmacSha512,
+    ];
+
+    /// Parses an exact, case-sensitive application algorithm name.
     pub fn parse_name(name: &str) -> Option<Self> {
-        match name.to_ascii_uppercase().as_str() {
-            "AES-256-GCM" | "AES_256_GCM" | "AES256GCM" => Some(Self::Aes256Gcm),
-            "AES-128-GCM" | "AES_128_GCM" => Some(Self::Aes128GcmLegacy),
-            "ML-KEM-768" | "ML_KEM_768" | "MLKEM768" => Some(Self::MlKem768),
-            "ML-KEM-1024" | "ML_KEM_1024" | "MLKEM1024" => Some(Self::MlKem1024),
-            "MLKEM768-P256" | "ML_KEM_768_P256" => Some(Self::MlKem768P256),
-            "MLKEM1024-P384" | "ML_KEM_1024_P384" => Some(Self::MlKem1024P384),
-            "HYBRID-X25519-MLKEM768" | "X25519-MLKEM768" | "X25519MLKEM768" => {
-                Some(Self::HybridX25519MlKem768)
-            }
-            "ML-DSA-44" | "ML_DSA_44" | "MLDSA44" => Some(Self::MlDsa44),
-            "ML-DSA-65" | "ML_DSA_65" | "MLDSA65" => Some(Self::MlDsa65),
-            "ML-DSA-87" | "ML_DSA_87" | "MLDSA87" => Some(Self::MlDsa87),
-            "ED25519" => Some(Self::Ed25519),
-            "ECDSA-P384-SHA384" | "ECDSA-P384" | "ECDSA_P384_SHA384" => Some(Self::EcdsaP384Sha384),
-            "HMAC-SHA-384" | "HMAC_SHA384" => Some(Self::HmacSha384),
-            "HMAC-SHA-512" | "HMAC_SHA512" => Some(Self::HmacSha512),
-            _ => None,
-        }
+        Self::APPLICATION_ALGORITHMS
+            .into_iter()
+            .find(|algorithm| algorithm.as_str() == name)
     }
 
-    /// Canonical wire name used in audit logs and API JSON payloads.
+    /// Canonical application name used in CLI, configuration, API JSON, and audit logs.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Aes256Gcm => "AES-256-GCM",

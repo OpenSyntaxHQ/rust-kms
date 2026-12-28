@@ -23,7 +23,7 @@ use kms_seal::{
     Argon2idSealProvider, Pbkdf2SealProvider, SealProvider, SealedMekFile, ShamirMetadata,
     ShamirSealProvider, UnsealInput,
 };
-use kms_store::{KmsStore, META_PQC_PRESET, RecoveryVerifier, T_POLICIES};
+use kms_store::{KmsStore, META_PQC_PRESET, RecoveryVerifier, StoreError, T_POLICIES};
 use kms_transport::{
     AppState, AuthBindings, BackupRuntimeConfig, LifecycleController, UnsealReq, UnsealedServices,
     build_router,
@@ -81,6 +81,7 @@ enum UnsealMode {
 #[serde(deny_unknown_fields)]
 struct DaemonConfig {
     data_dir: PathBuf,
+    invocation_ledger_path: PathBuf,
     audit_dir: PathBuf,
     socket_path: PathBuf,
     policy_dir: Option<PathBuf>,
@@ -99,6 +100,7 @@ struct DaemonConfig {
     backup_max_age_hours: u64,
     #[serde(default)]
     backup_dir: Option<PathBuf>,
+    backup_identity_dir: Option<PathBuf>,
     #[serde(default)]
     audit_hmac_key_file: Option<PathBuf>,
     #[serde(default)]
@@ -354,23 +356,36 @@ fn notify_systemd_watchdog() {
 #[cfg(not(target_os = "linux"))]
 fn notify_systemd_watchdog() {}
 
-fn reconcile_pqc_preset(store: &KmsStore, cfg_preset: PqcPreset) -> PqcPreset {
-    if let Ok(Some(raw)) = store.get_meta(META_PQC_PRESET)
-        && let Ok(s) = std::str::from_utf8(&raw)
-    {
-        let quoted = format!("\"{s}\"");
-        if let Ok(stored) = serde_json::from_str::<PqcPreset>(&quoted) {
-            if stored != cfg_preset {
-                tracing::warn!(
-                    stored = ?stored,
-                    configured = ?cfg_preset,
-                    "using stored META_PQC_PRESET from state.redb; update via PUT /v1/pqc-preset to change"
-                );
-            }
-            return stored;
-        }
+#[derive(Debug, thiserror::Error)]
+enum PresetLookupError {
+    #[error("cannot read the authenticated PQC preset: {0}")]
+    Read(#[from] StoreError),
+    #[error("stored PQC preset is not valid UTF-8")]
+    Utf8(#[from] std::str::Utf8Error),
+    #[error("stored PQC preset is unrecognized")]
+    Invalid,
+}
+
+fn reconcile_pqc_preset(
+    stored: Result<Option<Vec<u8>>, StoreError>,
+    cfg_preset: PqcPreset,
+) -> Result<PqcPreset, PresetLookupError> {
+    let Some(raw) = stored? else {
+        return Ok(cfg_preset);
+    };
+    let name = std::str::from_utf8(&raw)?;
+    let stored = PqcPreset::deserialize(
+        serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name),
+    )
+    .map_err(|_| PresetLookupError::Invalid)?;
+    if stored != cfg_preset {
+        tracing::warn!(
+            stored = ?stored,
+            configured = ?cfg_preset,
+            "using stored META_PQC_PRESET from state.redb; update via PUT /v1/pqc-preset to change"
+        );
     }
-    cfg_preset
+    Ok(stored)
 }
 
 fn open_services(
@@ -384,8 +399,12 @@ fn open_services(
     let db_path = cfg.data_dir.join("state.redb");
     let subkeys = derive_mek_subkeys(&mek, instance_uuid.as_bytes()).map_err(|e| e.to_string())?;
     drop(mek); // Immediately zeroize & unlock MEK after deriving subkeys.
-    let store = Arc::new(KmsStore::open(&db_path, subkeys).map_err(|e| e.to_string())?);
-    let effective_preset = reconcile_pqc_preset(&store, cfg.pqc_preset);
+    let store = Arc::new(
+        KmsStore::open(&db_path, &cfg.invocation_ledger_path, subkeys)
+            .map_err(|e| e.to_string())?,
+    );
+    let effective_preset = reconcile_pqc_preset(store.get_meta(META_PQC_PRESET), cfg.pqc_preset)
+        .map_err(|error| error.to_string())?;
     let keys = Arc::new(KeyManager::new(store.clone(), effective_preset));
     let leases = Arc::new(LeaseManager::load(store.clone()).map_err(|e| e.to_string())?);
 
@@ -427,11 +446,13 @@ fn open_services(
 
 struct DaemonLifecycle {
     data_dir: PathBuf,
+    invocation_ledger_path: PathBuf,
     audit_dir: PathBuf,
     pqc_preset: PqcPreset,
     audit_max_segment_bytes: u64,
     audit_rotate_daily: bool,
     backup_dir: Option<PathBuf>,
+    backup_identity_dir: Option<PathBuf>,
     backup_signing_key_alias: Option<String>,
     audit_hmac_key: Option<Arc<Zeroizing<[u8; 48]>>>,
     tpm_tcti: Option<String>,
@@ -460,6 +481,7 @@ impl LifecycleController for DaemonLifecycle {
             data_dir: self.data_dir.clone(),
             audit_dir: self.audit_dir.clone(),
             backup_dir: self.backup_dir.clone(),
+            backup_identity_dir: self.backup_identity_dir.clone(),
             recipient_kem: self.recipient_kem.clone(),
             audit_hmac_key: self.audit_hmac_key.clone(),
             signing_key_alias: self.backup_signing_key_alias.clone(),
@@ -471,9 +493,11 @@ impl std::fmt::Debug for DaemonLifecycle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("DaemonLifecycle")
             .field("data_dir", &self.data_dir)
+            .field("invocation_ledger_path", &self.invocation_ledger_path)
             .field("audit_dir", &self.audit_dir)
             .field("pqc_preset", &self.pqc_preset)
             .field("backup_dir", &self.backup_dir)
+            .field("backup_identity_dir", &self.backup_identity_dir)
             .field(
                 "audit_hmac_key",
                 &self.audit_hmac_key.as_ref().map(|_| "[REDACTED]"),
@@ -708,9 +732,12 @@ async fn run_daemon(
     {
         verify_readonly_config_dir(pdir)?;
     }
-    if let Some(bdir) = cfg.backup_dir.as_ref() {
-        verify_private_dir_mode(bdir, 0o077)?;
-    }
+
+    let mut managed_dirs = vec![instance_lock.dir(), cfg.audit_dir.as_path()];
+    managed_dirs.extend(cfg.backup_dir.as_deref());
+    managed_dirs.extend(cfg.backup_identity_dir.as_deref());
+    let invocation_ledger_path =
+        kms_os::offline::private_file_path_outside(&cfg.invocation_ledger_path, &managed_dirs)?;
 
     let recipient_kem = parse_recipient_kem(
         cfg.backup_recipient_alg.as_deref(),
@@ -729,16 +756,21 @@ async fn run_daemon(
         .transpose()?;
     let lifecycle = Arc::new(DaemonLifecycle {
         data_dir: cfg.data_dir.clone(),
+        invocation_ledger_path,
         audit_dir: cfg.audit_dir.clone(),
         pqc_preset: cfg.pqc_preset,
         audit_max_segment_bytes: cfg.audit_max_segment_bytes,
         audit_rotate_daily: cfg.audit_rotate_daily,
         backup_dir: cfg.backup_dir.clone(),
+        backup_identity_dir: cfg.backup_identity_dir.clone(),
         backup_signing_key_alias: cfg.backup_signing_key_alias.clone(),
         audit_hmac_key: audit_hmac_key.map(Arc::new),
         tpm_tcti: cfg.tpm_tcti.clone(),
         recipient_kem,
     });
+    if let Some(config) = lifecycle.backup_config() {
+        config.backup_directories()?;
+    }
 
     let file_policies = load_policies_from_dir(cfg.policy_dir.as_ref())
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
@@ -751,7 +783,10 @@ async fn run_daemon(
 
     let sealed_path = cfg.data_dir.join("sealed.mek");
     let known_uuid = match std::fs::symlink_metadata(&sealed_path) {
-        Ok(_) => read_sealed_header(&sealed_path)?.instance_uuid,
+        Ok(_) => {
+            open_verified_private_file(&lifecycle.invocation_ledger_path)?;
+            read_sealed_header(&sealed_path)?.instance_uuid
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Uuid::nil(),
         Err(e) => return Err(e.into()),
     };
@@ -1372,10 +1407,171 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 mod tests {
     use super::*;
 
+    fn fixture_lifecycle(root: &Path) -> DaemonLifecycle {
+        DaemonLifecycle {
+            data_dir: root.to_path_buf(),
+            invocation_ledger_path: root.join("invocations.redb"),
+            audit_dir: root.join("audit"),
+            pqc_preset: PqcPreset::AuditWarn,
+            audit_max_segment_bytes: DEFAULT_SEGMENT_MAX_BYTES,
+            audit_rotate_daily: false,
+            backup_dir: None,
+            backup_identity_dir: None,
+            backup_signing_key_alias: None,
+            audit_hmac_key: None,
+            tpm_tcti: None,
+            recipient_kem: None,
+        }
+    }
+
+    fn open_fixture_services(
+        lifecycle: &DaemonLifecycle,
+        uuid: Uuid,
+        mek: kms_os::LockedBuf<32>,
+    ) -> Result<UnsealedServices, String> {
+        open_services(
+            lifecycle,
+            uuid,
+            mek,
+            Arc::new(AuthBindings::default()),
+            Arc::new(RwLock::new(Vec::new())),
+            &AtomicBool::new(false),
+        )
+    }
+
+    #[test]
+    fn preset_algorithm_contract_uses_authenticated_preset()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let cfg = fixture_lifecycle(dir.path());
+        let uuid = Uuid::new_v4();
+        let mek = kms_core::random_locked::<32>(true)?;
+        drop(KmsStore::create(
+            &cfg.data_dir.join("state.redb"),
+            &cfg.invocation_ledger_path,
+            uuid,
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
+            "pq-strict",
+        )?);
+        let services = open_fixture_services(&cfg, uuid, mek)?;
+        assert_eq!(services.keys.pqc_preset(), PqcPreset::PqStrict);
+        Ok(())
+    }
+
+    #[test]
+    fn preset_algorithm_contract_fallback_requires_successful_absence()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            reconcile_pqc_preset(Ok(None), PqcPreset::PqHybrid)?,
+            PqcPreset::PqHybrid
+        );
+        let unreadable = Err(StoreError::Io(std::io::Error::other(
+            "injected metadata read error",
+        )));
+        assert!(matches!(
+            reconcile_pqc_preset(unreadable, PqcPreset::AuditWarn),
+            Err(PresetLookupError::Read(StoreError::Io(_)))
+        ));
+        for (raw, preset) in [
+            ("pq-strict", PqcPreset::PqStrict),
+            ("pq-hybrid", PqcPreset::PqHybrid),
+            ("cnsa2", PqcPreset::Cnsa2),
+            ("audit-warn", PqcPreset::AuditWarn),
+        ] {
+            assert_eq!(
+                reconcile_pqc_preset(Ok(Some(raw.as_bytes().to_vec())), PqcPreset::AuditWarn)?,
+                preset
+            );
+            assert_eq!(serde_json::to_value(preset)?, raw);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preset_algorithm_contract_recipient_config_uses_application_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let alg = AlgId::HybridX25519MlKem768;
+        let secret = kms_core::generate_kem_keypair(alg)?;
+        let public_key = secret.public_key_bytes();
+        let encoded = B64.encode(&public_key);
+        assert_eq!(
+            parse_recipient_kem(Some(alg.as_str()), Some(&encoded))?,
+            Some((alg, public_key))
+        );
+        for rejected in ["X25519MLKEM768", "X25519-MLKEM768", "X-WING"] {
+            assert!(parse_recipient_kem(Some(rejected), Some(&encoded)).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preset_algorithm_contract_rejects_invalid_authenticated_bytes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for value in [b"unknown".as_slice(), b"\xff", b"", br"pq-\u0073trict"] {
+            let dir = tempfile::tempdir()?;
+            kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+            let cfg = fixture_lifecycle(dir.path());
+            let uuid = Uuid::new_v4();
+            let mek = kms_core::random_locked::<32>(true)?;
+            let store = KmsStore::create(
+                &cfg.data_dir.join("state.redb"),
+                &cfg.invocation_ledger_path,
+                uuid,
+                derive_mek_subkeys(&mek, uuid.as_bytes())?,
+                "pq-strict",
+            )?;
+            store.put_meta(META_PQC_PRESET, value)?;
+            drop(store);
+            assert!(
+                open_fixture_services(&cfg, uuid, mek).is_err(),
+                "startup accepted a malformed authenticated preset"
+            );
+            assert!(!cfg.audit_dir.exists());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn preset_algorithm_contract_rejects_missing_or_corrupt_required_row()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for missing in [true, false] {
+            let dir = tempfile::tempdir()?;
+            kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+            let cfg = fixture_lifecycle(dir.path());
+            let uuid = Uuid::new_v4();
+            let mek = kms_core::random_locked::<32>(true)?;
+            let path = cfg.data_dir.join("state.redb");
+            drop(KmsStore::create(
+                &path,
+                &cfg.invocation_ledger_path,
+                uuid,
+                derive_mek_subkeys(&mek, uuid.as_bytes())?,
+                "pq-strict",
+            )?);
+            let db = redb::Database::open(&path)?;
+            let txn = db.begin_write()?;
+            {
+                let mut meta = txn.open_table(kms_store::T_META)?;
+                if missing {
+                    meta.remove(META_PQC_PRESET)?;
+                } else {
+                    meta.insert(META_PQC_PRESET, b"corrupt".as_slice())?;
+                }
+            }
+            txn.commit()?;
+            drop(db);
+            assert!(open_fixture_services(&cfg, uuid, mek).is_err());
+            assert!(!cfg.audit_dir.exists());
+        }
+        Ok(())
+    }
+
     #[test]
     fn removed_auth_configuration_fails_closed() {
         let base = r#"
 data_dir = "data"
+invocation_ledger_path = "custody/invocations.redb"
 audit_dir = "audit"
 socket_path = "socket"
 "#;
@@ -1394,6 +1590,7 @@ socket_path = "socket"
     fn removed_pcr_configuration_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
         let base = r#"
 data_dir = "data"
+invocation_ledger_path = "custody/invocations.redb"
 audit_dir = "audit"
 socket_path = "socket"
 unseal_mode = "tpm2"

@@ -1260,9 +1260,12 @@ dependencies = [
  "kms-store",
  "kms-transport",
  "libc",
+ "redb",
  "sd-notify",
  "serde",
  "serde_json",
+ "tempfile",
+ "thiserror",
  "tokio",
  "toml",
  "tracing",
@@ -1307,6 +1310,7 @@ dependencies = [
 name = "kms-policy"
 version = "0.1.0"
 dependencies = [
+ "kms-core",
  "serde",
  "thiserror",
  "toml",

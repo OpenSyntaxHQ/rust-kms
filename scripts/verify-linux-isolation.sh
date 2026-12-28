@@ -106,6 +106,10 @@ cleanup_created() {
 }
 
 TMPDIR_ISO="$(mktemp -d /tmp/rust-kms-iso-XXXXXX)"
+BACKUP_DIR=/var/backups/rust-kms
+IDENTITY_DIR=/var/backups/rust-kms-identities
+LEDGER_DIR=/var/lib/rust-kms-invocations
+LEDGER="$LEDGER_DIR/invocations.redb"
 SHARES_DIR=""
 trap 'RC=$?; if [ "$RC" -ne 0 ]; then echo "=== DIAGNOSTICS (rc=$RC) ==="; journalctl -u rust-kms.service -u rust-kms.socket --no-pager -n 40 2>/dev/null || true; dmesg | grep -i apparmor | tail -n 20 2>/dev/null || true; fi; rm -rf "$TMPDIR_ISO"; if [ -n "$SHARES_DIR" ]; then rm -rf "$SHARES_DIR"; fi; if [ "$CLEANUP" = "1" ]; then cleanup_created; fi' EXIT
 
@@ -139,12 +143,14 @@ record_file_if_new /usr/local/bin/kms-cli
 install -m 0755 -o root -g root target/release/kms-daemon /usr/local/bin/kms-daemon
 install -m 0755 -o root -g root target/release/kms-cli /usr/local/bin/kms-cli
 
-for d in /etc/rust-kms /etc/rust-kms/policies /var/lib/rust-kms /var/log/rust-kms; do
+for d in /etc/rust-kms /etc/rust-kms/policies /var/lib/rust-kms /var/log/rust-kms "$BACKUP_DIR" "$IDENTITY_DIR" "$LEDGER_DIR"; do
   record_dir_if_new "$d"
 done
 install -d -m 0750 -o root -g kms /etc/rust-kms /etc/rust-kms/policies
 install -d -m 0700 -o kms -g kms /var/lib/rust-kms
 install -d -m 2750 -o kms -g kms-audit /var/log/rust-kms
+install -d -m 0700 -o kms -g kms "$BACKUP_DIR" "$IDENTITY_DIR" "$LEDGER_DIR"
+record_file_if_new "$LEDGER"
 rm -f /var/lib/rust-kms/sealed.mek /var/lib/rust-kms/state.redb /var/log/rust-kms/audit-*.ndjson /var/log/rust-kms/audit.lock
 
 record_file_if_new /etc/rust-kms/policies/default.toml
@@ -159,6 +165,18 @@ actions = ["kms:Unseal", "kms:Seal", "kms:ListKeys", "kms:CreateKey", "kms:Encry
 EOF
 chown root:kms /etc/rust-kms/policies/default.toml
 chmod 0640 /etc/rust-kms/policies/default.toml
+record_file_if_new /etc/rust-kms/policies/backup.toml
+cat > /etc/rust-kms/policies/backup.toml <<'EOF'
+policy_version = 1
+name = "isolation-backup"
+principals = ["admin:root"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:Backup"]
+EOF
+chown root:kms /etc/rust-kms/policies/backup.toml
+chmod 0640 /etc/rust-kms/policies/backup.toml
 
 INIT_OUT="$TMPDIR_ISO/init.out"
 SHARES_DIR="$(sudo -u kms mktemp -d /tmp/rust-kms-iso-shares-XXXXXX)"
@@ -166,6 +184,7 @@ SHARES_DIR="$(sudo -u kms mktemp -d /tmp/rust-kms-iso-shares-XXXXXX)"
 # shellcheck disable=SC2024
 sudo -u kms /usr/local/bin/kms-cli init \
   --data-dir /var/lib/rust-kms \
+  --invocation-ledger-path "$LEDGER" \
   --audit-dir /var/log/rust-kms \
   --threshold 2 --shares 3 --pqc-preset pq-hybrid --shares-output-file "$SHARES_DIR/recovery.shares" > "$INIT_OUT"
 INSTANCE_UUID="$(sed -n 's/.*instance_uuid=\([^ ]*\).*/\1/p' "$INIT_OUT" | head -n1)"
@@ -174,7 +193,10 @@ APP_UID="$(id -u kms-probe-app)"
 record_file_if_new /etc/rust-kms/config.toml
 cat > /etc/rust-kms/config.toml <<EOF
 data_dir = "/var/lib/rust-kms"
+invocation_ledger_path = "$LEDGER"
 audit_dir = "/var/log/rust-kms"
+backup_dir = "$BACKUP_DIR"
+backup_identity_dir = "$IDENTITY_DIR"
 socket_path = "/run/rust-kms/kms.sock"
 policy_dir = "/etc/rust-kms/policies"
 pqc_preset = "pq-hybrid"
@@ -200,8 +222,12 @@ if [ ! -e /etc/apparmor.d/usr.local.bin.kms-daemon ]; then
   INSTALLED_APPARMOR=1
 fi
 install -m 0644 -o root -g root deploy/linux/rust-kms.socket /etc/systemd/system/rust-kms.socket
-install -m 0644 -o root -g root deploy/linux/rust-kms.service /etc/systemd/system/rust-kms.service
-install -m 0644 -o root -g root deploy/linux/apparmor/usr.local.bin.kms-daemon /etc/apparmor.d/usr.local.bin.kms-daemon
+sed 's/^#   ReadWritePaths=\/var\/backups/ReadWritePaths=\/var\/backups/' \
+  deploy/linux/rust-kms.service > "$TMPDIR_ISO/rust-kms.service"
+sed -E 's|^  # ((link subset )?/var/backups/rust-kms.*)|  \1|' \
+  deploy/linux/apparmor/usr.local.bin.kms-daemon > "$TMPDIR_ISO/kms-apparmor"
+install -m 0644 -o root -g root "$TMPDIR_ISO/rust-kms.service" /etc/systemd/system/rust-kms.service
+install -m 0644 -o root -g root "$TMPDIR_ISO/kms-apparmor" /etc/apparmor.d/usr.local.bin.kms-daemon
 apparmor_parser -r /etc/apparmor.d/usr.local.bin.kms-daemon
 systemctl daemon-reload
 
@@ -360,8 +386,21 @@ systemctl is-active --quiet rust-kms.service
 /usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock status >/dev/null
 echo "PASS: recovered and re-unsealed after SIGKILL (old=$OLD_PID new=$NEW_PID)"
 
-echo "=== Step 8: Graceful SIGTERM shutdown + audit chain verify ==="
+echo "=== Step 8: Publish an archive under AppArmor and verify offline recovery ==="
+ARCHIVE="$BACKUP_DIR/$(basename "$TMPDIR_ISO").rkmsbak"
+record_file_if_new "$ARCHIVE"
+/usr/local/bin/kms-cli --socket /run/rust-kms/kms.sock backup --output "$ARCHIVE" >/dev/null
+DIGEST="$(sha384sum < "$ARCHIVE")"
+ORIGIN_IDENTITY="$IDENTITY_DIR/${DIGEST%% *}.identity"
+CREATED_FILES+=("$ORIGIN_IDENTITY")
+install -m 0600 -o kms -g kms "$ORIGIN_IDENTITY" "$SHARES_DIR/retained.identity"
 systemctl stop rust-kms.service
 grep -q "kms:DaemonShutdown" /var/log/rust-kms/audit-*.ndjson
 /usr/local/bin/kms-cli audit verify --dir /var/log/rust-kms --instance-uuid "$INSTANCE_UUID"
-echo "ALL SYSTEMD + APPARMOR 5.0 + EACCES + HARDENING + SIGKILL CHECKS PASSED."
+cp -a /var/log/rust-kms "$SHARES_DIR/retained-audit"
+sudo -u kms /usr/local/bin/kms-cli restore --input "$ARCHIVE" \
+  --invocation-ledger-path "$LEDGER" \
+  --backup-identity-file "$SHARES_DIR/retained.identity" --audit-dir "$SHARES_DIR/retained-audit" \
+  --shamir-shares-file "$SHARES_DIR/recovery.shares" --target-dir "$SHARES_DIR/restore" \
+  | grep -F "RESTORE VERIFIED"
+echo "ALL SYSTEMD + APPARMOR 5.0 + EACCES + HARDENING + SIGKILL + BACKUP CHECKS PASSED."

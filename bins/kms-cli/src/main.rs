@@ -32,7 +32,8 @@ use kms_seal::{
 use kms_store::backup::{BACKUP_MODE_PQ_HPKE, BackupReader};
 use kms_store::install::{Install, Kind};
 use kms_store::{
-    BackupIdentity, MAX_RECOVERY_EVIDENCE_BYTES, RecoveryEvidence, RecoveryReceipt, StoreError,
+    BackupIdentity, InvocationLedger, MAX_RECOVERY_EVIDENCE_BYTES, RecoveryEvidence,
+    RecoveryReceipt, StoreError,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -41,8 +42,6 @@ const MAX_SECRET_INPUT_BYTES: u64 = 64 * 1024;
 const MAX_KEY_FILE_BYTES: u64 = 256;
 const MAX_STEP_UP_TOKEN_BYTES: u64 = 256;
 const MAX_APPROVAL_BYTES: u64 = 4096;
-#[cfg(all(target_os = "linux", feature = "tpm2"))]
-const MAX_SEALED_MEK_BYTES: u64 = 1024 * 1024;
 
 fn sha384_file(path: &Path) -> Result<[u8; 48], std::io::Error> {
     let f = std::fs::File::open(path)?;
@@ -80,6 +79,9 @@ enum Commands {
     Init {
         #[arg(long)]
         data_dir: PathBuf,
+        /// New AES-GCM invocation ledger in independently provisioned private custody.
+        #[arg(long)]
+        invocation_ledger_path: PathBuf,
         #[arg(long)]
         audit_dir: PathBuf,
         #[arg(long, default_value_t = 3)]
@@ -127,7 +129,7 @@ enum Commands {
     Backup {
         #[arg(long)]
         output: PathBuf,
-        /// Save the origin's backup identity to a new file for independent retention.
+        /// Export the origin's backup identity after an acknowledged backup.
         #[arg(long)]
         identity_output_file: Option<PathBuf>,
         #[command(flatten)]
@@ -172,6 +174,9 @@ enum Commands {
     Restore {
         #[arg(long)]
         input: PathBuf,
+        /// Current independently retained AES-GCM invocation ledger.
+        #[arg(long)]
+        invocation_ledger_path: PathBuf,
         /// The independently retained identity and audit checkpoint for this archive.
         #[arg(long)]
         backup_identity_file: PathBuf,
@@ -882,26 +887,7 @@ fn run_with_secrets(
 }
 
 fn ensure_non_symlink_dir(dir: &Path, mode: u32) -> Result<(), Box<dyn std::error::Error>> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(format!("`{}` must be a non-symlink directory", dir.display()).into());
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(mode);
-            }
-            builder.create(dir)?;
-            #[cfg(target_os = "windows")]
-            kms_os::set_private_path_permissions(dir, mode)?;
-        }
-        Err(e) => return Err(e.into()),
-    }
+    kms_os::offline::create_directory_tree(dir, mode)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -938,6 +924,7 @@ fn ensure_non_symlink_dir(dir: &Path, mode: u32) -> Result<(), Box<dyn std::erro
         dir_file.set_permissions(std::fs::Permissions::from_mode(effective_mode))?;
         let forbidden = if (mode & 0o077) == 0 { 0o077 } else { 0o027 };
         verify_private_dir_mode(dir, forbidden)?;
+        dir_file.sync_all()?;
     }
     #[cfg(not(unix))]
     {
@@ -958,24 +945,12 @@ fn write_file_0600_atomic(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::
         path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
     ));
     let write_res = (|| -> Result<(), Box<dyn std::error::Error>> {
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
+        let mut f = kms_os::offline::create_private_file(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        #[cfg(target_os = "windows")]
-        kms_os::set_private_path_permissions(&tmp, 0o600)?;
-        std::fs::rename(&tmp, path)?;
-        #[cfg(unix)]
-        if let Ok(d) = std::fs::File::open(parent) {
-            let _ = d.sync_all();
-        }
+        kms_os::offline::rename(&tmp, path, true)?;
+        kms_os::offline::sync_dir(parent)?;
         Ok(())
     })();
     if write_res.is_err() {
@@ -1079,6 +1054,9 @@ enum RecoveryCmd {
     Status,
     Rollback,
     Resume {
+        /// Current independently retained AES-GCM invocation ledger.
+        #[arg(long)]
+        invocation_ledger_path: PathBuf,
         /// Required when resuming an archive restore or extraction.
         #[arg(long)]
         backup_identity_file: Option<PathBuf>,
@@ -1169,6 +1147,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Init {
             data_dir,
+            invocation_ledger_path,
             audit_dir,
             threshold,
             shares,
@@ -1197,9 +1176,18 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let lock = recovery::lock_target(&data_dir)?;
             lock.require_clean()?;
             kms_audit::prepare_audit_directory(&audit_dir)?;
+            let ledger_path = kms_os::offline::private_file_path_outside(
+                &invocation_ledger_path,
+                &[lock.dir(), &audit_dir],
+            )?;
 
             let shares_output =
                 recovery::shares_output_path(&shares_output_file, lock.dir(), &audit_dir)?;
+            if shares_output == ledger_path {
+                return Err(
+                    "the invocation ledger and recovery shares must use separate files".into(),
+                );
+            }
             let uuid = Uuid::new_v4();
             let mek = random_locked::<32>(true)?;
             let shamir = ShamirSealProvider::new(threshold, shares)?;
@@ -1243,7 +1231,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 false,
             )?;
             let ready = (|| -> Result<_, Box<dyn std::error::Error>> {
-                recovery::stage_init(&op, &mek, &primary_sealed, &shamir_sealed, &pqc_preset)?;
+                let ledger = recovery::stage_init(
+                    &op,
+                    &ledger_path,
+                    &mek,
+                    &primary_sealed,
+                    &shamir_sealed,
+                    &pqc_preset,
+                )?;
                 let audit = recovery::open_audit(&audit_dir, uuid, audit_hmac_key.as_deref())?;
                 op.prepare()?;
                 let mut output = Zeroizing::new(Vec::new());
@@ -1251,14 +1246,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                     writeln!(output, "{}", share.as_str())?;
                 }
                 kms_os::offline::create_private(&shares_output, output.as_slice())?;
-                Ok(audit)
+                Ok((audit, ledger))
             })();
-            let audit = match ready {
-                Ok(audit) => audit,
+            let (audit, ledger) = match ready {
+                Ok(ready) => ready,
                 Err(err) => return Err(recovery::rollback_error(op, err)),
             };
             let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
-            op.publish(|target| recovery::verify_target(target, keys, uuid, None))
+            op.publish(|target| recovery::verify_target(target, keys, uuid, None, &ledger))
                 .map_err(|e| format!("initialization publication requires recovery: {e}"))?;
             recovery::finish_audited(op, &audit, audit_hmac_key.as_deref())
                 .await
@@ -1341,7 +1336,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let identity: BackupIdentity = serde_json::from_value(res["identity"].clone())
                     .map_err(|_| "backup completed but returned an invalid backup identity")?;
                 kms_os::offline::create_private(&path, &serde_json::to_vec(&identity)?)
-                    .map_err(|error| format!("backup completed but the backup identity file was not acknowledged: {error}"))?;
+                    .map_err(|error| format!("backup completed but the identity export was not acknowledged: {error}. The origin retains its identity in backup_identity_dir"))?;
             }
         }
         Commands::BackupEvidence { sub } => match sub {
@@ -2083,6 +2078,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         Commands::Restore {
             input,
+            invocation_ledger_path,
             backup_identity_file,
             audit_dir,
             target_dir,
@@ -2204,6 +2200,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             };
             let uuid = manifest.instance_uuid;
             let lock = recovery::lock_target(&target_dir)?;
+            let ledger_path = kms_os::offline::private_file_path_outside(
+                &invocation_ledger_path,
+                &[lock.dir(), &audit_dir],
+            )?;
+            let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
+            let ledger = InvocationLedger::open(&ledger_path, uuid, &keys)?;
             let mut op = Install::begin(
                 lock,
                 uuid,
@@ -2218,8 +2220,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 recovery::audit_check(&op, audit_key.as_deref())?;
                 let audit = recovery::open_audit(&audit_dir, uuid, audit_key.as_deref())?;
                 recovery::audit_check(&op, audit_key.as_deref())?;
-                let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
-                drop(reader.stage_verified(&op, keys, secret.as_ref())?);
+                drop(reader.stage_verified(&op, keys, secret.as_ref(), ledger.clone())?);
                 if let Some(escrow) = &escrow {
                     recovery::keep_original(&sealed, escrow, &op.stage())?;
                 }
@@ -2241,7 +2242,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             let keys = derive_mek_subkeys(&mek, uuid.as_bytes())?;
             let restore_generation = op.journal().id;
             op.publish(|target| {
-                recovery::verify_target(target, keys, uuid, Some(restore_generation))
+                recovery::verify_target(target, keys, uuid, Some(restore_generation), &ledger)
             })
             .map_err(|e| format!("restore publication requires recovery: {e}"))?;
             recovery::finish_audited(op, &audit, audit_key.as_deref())
@@ -2300,8 +2301,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         MAX_SECRET_INPUT_BYTES,
                         "recipient import",
                     )?;
-                    let secret =
-                        serde_json::from_slice(&input).map_err(|_| "invalid recipient key")?;
+                    let secret = recipient::import(&input)?;
                     (secret, key_file, public_key_file, pass)
                 }
             };
@@ -2320,6 +2320,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 RecoveryCmd::Rollback => op.rollback()?,
                 RecoveryCmd::Resume {
+                    invocation_ledger_path,
                     backup_identity_file,
                     audit_hmac_key_file,
                     shamir_shares_file,
@@ -2372,8 +2373,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         tpm_tcti,
                     )?;
                     let keys = derive_mek_subkeys(&mek, j.instance.as_bytes())?;
+                    let mut managed_dirs = vec![op.target()];
+                    if let Some(audit_dir) = j.audit_dir.as_deref() {
+                        managed_dirs.push(audit_dir);
+                    }
+                    let ledger_path = kms_os::offline::private_file_path_outside(
+                        &invocation_ledger_path,
+                        &managed_dirs,
+                    )?;
+                    let ledger = InvocationLedger::open(&ledger_path, j.instance, &keys)?;
                     let restore_generation = (!matches!(j.kind, Kind::Init)).then_some(j.id);
-                    recovery::verify_target(op.target(), keys, j.instance, restore_generation)?;
+                    recovery::verify_target(
+                        op.target(),
+                        keys,
+                        j.instance,
+                        restore_generation,
+                        &ledger,
+                    )?;
                     if matches!(j.kind, Kind::Extract { .. }) {
                         op.finish()?;
                         return Ok(());
@@ -2413,78 +2429,19 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 shamir_shares_stdin,
             } => {
                 harden_process_memory_and_dumps()?;
-                let instance_lock = kms_os::offline::InstanceLock::acquire(&data_dir)?;
-                instance_lock.require_clean()?;
                 #[cfg(all(target_os = "linux", feature = "tpm2"))]
                 {
-                    let escrow_path = data_dir.join("sealed.mek.shamir-escrow");
-                    let escrow_exists = match std::fs::symlink_metadata(&escrow_path) {
-                        Ok(_) => true,
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                        Err(e) => return Err(e.into()),
-                    };
-                    let source_path = if escrow_exists {
-                        escrow_path.clone()
-                    } else {
-                        data_dir.join("sealed.mek")
-                    };
-                    let src_file = open_verified_private_file(&source_path)?;
-                    let src_bytes = read_capped_bytes(
-                        src_file,
-                        MAX_SEALED_MEK_BYTES,
-                        &source_path.display().to_string(),
-                    )?;
-                    let sealed: SealedMekFile = serde_json::from_slice(&src_bytes)?;
-                    sealed.validate_header()?;
-                    let raw =
+                    let lock = kms_os::offline::InstanceLock::acquire(&data_dir)?;
+                    let shares =
                         read_shamir_shares(shamir_shares_stdin, shamir_shares_file.as_deref())?
                             .ok_or("provide --shamir-shares-stdin or --shamir-shares-file")?;
-                    let shares: Vec<&str> = raw
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .collect();
-                    let meta: ShamirMetadata = serde_json::from_slice(&sealed.provider_metadata)?;
-                    let shamir = ShamirSealProvider::new(meta.threshold_m, meta.total_n)?;
-                    let mek = shamir.unseal_mek(&sealed, UnsealInput::ShamirShares(&shares))?;
-                    let tpm_prov = kms_seal::linux_tpm2::Tpm2SealProvider::new(
+                    let provider = kms_seal::linux_tpm2::Tpm2SealProvider::new(
                         tcti,
                         kms_seal::linux_tpm2::TpmPcrPolicyMode::default(),
                     );
-                    let new_sealed = tpm_prov.seal_mek(sealed.instance_uuid, &mek)?;
-                    // Preserve Shamir escrow before overwriting sealed.mek (0600, non-overwrite).
-                    if !escrow_exists {
-                        let mut opts = std::fs::OpenOptions::new();
-                        opts.write(true).create_new(true);
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::OpenOptionsExt;
-                            opts.mode(0o600);
-                        }
-                        let save_res = (|| -> Result<(), Box<dyn std::error::Error>> {
-                            let mut f = opts.open(&escrow_path)?;
-                            f.write_all(&src_bytes)?;
-                            f.sync_all()?;
-                            drop(f);
-                            #[cfg(unix)]
-                            if let Ok(d) = std::fs::File::open(&data_dir) {
-                                let _ = d.sync_all();
-                            }
-                            Ok(())
-                        })();
-                        if save_res.is_err() {
-                            let _ = std::fs::remove_file(&escrow_path);
-                        }
-                        save_res?;
-                    }
-                    write_file_0600_atomic(
-                        &data_dir.join("sealed.mek"),
-                        &serde_json::to_vec_pretty(&new_sealed)?,
-                    )?;
-                    println!(
-                        "Re-sealed instance_uuid={} to live TPM 2.0 PCRs",
-                        sealed.instance_uuid
-                    );
+                    let uuid =
+                        recovery::rekey_tpm(&lock, &shares, &provider, kms_os::offline::sync_dir)?;
+                    println!("Re-sealed instance_uuid={uuid} to live TPM 2.0 PCRs");
                 }
                 #[cfg(not(all(target_os = "linux", feature = "tpm2")))]
                 {
