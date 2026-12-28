@@ -30,20 +30,49 @@ FIPS DLL in each Windows profile. The Windows DLL uses the AWS-LC and Fiat Crypt
 license entries in that profile's `THIRD-PARTY-LICENSES.txt`. Linux requires the GNU runtime
 and TPM2-TSS libraries, which are supplied by the deployment OS.
 
-Check the CMVP #5595 / #5596 Security Policy alignment for the release before
-signing. Keep all signing keys outside CI and agent environments.
+## Release profile evidence
+
+Record the exact OS build, CPU architecture, toolchain, provider crate and module
+versions, and provider mode for each tested artifact. Use `BUILD.json` and the
+profile's binary-specific BOMs to identify the target, features and locked
+provider. Keep the native `kms-daemon --fips-self-test` and `kms-cli info`
+results with the evidence for that profile.
+
+| Release profile | Hosted release smoke platform | Provider form and policy to check |
+| --- | --- | --- |
+| `linux-x64` (`fips,tpm2`) | Ubuntu 26.04 x64 | Statically linked AWS-LC 4 FIPS module, [CMVP #5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596) |
+| `linux-arm64` (`fips,tpm2`) | Ubuntu 26.04 ARM64 | Statically linked AWS-LC 4 FIPS module, [CMVP #5596](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5596) |
+| `windows-x64` (`fips`) | Windows Server 2022 x64 | Packaged AWS-LC 4 FIPS DLL, [CMVP #5595](https://csrc.nist.gov/projects/cryptographic-module-validation-program/certificate/5595) |
+
+Before signing, record the applicable module security policy, operating
+environment and installation/configuration match, and approved-mode service
+indicator evidence for each cryptographic service claimed in the intended
+deployment. Record the specific KEM or signature operations and TLS groups
+exercised in the functional PQC results. Hosted smoke results cover provider
+activation and packaged IPC on the listed runners. Windows ARM64 FIPS release
+qualification remains paused pending a native provider startup integrity test.
+
+## Signing and finalization
+
+Keep all production signing keys outside CI and agent environments. Use a
+quiescent staging directory through finalization and signing.
 
 1. On the offline Windows verification host, copy the verified unsigned bundle
    to a separate `candidate` directory. Authenticode-sign the daemon, CLI, and
-   AWS-LC FIPS DLL in each Windows profile directory in place. Configure the host's normal Authenticode
+   AWS-LC FIPS DLL in each Windows profile directory in place. Use a single
+   embedded Authenticode signature per PE. Configure the host's Authenticode
    trust policy in advance so it can validate the intended signing chain.
-2. Generate fresh SHA-384 digests for every payload file. The finalizer checks
-   the unsigned reference, checks that only the intended PE files changed,
-   and validates each PE signature against the independently supplied pin.
-3. Sign the new `SHA384SUMS` with the hardware-backed offline release KMS key. Its signature
-   authenticates the Linux binaries, the signed Windows bytes, and the remaining
-   payload files across all active profiles. Verify the entire signed bundle with the intended
-   Windows certificate pin and ML-DSA-65 release key.
+2. The finalizer compares each PE with the unsigned reference byte for byte.
+   It permits changes to the checksum and certificate directory and accepts a
+   single aligned PKCS#7 certificate record at the end, with only the required
+   zero padding. It checks Windows Authenticode status and the independently
+   supplied certificate pin, then hashes every complete payload file with
+   SHA-384. [Microsoft PE format](https://learn.microsoft.com/en-us/windows/win32/debug/pe-format)
+3. Sign the new `SHA384SUMS` with the hardware-backed offline release KMS key.
+   Its signature authenticates the Linux binaries, the signed Windows bytes,
+   and the remaining payload files across all active profiles. Verify the entire
+   signed bundle with the intended Windows certificate pin and ML-DSA-65
+   release key.
 
 ```text
 python scripts/release_handoff.py finalize candidate --unsigned unsigned --schemas schemas --commit <expected-commit> --certificate-sha256 <64-lowercase-hex>
@@ -55,3 +84,16 @@ Keep the unsigned reference, final signed bundle, and verification report in
 release custody. Run `verify-final` again after transferring or extracting the
 final bundle. `SHA384SUMS` lists every payload file in the bundle and
 `SHA384SUMS.sig` authenticates the manifest itself.
+
+## Disposable Windows rehearsal
+
+Use two Windows x64 builds and a test-only signing certificate trusted on the
+rehearsal host. From the same verified unsigned reference, make two candidate
+copies and sign each with that certificate. In the second candidate, substitute
+one separately signed PE of the same architecture from the other build. Check
+that Windows reports `Valid` and `Authenticode` for both builds and that both
+use the same certificate SHA-256 pin. Run `finalize` against each candidate with
+that pin. The first must produce a fresh manifest covering the signed PE bytes.
+The second must report an executable identity mismatch and preserve its
+original manifest. Record the host OS build, signing tool version, certificate
+pin, commands and outcomes in the release verification report.

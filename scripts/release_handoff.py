@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -477,6 +478,105 @@ def package_profiles(bundle, output):
     (output / SUMS).write_bytes(manifest(output, archives))
 
 
+def pe_signing_fields(stream, size, error):
+    """Locate the two mutable fields in the validated PE32+ reference."""
+    dos = stream.read(64)
+    require(len(dos) == 64 and dos[:2] == b"MZ", error)
+    pe_offset, = struct.unpack_from("<I", dos, 60)
+    require(64 <= pe_offset <= size - 24, error)
+    stream.seek(pe_offset)
+    pe = stream.read(24)
+    require(len(pe) == 24 and pe[:4] == b"PE\0\0", error)
+    sections, = struct.unpack_from("<H", pe, 6)
+    optional_size, = struct.unpack_from("<H", pe, 20)
+    optional_offset = pe_offset + len(pe)
+    section_offset = optional_offset + optional_size
+    require(1 <= sections <= 96 and optional_size >= 152 and section_offset + sections * 40 <= size,
+            error)
+    optional = stream.read(152)
+    require(len(optional) == 152 and optional[:2] == b"\x0b\x02", error)
+    headers_size, = struct.unpack_from("<I", optional, 60)
+    directory_count, = struct.unpack_from("<I", optional, 108)
+    require(section_offset + sections * 40 <= headers_size <= size
+            and 5 <= directory_count <= (optional_size - 112) // 8, error)
+    require(optional[144:152] == bytes(8), f"{error}: reference already has a certificate directory")
+
+    # Mutable header fields must be outside every section's raw data.
+    stream.seek(section_offset)
+    section_table = stream.read(sections * 40)
+    require(len(section_table) == sections * 40, error)
+    raw_data = []
+    for offset in range(0, len(section_table), 40):
+        raw_size, raw_offset = struct.unpack_from("<II", section_table, offset + 16)
+        if raw_size:
+            require(headers_size <= raw_offset <= size - raw_size, error)
+            raw_data.append((raw_offset, raw_offset + raw_size))
+    raw_end = headers_size
+    for raw_offset, end in sorted(raw_data):
+        require(raw_end <= raw_offset, error)
+        raw_end = end
+    return optional_offset + 64, optional_offset + 144
+
+
+def verify_certificate_tail(stream, table_size, error):
+    # The release signs each PE once. Native verification checks the signature and signer.
+    entry = stream.read(8)
+    require(len(entry) == 8, error)
+    entry_size, revision, kind = struct.unpack("<IHH", entry)
+    require(8 < entry_size <= table_size and (revision, kind) == (0x0200, 0x0002), error)
+
+    # Read only the outer PKCS#7 DER header to bound the data and its zero padding.
+    sequence = stream.read(2)
+    require(len(sequence) == 2 and sequence[0] == 0x30, error)
+    length = sequence[1]
+    header_size = 2
+    if length >= 0x80:
+        length_bytes = length & 0x7f
+        require(1 <= length_bytes <= 4, error)
+        encoded_length = stream.read(length_bytes)
+        require(len(encoded_length) == length_bytes and encoded_length[0] != 0, error)
+        length = int.from_bytes(encoded_length, "big")
+        require(length >= 0x80, error)
+        header_size += length_bytes
+    data_end = 8 + header_size + length
+    padding = -data_end % 8
+    require(length > 0 and data_end + padding == table_size and entry_size in (data_end, table_size),
+            error)
+    stream.seek(length, os.SEEK_CUR)
+    require(stream.read(padding) == bytes(padding), error)
+
+
+def verify_signed_pe(unsigned, signed, name):
+    error = f"unexpected signing-stage change: {name}"
+    with unsigned.open("rb") as reference, signed.open("rb") as candidate:
+        unsigned_size = os.fstat(reference.fileno()).st_size
+        checksum, directory = pe_signing_fields(reference, unsigned_size, f"{error}: malformed unsigned PE")
+        candidate.seek(directory)
+        cert_directory = candidate.read(8)
+        require(len(cert_directory) == 8, f"{error}: truncated certificate directory")
+        table_offset, table_size = struct.unpack("<II", cert_directory)
+        padding = -unsigned_size % 8
+        signed_size = os.fstat(candidate.fileno()).st_size
+        require(table_offset == unsigned_size + padding and table_size >= 16 and table_size % 8 == 0
+                and table_offset + table_size == signed_size, f"{error}: malformed certificate table bounds")
+
+        # Since all other headers must match, the reference offsets also apply to the candidate.
+        start = 0
+        for stop, skip in ((checksum, 4), (directory, 8), (unsigned_size, 0)):
+            reference.seek(start)
+            candidate.seek(start)
+            remaining = stop - start
+            while remaining:
+                amount = min(remaining, 1024 * 1024)
+                data = reference.read(amount)
+                require(len(data) == amount and data == candidate.read(amount),
+                        f"{error}: executable bytes differ from the unsigned reference")
+                remaining -= amount
+            start = stop + skip
+        require(candidate.read(padding) == bytes(padding), f"{error}: nonzero certificate alignment padding")
+        verify_certificate_tail(candidate, table_size, f"{error}: malformed WIN_CERTIFICATE")
+
+
 def verify_windows(bundle, locked, certificate_sha256):
     require(os.name == "nt", "Authenticode verification requires native Windows")
     require(bool(re.fullmatch(r"[0-9a-f]{64}", certificate_sha256)), "invalid certificate SHA-256 pin")
@@ -522,8 +622,10 @@ def finalize(repo, bundle, unsigned, validator, locked, commit, certificate_sha2
             "candidate is missing the original unsigned manifest")
     windows_binaries = windows_files(locked)
     for name in sorted(names):
-        changed = digest(unsigned / name) != digest(bundle / name)
-        require(changed == (name in windows_binaries), f"unexpected signing-stage change: {name}")
+        if name in windows_binaries:
+            verify_signed_pe(unsigned / name, bundle / name, name)
+        else:
+            require(digest(unsigned / name) == digest(bundle / name), f"unexpected signing-stage change: {name}")
     verify_windows(bundle, locked, certificate_sha256)
     new_sums = bundle / (SUMS + ".new")
     with new_sums.open("xb") as stream:

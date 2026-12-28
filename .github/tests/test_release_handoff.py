@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -14,6 +15,45 @@ SCRIPT = Path(__file__).resolve().parents[2] / "scripts/release_handoff.py"
 SPEC = importlib.util.spec_from_file_location("release_handoff", SCRIPT)
 release = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(release)
+
+PE_OPTIONAL = 0x80 + 24
+PE_CHECKSUM = PE_OPTIONAL + 64
+PE_CERTIFICATE_DIRECTORY = PE_OPTIONAL + 144
+PE_SECTION = PE_OPTIONAL + 240
+PE_CODE = 0x200
+
+
+def synthetic_pe(payload):
+    image = bytearray(0x400)
+    image[:2] = b"MZ"
+    struct.pack_into("<I", image, 60, 0x80)
+    image[0x80:0x84] = b"PE\0\0"
+    struct.pack_into("<HH", image, 0x84, 0x8664, 1)
+    struct.pack_into("<HH", image, 0x94, 240, 0x0022)
+    struct.pack_into("<H", image, PE_OPTIONAL, 0x20B)
+    struct.pack_into("<I", image, PE_OPTIONAL + 60, PE_CODE)
+    struct.pack_into("<I", image, PE_OPTIONAL + 108, 16)
+    image[PE_SECTION:PE_SECTION + 8] = b".text\0\0\0"
+    struct.pack_into("<IIII", image, PE_SECTION + 8, len(payload), 0x1000, 0x200, PE_CODE)
+    image[PE_CODE:PE_CODE + len(payload)] = payload
+    return bytes(image) + b"overlay"
+
+
+def synthetic_signed_pe(unsigned, *, short_der=False):
+    # Synthetic DER framing only. The native verifier is mocked by these tests.
+    blob = b"\x30\x81\x83\x04\x81\x80" + bytes(128)
+    if short_der:
+        blob = b"\x30\x03\x02\x01\x01"
+    padding = bytes(-len(unsigned) % 8)
+    offset = len(unsigned) + len(padding)
+    entry_size = 8 + len(blob)
+    table_size = entry_size + (-entry_size % 8)
+    recorded_size = entry_size if short_der else table_size
+    signed = bytearray(unsigned + padding + struct.pack("<IHH", recorded_size, 0x200, 2)
+                       + blob + bytes(table_size - entry_size))
+    struct.pack_into("<I", signed, PE_CHECKSUM, 0x218A)
+    struct.pack_into("<II", signed, PE_CERTIFICATE_DIRECTORY, offset, table_size)
+    return signed
 
 
 class ReleaseHandoffTests(unittest.TestCase):
@@ -192,41 +232,158 @@ class ReleaseHandoffTests(unittest.TestCase):
         release.exact_files(output, names | {release.SUMS})
         release.verify_manifest(output, names)
 
-    def test_final_manifest_uses_signed_pe_bytes_and_preserves_other_files(self):
-        unsigned = self.root / "unsigned"
-        candidate = self.root / "candidate"
-        locked = {("aws-lc-fips-sys", "1.2.3"): {}}
-        pe_files = release.windows_files(locked)
-        names = pe_files | {"linux-x64/NOTICE"}
-        for name in names:
-            path = unsigned / name
+    def stage_finalization(self):
+        self.repo = SCRIPT.parents[1]
+        self.unsigned = self.root / "unsigned"
+        self.candidate = self.root / "candidate"
+        self.locked = release.cargo_lock(self.repo)
+        self.commit = "0" * 40
+        self.pin = "a" * 64
+        self.names = release.bundle_files(self.locked)
+        pe_files = release.windows_files(self.locked)
+        for name in self.names:
+            path = self.unsigned / name
             path.parent.mkdir(exist_ok=True, parents=True)
-            path.write_text(name, encoding="utf-8")
-        (unsigned / release.SUMS).write_bytes(release.manifest(unsigned, names))
-        shutil.copytree(unsigned, candidate)
+            profile, _, filename = name.partition("/")
+            if name == "BUILD.json":
+                record = release.build_record(self.repo, self.commit, "refs/tags/test", "rustc test")
+                path.write_text(json.dumps(record), encoding="utf-8")
+            elif name == "HANDOFF.md":
+                shutil.copyfile(self.repo / "scripts/release-signing.md", path)
+            elif filename in {"LICENSE", "NOTICE"}:
+                shutil.copyfile(self.repo / filename, path)
+            elif filename == "LOCAL-IPC.md":
+                shutil.copyfile(self.repo / "deploy/local-ipc.md", path)
+            elif filename.startswith("deploy-linux/"):
+                shutil.copyfile(self.repo / "deploy/linux" / filename.removeprefix("deploy-linux/"), path)
+            elif name in pe_files:
+                path.write_bytes(synthetic_pe(filename.encode()))
+            elif filename in release.BINARIES:
+                header = bytearray(64)
+                header[:7] = b"\x7fELF\x02\x01\x01"
+                struct.pack_into("<H", header, 18, 62 if profile == "linux-x64" else 183)
+                path.write_bytes(header)
+            else:
+                path.write_text(name, encoding="utf-8")
+        self.original_sums = release.manifest(self.unsigned, self.names)
+        (self.unsigned / release.SUMS).write_bytes(self.original_sums)
+        shutil.copytree(self.unsigned, self.candidate)
+        for name in pe_files:
+            signed = synthetic_signed_pe((self.unsigned / name).read_bytes(), short_der=name.endswith(".dll"))
+            (self.candidate / name).write_bytes(signed)
+        self.pe = self.candidate / "windows-x64/kms-cli.exe"
+        self.verify_windows = self.enterContext(patch.object(release, "verify_windows"))
+        self.enterContext(patch.object(release, "validate_sbom", side_effect=lambda path, *_: (set(), path)))
 
-        with patch.object(release, "validate_bundle", return_value=names), patch.object(
-            release, "verify_windows"
-        ) as verify:
-            def finalize():
-                release.finalize(self.root, candidate, unsigned, None, locked, "commit", "pin")
+    def finalize_candidate(self):
+        release.finalize(self.repo, self.candidate, self.unsigned, None, self.locked, self.commit, self.pin)
 
-            with self.assertRaisesRegex(ValueError, "unexpected signing-stage change"):
-                finalize()
-            for name in pe_files:
-                with (candidate / name).open("ab") as stream:
-                    stream.write(b"synthetic signing change")
-            notice = candidate / "linux-x64/NOTICE"
-            notice.write_text("unexpected change", encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "unexpected signing-stage change: linux-x64/NOTICE"):
-                finalize()
-            shutil.copyfile(unsigned / "linux-x64/NOTICE", notice)
-            self.assertFalse(verify.called)
-            finalize()
-            verify.assert_called_once_with(candidate, locked, "pin")
+    def test_finalize_rejects_different_build_even_with_same_certificate(self):
+        self.stage_finalization()
+        self.pe.write_bytes(synthetic_signed_pe(synthetic_pe(b"wrong build")))
+        with self.assertRaisesRegex(ValueError, "unexpected signing-stage change: windows-x64/kms-cli.exe"):
+            self.finalize_candidate()
+        self.verify_windows.assert_not_called()
+        self.assertEqual((self.candidate / release.SUMS).read_bytes(), self.original_sums)
 
-        self.assertNotEqual((unsigned / release.SUMS).read_bytes(), (candidate / release.SUMS).read_bytes())
-        release.verify_manifest(candidate, names)
+    def test_final_manifest_uses_signed_pe_bytes_and_preserves_other_files(self):
+        self.stage_finalization()
+        signed = self.pe.read_bytes()
+        shutil.copyfile(self.unsigned / "windows-x64/kms-cli.exe", self.pe)
+        with self.assertRaisesRegex(ValueError, "unexpected signing-stage change"):
+            self.finalize_candidate()
+        self.pe.write_bytes(signed)
+
+        licenses = "linux-x64/THIRD-PARTY-LICENSES.txt"
+        (self.candidate / licenses).write_text("unexpected change", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unexpected signing-stage change: " + licenses):
+            self.finalize_candidate()
+        shutil.copyfile(self.unsigned / licenses, self.candidate / licenses)
+
+        self.verify_windows.assert_not_called()
+        self.verify_windows.side_effect = subprocess.CalledProcessError(1, "Authenticode verifier")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.finalize_candidate()
+        self.assertEqual((self.candidate / release.SUMS).read_bytes(), self.original_sums)
+        self.verify_windows.reset_mock(side_effect=True)
+
+        self.finalize_candidate()
+        self.verify_windows.assert_called_once_with(self.candidate, self.locked, self.pin)
+        self.assertEqual((self.unsigned / release.SUMS).read_bytes(), self.original_sums)
+        self.assertNotEqual((self.candidate / release.SUMS).read_bytes(), self.original_sums)
+        release.verify_manifest(self.candidate, self.names)
+        self.pe.write_bytes(signed + b"tampered")
+        with self.assertRaisesRegex(ValueError, "manifest mismatch"):
+            release.verify_manifest(self.candidate, self.names)
+
+    def test_finalize_rejects_invalid_certificate_bounds_and_padding(self):
+        self.stage_finalization()
+        signed = self.pe.read_bytes()
+        offset, size = struct.unpack_from("<II", signed, PE_CERTIFICATE_DIRECTORY)
+        for label, field, encoding, value, error in (
+            ("misaligned table", PE_CERTIFICATE_DIRECTORY, "<I", offset - 1, "table bounds"),
+            ("overlapping table", PE_CERTIFICATE_DIRECTORY, "<I", PE_CODE, "table bounds"),
+            ("declared size exceeds EOF", PE_CERTIFICATE_DIRECTORY + 4, "<I", size + 8, "table bounds"),
+            ("pre-table padding", offset - 1, "B", 1, "alignment padding"),
+            ("empty certificate", offset, "<I", 8, "malformed WIN_CERTIFICATE"),
+            ("certificate exceeds table", offset, "<I", size + 1, "malformed WIN_CERTIFICATE"),
+            ("wrong revision", offset + 4, "<H", 0x100, "malformed WIN_CERTIFICATE"),
+            ("wrong certificate type", offset + 6, "<H", 1, "malformed WIN_CERTIFICATE"),
+            ("unbounded DER length", offset + 9, "B", 0x80, "malformed WIN_CERTIFICATE"),
+            ("DER extends into padding", offset + 10, "B", 0xff, "malformed WIN_CERTIFICATE"),
+            ("certificate padding", len(signed) - 1, "B", 1, "malformed WIN_CERTIFICATE"),
+            ("changed overlay", offset - 2, "B", 1, "executable bytes differ"),
+        ):
+            with self.subTest(label=label):
+                mutated = bytearray(signed)
+                struct.pack_into(encoding, mutated, field, value)
+                self.pe.write_bytes(mutated)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.finalize_candidate()
+
+        extra_certificate = bytearray(signed + signed[offset:])
+        extra_certificate_bytes = bytearray(signed + bytes(8))
+        for image in (extra_certificate, extra_certificate_bytes):
+            struct.pack_into("<I", image, PE_CERTIFICATE_DIRECTORY + 4, len(image) - offset)
+        struct.pack_into("<I", extra_certificate_bytes, offset, len(extra_certificate_bytes) - offset)
+        for label, image, error in (
+            ("truncated table", signed[:-1], "table bounds"),
+            ("bytes after table", signed + bytes(8), "table bounds"),
+            ("extra certificate", extra_certificate, "malformed WIN_CERTIFICATE"),
+            ("extra bytes inside certificate", extra_certificate_bytes, "malformed WIN_CERTIFICATE"),
+        ):
+            with self.subTest(label=label):
+                self.pe.write_bytes(image)
+                with self.assertRaisesRegex(ValueError, error):
+                    self.finalize_candidate()
+        self.verify_windows.assert_not_called()
+        self.assertEqual((self.candidate / release.SUMS).read_bytes(), self.original_sums)
+
+    def test_finalize_rejects_malformed_unsigned_pe_layout(self):
+        self.stage_finalization()
+        reference = self.unsigned / self.pe.relative_to(self.candidate)
+        unsigned = reference.read_bytes()
+        for label, field, encoding, value in (
+            ("short optional header", 0x94, "<H", 151),
+            ("missing certificate directory", PE_OPTIONAL + 108, "<I", 4),
+            ("directory extends beyond header", PE_OPTIONAL + 108, "<I", 17),
+            ("section table exceeds headers", PE_OPTIONAL + 60, "<I", PE_SECTION + 39),
+            ("section extends beyond EOF", PE_SECTION + 16, "<I", len(unsigned)),
+            ("section overlaps header", PE_SECTION + 20, "<I", PE_CHECKSUM),
+            ("reference not unsigned", PE_CERTIFICATE_DIRECTORY, "<I", PE_CODE),
+        ):
+            with self.subTest(label=label):
+                mutated = bytearray(unsigned)
+                struct.pack_into(encoding, mutated, field, value)
+                reference.write_bytes(mutated)
+                self.pe.write_bytes(synthetic_signed_pe(mutated))
+                sums = release.manifest(self.unsigned, self.names)
+                (self.unsigned / release.SUMS).write_bytes(sums)
+                (self.candidate / release.SUMS).write_bytes(sums)
+                with self.assertRaisesRegex(ValueError, "malformed unsigned PE"):
+                    self.finalize_candidate()
+                self.assertEqual((self.candidate / release.SUMS).read_bytes(), sums)
+        self.verify_windows.assert_not_called()
 
 
 if __name__ == "__main__":
