@@ -29,7 +29,9 @@ pub enum LockedBacking {
     UnixMmap,
 }
 
-/// Fixed-size, OS-page-aligned, locked, non-dumpable, zeroize-on-drop secret buffer.
+/// Fixed-size, OS-page-aligned, locked, zeroize-on-drop secret buffer.
+///
+/// On Windows the allocation must be excluded from Windows Error Reporting dumps.
 ///
 /// Never resizes, never implements `Clone` or `Serialize`, and always redacts `Debug`.
 pub struct LockedBuf<const N: usize> {
@@ -160,7 +162,7 @@ fn os_page_size() -> usize {
 }
 
 impl<const N: usize> LockedBuf<N> {
-    /// Allocates a zero-initialized, page-locked, non-dumpable buffer using standard OS locking.
+    /// Allocates a zero-initialized buffer using the platform page-locking and dump protections.
     pub fn zeroed() -> Result<Self, OsError> {
         Self::allocate(false)
     }
@@ -457,13 +459,37 @@ impl<const N: usize> LockedBuf<N> {
     #[cfg(target_os = "windows")]
     fn allocate(_prefer_secret_mem: bool) -> Result<Self, OsError> {
         use windows_sys::Win32::System::ErrorReporting::WerRegisterExcludedMemoryBlock;
+        use windows_sys::Win32::System::Memory::VirtualUnlock;
+
+        Self::allocate_windows(
+            |raw, len| {
+                // SAFETY: `allocate_windows` owns and has locked this committed region.
+                unsafe { WerRegisterExcludedMemoryBlock(raw.as_ptr(), len) }
+            },
+            |raw, len| {
+                // SAFETY: `allocate_windows` owns this region and has successfully locked it.
+                unsafe { VirtualUnlock(raw.as_ptr(), len) }
+            },
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    fn allocate_windows(
+        register_wer: impl FnOnce(NonNull<core::ffi::c_void>, u32) -> i32,
+        unlock_after_wer_failure: impl FnOnce(NonNull<core::ffi::c_void>, usize) -> i32,
+    ) -> Result<Self, OsError> {
+        use windows_sys::Win32::Foundation::S_OK;
         use windows_sys::Win32::System::Memory::{
             MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
-            VirtualLock, VirtualUnlock,
+            VirtualLock,
         };
 
         let alloc_len = page_aligned_len(N)?;
         reserve_budget(alloc_len)?;
+        let wer_len = u32::try_from(alloc_len).map_err(|_| {
+            release_budget(alloc_len);
+            OsError::InvalidSize(alloc_len)
+        })?;
 
         // SAFETY: Request zero-initialized committed read/write pages from Windows VMM.
         let raw = unsafe {
@@ -474,55 +500,42 @@ impl<const N: usize> LockedBuf<N> {
                 PAGE_READWRITE,
             )
         };
-        if raw.is_null() {
+        let Some(raw) = NonNull::new(raw) else {
+            let source = std::io::Error::last_os_error();
             release_budget(alloc_len);
             return Err(OsError::Syscall {
                 op: "VirtualAlloc",
-                source: std::io::Error::last_os_error(),
+                source,
             });
-        }
+        };
 
         // SAFETY: `raw..raw+alloc_len` is a valid committed region owned by us.
-        if unsafe { VirtualLock(raw, alloc_len) } == 0 {
-            let err = std::io::Error::last_os_error();
-            unsafe {
-                let _ = VirtualFree(raw, 0, MEM_RELEASE);
-            }
+        if unsafe { VirtualLock(raw.as_ptr(), alloc_len) } == 0 {
+            let source = std::io::Error::last_os_error();
+            // SAFETY: The region is unshared and `raw` is its VirtualAlloc base address.
+            unsafe { VirtualFree(raw.as_ptr(), 0, MEM_RELEASE) };
             release_budget(alloc_len);
             return Err(OsError::Syscall {
                 op: "VirtualLock",
-                source: err,
+                source,
             });
         }
 
-        let wer_len = u32::try_from(alloc_len).map_err(|_| {
-            unsafe {
-                let _ = VirtualUnlock(raw, alloc_len);
-                let _ = VirtualFree(raw, 0, MEM_RELEASE);
-            }
+        let hr = register_wer(raw, wer_len);
+        if hr != S_OK {
+            unlock_after_wer_failure(raw, alloc_len);
+            // SAFETY: The region is still unshared and holds only its initial zeroes.
+            // `raw` is its VirtualAlloc base address and MEM_RELEASE requires size zero.
+            unsafe { VirtualFree(raw.as_ptr(), 0, MEM_RELEASE) };
             release_budget(alloc_len);
-            OsError::InvalidSize(alloc_len)
-        })?;
-
-        // SAFETY: Best-effort register exclusion with Windows Error Reporting.
-        unsafe {
-            let hr = WerRegisterExcludedMemoryBlock(raw, wer_len);
-            if hr < 0 {
-                tracing::warn!(hresult = hr, "WerRegisterExcludedMemoryBlock failed");
-            }
+            return Err(OsError::Syscall {
+                op: "WerRegisterExcludedMemoryBlock",
+                source: std::io::Error::from_raw_os_error(hr),
+            });
         }
 
-        let ptr = NonNull::new(raw.cast::<[u8; N]>()).ok_or_else(|| {
-            unsafe {
-                let _ = VirtualUnlock(raw, alloc_len);
-                let _ = VirtualFree(raw, 0, MEM_RELEASE);
-            }
-            release_budget(alloc_len);
-            OsError::InvalidSize(alloc_len)
-        })?;
-
         Ok(Self {
-            ptr,
+            ptr: raw.cast(),
             alloc_len,
             backing: LockedBacking::VirtualLock,
         })
@@ -638,6 +651,55 @@ mod tests {
                 page_size: 4096
             })
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_wer_failure_unlocks_frees_and_restores_budget() -> std::io::Result<()> {
+        use std::cell::Cell;
+        use windows_sys::Win32::Foundation::E_OUTOFMEMORY;
+        use windows_sys::Win32::System::Memory::{
+            MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery, VirtualUnlock,
+        };
+
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = lock_stats().0;
+        let registered = Cell::new(None);
+        let unlocked = Cell::new(0);
+        let result = LockedBuf::<32>::allocate_windows(
+            |raw, len| {
+                assert_eq!(len as usize, os_page_size());
+                assert_eq!(lock_stats().0, before + os_page_size());
+                registered.set(Some(raw));
+                E_OUTOFMEMORY
+            },
+            |raw, len| {
+                assert_eq!(Some(raw), registered.get());
+                assert_eq!(len, os_page_size());
+                // SAFETY: The allocation has successfully locked this still-live region.
+                let rc = unsafe { VirtualUnlock(raw.as_ptr(), len) };
+                unlocked.set(rc);
+                rc
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(OsError::Syscall { op: "WerRegisterExcludedMemoryBlock", source })
+                if source.raw_os_error() == Some(E_OUTOFMEMORY)
+        ));
+        assert_ne!(unlocked.get(), 0, "VirtualUnlock failed");
+        assert_eq!(lock_stats().0, before);
+
+        let address = registered
+            .get()
+            .ok_or_else(|| std::io::Error::other("WER registration was not attempted"))?;
+        let mut info = MEMORY_BASIC_INFORMATION::default();
+        // SAFETY: VirtualQuery queries the address's state without dereferencing the
+        // released mapping. `info` is writable storage of the required size.
+        let queried = unsafe { VirtualQuery(address.as_ptr(), &mut info, size_of_val(&info)) };
+        assert_eq!(queried, size_of_val(&info));
+        assert_eq!(info.State, MEM_FREE);
+        Ok(())
     }
 
     #[cfg(target_os = "linux")]
