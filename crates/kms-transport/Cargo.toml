@@ -50,5 +50,6 @@ libc.workspace = true
 windows-sys.workspace = true
 
 [dev-dependencies]
+kms-store = { workspace = true, features = ["test-fault-injection"] }
 rcgen.workspace = true
 tempfile.workspace = true

@@ -342,7 +342,8 @@ pub struct AppState {
     /// Optional HMAC-SHA-384 key verifying distinct-approver step-up MFA attestations.
     /// When `None`, `POST /v1/auth/step-up` fails closed with `503 ServiceUnavailable`.
     step_up_hmac_key: Option<Arc<Zeroizing<[u8; 48]>>>,
-    /// Serializes `POST /v1/policy/apply` and `SIGHUP` reloads to prevent cache/DB races.
+    /// Serializes policy replacement, file reload, and unseal activation.
+    /// Writers take this before inspecting active authority or opening a policy transaction.
     pub policy_write_lock: Arc<tokio::sync::Mutex<()>>,
     /// Serializes `PUT /v1/pqc-preset` DB + memory updates.
     pub preset_write_lock: Arc<tokio::sync::Mutex<()>>,
@@ -1113,7 +1114,7 @@ where
         .map_err(|_| ApiError::internal("policy lock poisoned"))?
         .clone();
 
-    let mut request = EvalRequest {
+    let request = EvalRequest {
         principal,
         transport: peer.transport_kind(),
         action,
@@ -1121,7 +1122,29 @@ where
         encryption_context: ctx,
         has_step_up: false,
     };
-    let initial = evaluate_policies(&policies, &request);
+    authorize_snapshot(svc, headers, peer, trace_id, &policies, request, preflight).await
+}
+
+async fn authorize_snapshot<F, Fut>(
+    svc: &UnsealedServices,
+    headers: &HeaderMap,
+    peer: &PeerIdentity,
+    trace_id: &str,
+    policies: &[PolicyDoc],
+    mut request: EvalRequest<'_>,
+    preflight: F,
+) -> Result<AuthContext, ApiError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), ApiError>>,
+{
+    let EvalRequest {
+        principal,
+        action,
+        resource,
+        ..
+    } = request;
+    let initial = evaluate_policies(policies, &request);
     if initial.allowed {
         preflight().await?;
         return Ok(AuthContext {
@@ -1133,7 +1156,7 @@ where
 
     request.has_step_up = true;
     if initial.step_up_required
-        && evaluate_policies(&policies, &request).allowed
+        && evaluate_policies(policies, &request).allowed
         && let Some(token) = step_up_header(headers)
         && consume_step_up_set_after_preflight(
             svc,
@@ -5020,29 +5043,45 @@ async fn handle_list_policies(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
+    #[cfg(all(test, unix))] after_authorize: Option<Extension<Arc<tokio::sync::Barrier>>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    const ACTION: &str = "kms:GetPolicy";
     let svc = state.require_unsealed()?;
-    let auth = authorize(
-        &svc,
-        &headers,
-        &peer,
-        "kms:GetPolicy",
-        "*",
-        &BTreeMap::new(),
-    )
-    .await?;
+    let (principal, trace_id, _) = authenticate_lease(&svc, &headers, &peer, ACTION, "*").await?;
     let docs = svc
         .policies
         .read()
         .map_err(|_| ApiError::internal("policy lock poisoned"))?
         .clone();
+    let auth = authorize_snapshot(
+        &svc,
+        &headers,
+        &peer,
+        &trace_id,
+        &docs,
+        EvalRequest {
+            principal: &principal,
+            transport: peer.transport_kind(),
+            action: ACTION,
+            resource: "*",
+            encryption_context: &BTreeMap::new(),
+            has_step_up: false,
+        },
+        || async { Ok(()) },
+    )
+    .await?;
+    #[cfg(all(test, unix))]
+    if let Some(Extension(barrier)) = after_authorize {
+        barrier.wait().await;
+        barrier.wait().await;
+    }
     audit_or_fail(
         &svc.audit,
         AuditParams {
             trace_id: &auth.trace_id,
             user: &auth.principal,
             peer: &peer,
-            action: "kms:GetPolicy",
+            action: ACTION,
             resource: "*",
             key_uuid: None,
             key_version: None,
@@ -5067,41 +5106,43 @@ async fn handle_apply_policy(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
+    #[cfg(all(test, unix))] before_lock: Option<Extension<Arc<tokio::sync::Notify>>>,
     ProtectedJson(req): ProtectedJson<ApplyPolicyReq>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    const ACTION: &str = "kms:PutPolicy";
     let svc = state.require_unsealed()?;
-    let (principal, trace_id, _) =
-        authenticate_lease(&svc, &headers, &peer, "kms:PutPolicy", "*").await?;
+    authenticate_lease(&svc, &headers, &peer, ACTION, "*").await?;
     if req.policies_toml.is_empty() {
         return Err(ApiError::bad_request("refusing to apply empty policy set"));
     }
-    let mut parsed = Vec::with_capacity(req.policies_toml.len());
-    for raw in &req.policies_toml {
-        let doc = PolicyDoc::from_toml_str(raw)
-            .map_err(|e| ApiError::bad_request(format!("invalid policy TOML: {e}")))?;
-        parsed.push((doc, raw.clone()));
-    }
-    let docs: Vec<PolicyDoc> = parsed.iter().map(|(d, _)| d.clone()).collect();
+    let docs = req
+        .policies_toml
+        .iter()
+        .map(|raw| {
+            PolicyDoc::from_toml_str(raw)
+                .map_err(|e| ApiError::bad_request(format!("invalid policy TOML: {e}")))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     validate_policy_set(&docs)
         .map_err(|e| ApiError::bad_request(format!("policy set invalid: {e}")))?;
+    let entries: Vec<_> = docs
+        .iter()
+        .map(|doc| doc.name.clone())
+        .zip(req.policies_toml)
+        .collect();
 
-    let auth = authorize_with_principal(
-        &svc,
-        &headers,
-        &peer,
-        &principal,
-        &trace_id,
-        "kms:PutPolicy",
-        "*",
-        &BTreeMap::new(),
-    )
-    .await?;
-    audit_attempt(&svc, &auth, &peer, "kms:PutPolicy", "*").await?;
-
+    #[cfg(all(test, unix))]
+    if let Some(Extension(queued)) = before_lock {
+        queued.notify_one();
+    }
     let _policy_guard = state.policy_write_lock.lock().await;
+    // A queued caller's lease or policy grant can change while another writer
+    // holds the mutex. Verify both before spending any single-use approval.
+    let auth = authorize(&svc, &headers, &peer, ACTION, "*", &BTreeMap::new()).await?;
+    audit_attempt(&svc, &auth, &peer, ACTION, "*").await?;
+
     operation::effect(Effect::Unknown);
     let store = svc.store.clone();
-    let entries: Vec<(String, String)> = parsed.into_iter().map(|(d, raw)| (d.name, raw)).collect();
     tokio::task::spawn_blocking(move || {
         let mut wtxn = store.db().begin_write()?;
         wtxn.set_durability(Durability::Immediate)?;
@@ -5137,12 +5178,13 @@ async fn handle_apply_policy(
     .map_err(mutation_store_error)?;
 
     operation::effect(Effect::Partial);
+    let count = docs.len();
     {
         let mut guard = svc
             .policies
             .write()
             .map_err(|_| ApiError::internal("policy lock poisoned"))?;
-        *guard = docs.clone();
+        *guard = docs;
     }
     state.policies_db_managed.store(true, Ordering::Release);
     audit_or_fail(
@@ -5151,7 +5193,7 @@ async fn handle_apply_policy(
             trace_id: &auth.trace_id,
             user: &auth.principal,
             peer: &peer,
-            action: "kms:PutPolicy",
+            action: ACTION,
             resource: "*",
             key_uuid: None,
             key_version: None,
@@ -5164,7 +5206,7 @@ async fn handle_apply_policy(
     .await?;
     Ok(Json(serde_json::json!({
         "trace_id": auth.trace_id,
-        "count": docs.len(),
+        "count": count,
     })))
 }
 

@@ -1181,7 +1181,6 @@ async fn reload_policies(
     state: &AppState,
     policy_dir: Option<PathBuf>,
 ) -> Result<(), kms_transport::TransportError> {
-    let _guard = state.policy_write_lock.lock().await;
     let docs =
         match tokio::task::spawn_blocking(move || load_policies_from_dir(policy_dir.as_ref()))
             .await
@@ -1193,6 +1192,8 @@ async fn reload_policies(
                 return Ok(());
             }
         };
+    // A replacement or unseal may have made the store authoritative while the files loaded.
+    let _guard = state.policy_write_lock.lock().await;
     state.replace_bootstrap_policies(docs.clone())?;
     tracing::info!(
         count = docs.len(),
@@ -1406,6 +1407,128 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn file_reload_preserves_database_managed_active_policy()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let policy_dir = dir.path().join("policies");
+        std::fs::create_dir(&policy_dir)?;
+        kms_os::set_private_path_permissions(&policy_dir, 0o700)?;
+        let policy_file = policy_dir.join("policy.toml");
+        let policy = r#"
+policy_version = 1
+name = "file-policy"
+principals = ["svc:operator"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:GetPolicy"]
+"#;
+        std::fs::write(&policy_file, policy)?;
+        kms_os::set_private_path_permissions(&policy_file, 0o600)?;
+
+        let uuid = Uuid::new_v4();
+        let mek = kms_core::random_locked::<32>(true)?;
+        let store = Arc::new(KmsStore::create(
+            &dir.path().join("state.redb"),
+            &dir.path().join("invocations.redb"),
+            uuid,
+            derive_mek_subkeys(&mek, uuid.as_bytes())?,
+            "pq-hybrid",
+        )?);
+        let audit_dir = dir.path().join("audit");
+        let audit = AuditWriter::open(audit_dir.clone(), uuid, 1024 * 1024)?;
+        let bootstrap = Arc::new(RwLock::new(Vec::new()));
+        let state = AppState::new_unsealed(UnsealedServices {
+            keys: Arc::new(KeyManager::new(store.clone(), PqcPreset::PqHybrid)),
+            leases: Arc::new(LeaseManager::load(store.clone())?),
+            audit,
+            policies: Arc::new(RwLock::new(Vec::new())),
+            auth_bindings: Arc::new(AuthBindings::default()),
+            store: store.clone(),
+        })
+        .with_lifecycle(
+            Arc::new(DaemonLifecycle {
+                data_dir: dir.path().to_path_buf(),
+                invocation_ledger_path: dir.path().join("invocations.redb"),
+                audit_dir,
+                pqc_preset: PqcPreset::PqHybrid,
+                audit_max_segment_bytes: 1024 * 1024,
+                audit_rotate_daily: false,
+                backup_dir: None,
+                backup_identity_dir: None,
+                backup_signing_key_alias: None,
+                audit_hmac_key: None,
+                tpm_tcti: None,
+                recipient_kem: None,
+            }),
+            bootstrap.clone(),
+            default_backup_max_age_hours(),
+        );
+
+        let snapshot = |policies: &RwLock<Vec<PolicyDoc>>| {
+            policies
+                .read()
+                .map(|docs| docs.clone())
+                .map_err(|_| std::io::Error::other("policy lock poisoned"))
+        };
+        reload_policies(&state, Some(policy_dir.clone())).await?;
+        let expected = vec![PolicyDoc::from_toml_str(policy)?];
+        assert_eq!(snapshot(&bootstrap)?, expected);
+        assert_eq!(snapshot(&state.policies)?, expected);
+
+        std::fs::write(&policy_file, "invalid policy")?;
+        let writer = state.policy_write_lock.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            reload_policies(&state, Some(policy_dir.clone())),
+        )
+        .await??;
+        drop(writer);
+        assert_eq!(snapshot(&bootstrap)?, expected);
+        assert_eq!(snapshot(&state.policies)?, expected);
+
+        // Model a successful API replacement while reload waits for the writer lock.
+        let new_file = policy.replace("file-policy", "new-file-policy");
+        std::fs::write(&policy_file, &new_file)?;
+        let managed = policy.replace("file-policy", "managed-policy");
+        let managed_doc = PolicyDoc::from_toml_str(&managed)?;
+        let writer = state.policy_write_lock.lock().await;
+        let (reloaded, committed) =
+            tokio::join!(reload_policies(&state, Some(policy_dir)), async {
+                let txn = store.db().begin_write()?;
+                let blob = store.seal_value(
+                    "policies",
+                    managed_doc.name.as_bytes(),
+                    managed.as_bytes(),
+                )?;
+                txn.open_table(T_POLICIES)?
+                    .insert(managed_doc.name.as_str(), blob.as_slice())?;
+                store.commit_managed_policies(
+                    txn,
+                    store.row_mac("policies", managed_doc.name.as_bytes(), &blob),
+                )?;
+                *state
+                    .policies
+                    .write()
+                    .map_err(|_| std::io::Error::other("policy lock poisoned"))? =
+                    vec![managed_doc.clone()];
+                state.policies_db_managed.store(true, Ordering::Release);
+                drop(writer);
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            });
+        committed?;
+        reloaded?;
+        assert_eq!(
+            snapshot(&bootstrap)?,
+            vec![PolicyDoc::from_toml_str(&new_file)?],
+        );
+        assert_eq!(snapshot(&state.policies)?, vec![managed_doc]);
+        Ok(())
+    }
 
     fn fixture_lifecycle(root: &Path) -> DaemonLifecycle {
         DaemonLifecycle {

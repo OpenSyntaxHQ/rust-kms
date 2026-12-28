@@ -794,6 +794,316 @@ actions = ["kms:SetPqcPreset"]
     }
 
     #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn queued_policy_writer_cannot_use_revoked_authority()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_queued_policy_replacement(false).await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn uncertain_policy_commit_requires_verified_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        check_queued_policy_replacement(true).await
+    }
+
+    #[cfg(unix)]
+    async fn check_queued_policy_replacement(
+        lose_ack: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::sync::Notify;
+        use tokio::time::{Duration, timeout};
+        use tower_service_call::call_with_headers;
+
+        let maintainers = r#"
+policy_version = 1
+name = "maintainers"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:GetPolicy", "kms:PutPolicy"]
+"#;
+        let delegated = r#"
+policy_version = 1
+name = "delegated"
+principals = ["svc:delegated"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:PutPolicy"]
+[rules.conditions]
+step_up_mfa = true
+"#;
+        let replacement = maintainers.replace("maintainers", "maintainers-only");
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let uuid = Uuid::new_v4();
+        let mek = random_locked::<32>(true)?;
+        let derive = || derive_mek_subkeys(&mek, uuid.as_bytes());
+        let path = dir.path().join("state.redb");
+        let store = Arc::new(KmsStore::create(
+            &path,
+            &path.with_extension("invocations.redb"),
+            uuid,
+            derive()?,
+            "pq-hybrid",
+        )?);
+        let mut services =
+            fixture_services(dir.path(), store.clone(), maintainers, PqcPreset::PqHybrid)?;
+        services
+            .policies
+            .write()
+            .map_err(|_| "policy lock")?
+            .push(PolicyDoc::from_toml_str(delegated)?);
+
+        // SAFETY: geteuid cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        let maintainer_peer = PeerIdentity::Unix {
+            uid,
+            gid: 0,
+            pid: None,
+        };
+        let delegated_uid = uid.wrapping_add(1);
+        let delegated_peer = PeerIdentity::Unix {
+            uid: delegated_uid,
+            gid: 0,
+            pid: None,
+        };
+        let delegated_principal = "svc:delegated";
+        Arc::make_mut(&mut services.auth_bindings)
+            .unix_uids
+            .insert(delegated_uid, delegated_principal.into());
+        let maintainer_lease = services.leases.issue_lease(
+            "svc:test-app",
+            "default",
+            &maintainer_peer.canonical_binding_key(),
+            None,
+            false,
+        )?;
+        let delegated_binding = delegated_peer.canonical_binding_key();
+        let delegated_lease = services.leases.issue_lease(
+            delegated_principal,
+            "default",
+            &delegated_binding,
+            None,
+            false,
+        )?;
+        let approval = issue_fixture_step_up(
+            &services.leases,
+            delegated_principal,
+            kms_auth::StepUpApproval::new("svc:fixture-approver", "kms:PutPolicy", "*"),
+            &delegated_binding,
+        )?;
+
+        let state = AppState::new_unsealed(services);
+        let app = build_router(state.clone());
+        let gate = state.policy_write_lock.lock().await;
+        let wait = Duration::from_secs(3);
+        let enqueue = |peer, lease: String, approval: Option<String>, docs| {
+            let queued = Arc::new(Notify::new());
+            let paused = app.clone().layer(axum::Extension(queued.clone()));
+            let task = tokio::spawn(async move {
+                call_with_headers(
+                    &paused,
+                    peer,
+                    "POST",
+                    "/v1/policy/apply",
+                    Some(&lease),
+                    approval.as_deref(),
+                    Some(serde_json::json!({"policies_toml": docs})),
+                )
+                .await
+                .map_err(|error| error.to_string())
+            });
+            (queued, task)
+        };
+        // On this current-thread runtime each request reaches the held mutex
+        // before its notification lets the test enqueue the next request.
+        let (first_queued, first) = enqueue(
+            maintainer_peer.clone(),
+            maintainer_lease.token.as_str().to_owned(),
+            None,
+            vec![replacement.clone()],
+        );
+        timeout(wait, first_queued.notified()).await?;
+        let (second_queued, second) = enqueue(
+            delegated_peer,
+            delegated_lease.token.as_str().to_owned(),
+            Some(approval.token.as_str().to_owned()),
+            vec![maintainers.into(), delegated.into()],
+        );
+        timeout(wait, second_queued.notified()).await?;
+        if lose_ack {
+            store.lose_next_commit_ack_for_test();
+        }
+        drop(gate);
+
+        let (status, headers, _) = timeout(wait, first).await???;
+        if lose_ack {
+            assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+            assert_eq!(headers["x-kms-mutation-state"], "unknown");
+            assert!(store.needs_reopen());
+            assert_eq!(
+                state.policies.read().map_err(|_| "policy lock")?[0].name,
+                "maintainers"
+            );
+            assert!(
+                !state
+                    .policies_db_managed
+                    .load(std::sync::atomic::Ordering::Acquire)
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers["x-kms-mutation-state"], "applied");
+        }
+        assert_eq!(headers["x-kms-audit-state"], "confirmed");
+        let (status, headers, _) = timeout(wait, second).await???;
+        assert_eq!(
+            status,
+            if lose_ack {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::FORBIDDEN
+            },
+        );
+        assert_eq!(headers["x-kms-mutation-state"], "not_applied");
+        assert_eq!(headers["x-kms-credential-state"], "unused");
+
+        let (status, current) = call_router(
+            &app,
+            maintainer_peer,
+            "GET",
+            "/v1/policy",
+            Some(&maintainer_lease.token),
+            None,
+            None,
+        )
+        .await?;
+        if lose_ack {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            assert!(current.get("policies").is_none());
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                current["policies"],
+                serde_json::json!([PolicyDoc::from_toml_str(&replacement)?])
+            );
+        }
+
+        drop(app);
+        drop(state);
+        drop(store);
+        let reopened = Arc::new(KmsStore::open(
+            &path,
+            &path.with_extension("invocations.redb"),
+            derive()?,
+        )?);
+        assert!(reopened.policies_managed()?);
+        let rows = reopened.list_str_encrypted(kms_store::T_POLICIES, "policies")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].0, "maintainers-only");
+        assert_eq!(rows[0].1.as_slice(), replacement.as_bytes());
+        let leases = LeaseManager::load(reopened)?;
+        leases.inspect_step_up_set(
+            &[&approval.token],
+            delegated_principal,
+            &[("kms:PutPolicy", "*")],
+            &delegated_binding,
+        )?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn policy_read_returns_the_snapshot_that_authorized_it()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::sync::Barrier;
+        use tokio::time::{Duration, timeout};
+
+        let policy = r#"
+policy_version = 1
+name = "before-read"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:GetPolicy", "kms:PutPolicy"]
+"#;
+        let replacement = policy
+            .replace("before-read", "after-read")
+            .replace("\"kms:GetPolicy\", ", "");
+        let (_dir, state, _, leases) = make_fixture(policy, PqcPreset::PqHybrid)?;
+        // SAFETY: geteuid cannot fail.
+        let peer = PeerIdentity::Unix {
+            uid: unsafe { libc::geteuid() },
+            gid: 0,
+            pid: None,
+        };
+        let lease = leases.issue_lease(
+            "svc:test-app",
+            "default",
+            &peer.canonical_binding_key(),
+            None,
+            false,
+        )?;
+        let app = build_router(state);
+        let authorized = Arc::new(Barrier::new(2));
+        let reader = app.clone().layer(axum::Extension(authorized.clone()));
+        let read_peer = peer.clone();
+        let read_token = lease.token.as_str().to_owned();
+        let read = tokio::spawn(async move {
+            call_router(
+                &reader,
+                read_peer,
+                "GET",
+                "/v1/policy",
+                Some(&read_token),
+                None,
+                None,
+            )
+            .await
+            .map_err(|error| error.to_string())
+        });
+        let wait = Duration::from_secs(3);
+        timeout(wait, authorized.wait()).await?;
+        let (status, _) = timeout(
+            wait,
+            call_router(
+                &app,
+                peer.clone(),
+                "POST",
+                "/v1/policy/apply",
+                Some(&lease.token),
+                None,
+                Some(serde_json::json!({"policies_toml": [replacement]})),
+            ),
+        )
+        .await??;
+        assert_eq!(status, StatusCode::OK);
+        timeout(wait, authorized.wait()).await?;
+        let (status, read) = timeout(wait, read).await???;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            read["policies"],
+            serde_json::json!([PolicyDoc::from_toml_str(policy)?])
+        );
+        let (status, next) = call_router(
+            &app,
+            peer,
+            "GET",
+            "/v1/policy",
+            Some(&lease.token),
+            None,
+            None,
+        )
+        .await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert!(next.get("policies").is_none());
+        Ok(())
+    }
+
+    #[cfg(unix)]
     #[tokio::test]
     async fn admitted_policy_replacement_finishes_after_client_disconnect()
     -> Result<(), Box<dyn std::error::Error>> {
