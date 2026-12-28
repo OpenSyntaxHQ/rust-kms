@@ -28,6 +28,7 @@ pub const EXTRA_CLIENTS: usize = 250;
 pub enum Mode {
     Smoke,
     Full,
+    Telemetry,
 }
 
 impl Mode {
@@ -35,6 +36,7 @@ impl Mode {
         match input {
             "smoke" => Ok(Self::Smoke),
             "full" => Ok(Self::Full),
+            "telemetry" => Ok(Self::Telemetry),
             _ => Err("unknown workload matrix mode".into()),
         }
     }
@@ -43,34 +45,35 @@ impl Mode {
         match self {
             Self::Smoke => &[1, 8],
             Self::Full => &[1, 8, 32, 64, 128],
+            Self::Telemetry => &[1, 32, 128],
         }
     }
 
     fn control_concurrency(self) -> &'static [usize] {
         match self {
             Self::Smoke => &[1, 64, 128],
-            Self::Full => self.concurrency(),
+            Self::Full | Self::Telemetry => self.concurrency(),
         }
     }
 
     fn repeats(self) -> usize {
         match self {
             Self::Smoke => 1,
-            Self::Full => 3,
+            Self::Full | Self::Telemetry => 3,
         }
     }
 
     fn warmup(self) -> Duration {
         match self {
             Self::Smoke => Duration::from_millis(200),
-            Self::Full => Duration::from_millis(800),
+            Self::Full | Self::Telemetry => Duration::from_millis(800),
         }
     }
 
     fn interval(self) -> Duration {
         match self {
             Self::Smoke => Duration::from_millis(400),
-            Self::Full => Duration::from_secs(3),
+            Self::Full | Self::Telemetry => Duration::from_secs(3),
         }
     }
 
@@ -78,6 +81,7 @@ impl Mode {
         match self {
             Self::Smoke => &[16, 32, 64],
             Self::Full => &[1_000, 10_000, 100_000],
+            Self::Telemetry => &[],
         }
     }
 
@@ -85,6 +89,7 @@ impl Mode {
         match self {
             Self::Smoke => 2,
             Self::Full => EXTRA_CLIENTS,
+            Self::Telemetry => 0,
         }
     }
 }
@@ -324,6 +329,18 @@ impl Matrix<'_> {
         address: &str,
         certs: &Path,
     ) -> Result<(), Error> {
+        if matches!(self.mode, Mode::Telemetry) {
+            for (operation, request) in [("sign", sign(SIGN_KEY, 64)?), ("encrypt", encrypt(64)?)] {
+                ipc.checked(&request).await?;
+                self.fixed(
+                    &ipc.load(true, vec![request]),
+                    json!({"workload": operation, "payload_bytes": 64,
+                           "transport": "ipc", "connection": "pooled"}),
+                )
+                .await?;
+            }
+            return self.rotations(ipc, mtls).await;
+        }
         // The envelope route has its own decoded cap; sign uses the common encoded body cap.
         let sign_max = ((MAX_RPC_REQUEST_BYTES - sign(SIGN_KEY, 0)?.body.len()) / 4) * 3;
         let cases = [

@@ -4,7 +4,7 @@ use std::io::{BufWriter, Write};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -323,9 +323,12 @@ impl Window {
     }
 
     pub async fn finish(mut self) -> Result<Value, Error> {
-        let elapsed = Instant::now()
-            .min(self.deadline)
-            .saturating_duration_since(self.begin);
+        let now = Instant::now();
+        let elapsed = now.min(self.deadline).saturating_duration_since(self.begin);
+        let begin_unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)?
+            .saturating_sub(now.saturating_duration_since(self.begin))
+            .as_millis();
         self.stopped.store(true, Ordering::Relaxed);
         let mut samples = Samples::default();
         while let Some(result) = self.workers.join_next().await {
@@ -344,6 +347,8 @@ impl Window {
             .collect();
         Ok(json!({
             "seconds": elapsed.as_secs_f64(),
+            "begin_unix_ms": begin_unix_ms,
+            "end_unix_ms": begin_unix_ms + elapsed.as_millis(),
             "max_in_flight": self.max_in_flight,
             "successes": samples.latency.count,
             "successes_completed_in_window": samples.completed_in_window,

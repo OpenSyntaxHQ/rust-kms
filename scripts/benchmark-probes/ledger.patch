@@ -1,0 +1,11 @@
+--- a/crates/kms-store/src/invocation.rs
++++ b/crates/kms-store/src/invocation.rs
+@@ -395,4 +395,6 @@
+             .map_err(|error| unavailable(error.into()))?;
+-        txn.commit()
+-            .map_err(|_| StoreError::InvocationLedgerUncertain)?;
++        kms_os::benchmark_probes::time(kms_os::benchmark_probes::Metric::LedgerCommitUs, || {
++            txn.commit()
++        })
++        .map_err(|_| StoreError::InvocationLedgerUncertain)?;
+         #[cfg(test)]

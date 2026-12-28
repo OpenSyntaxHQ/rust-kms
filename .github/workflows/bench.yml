@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Linux Criterion smoke/full or Windows end-to-end smoke/full"
+        description: "Linux Criterion or Windows end-to-end and server telemetry"
         required: false
         default: "smoke"
         type: choice
-        options: [smoke, full, windows-smoke, windows-full]
+        options: [smoke, full, windows-smoke, windows-full, windows-telemetry]
 
 permissions: {}
 
@@ -70,7 +70,7 @@ jobs:
 
   windows-end-to-end:
     name: Windows end-to-end / x64
-    if: inputs.mode == 'windows-smoke' || inputs.mode == 'windows-full'
+    if: inputs.mode == 'windows-smoke' || inputs.mode == 'windows-full' || inputs.mode == 'windows-telemetry'
     runs-on: windows-2025
     timeout-minutes: 330
     permissions:
@@ -117,6 +117,8 @@ jobs:
           if ($errors.Count -ne 0) { throw ($errors.Message -join "`n") }
           ./scripts/windows-fips-toolchain.ps1 -Target $env:TARGET
       - name: Verify and build both release revisions and the shared driver
+        env:
+          MODE: ${{ inputs.mode }}
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
@@ -137,6 +139,22 @@ jobs:
           $toolchain.audited_lock_sha256 = (Get-FileHash audited/Cargo.lock).Hash
           $toolchain.correctness_lock_sha256 = (Get-FileHash correctness/Cargo.lock).Hash
           $toolchain.harness_lock_sha256 = (Get-FileHash harness/Cargo.lock).Hash
+          if ($env:MODE -eq 'windows-telemetry') {
+              $probeDir = Join-Path $PWD 'harness/scripts/benchmark-probes'
+              $patch = Join-Path $probeDir 'daemon.patch'
+              $ledgerPatch = Join-Path $probeDir 'ledger.patch'
+              $probeSource = Join-Path $probeDir 'probes.rs'
+              $toolchain.probe_patch_sha256 = (Get-FileHash $patch).Hash
+              $toolchain.ledger_probe_patch_sha256 = (Get-FileHash $ledgerPatch).Hash
+              $toolchain.probe_module_sha256 = (Get-FileHash $probeSource).Hash
+              foreach ($revision in 'audited', 'correctness') {
+                  git -C $revision apply --check $patch
+                  git -C $revision apply $patch
+                  Copy-Item $probeSource "$revision/crates/kms-os/src/benchmark_probes.rs"
+              }
+              git -C correctness apply --check $ledgerPatch
+              git -C correctness apply $ledgerPatch
+          }
           $toolchain | ConvertTo-Json | Set-Content (Join-Path $output 'toolchain.json')
           foreach ($revision in 'audited', 'correctness') {
               Push-Location $revision
@@ -152,15 +170,31 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $mode = if ($env:MODE -eq 'windows-full') { 'full' } else { 'smoke' }
+          $mode = switch ($env:MODE) {
+              'windows-full' { 'full' }
+              'windows-telemetry' { 'telemetry' }
+              default { 'smoke' }
+          }
           $output = Join-Path $env:RUNNER_TEMP 'kms-e2e-results'
           $harness = Join-Path $PWD "harness/target/$env:TARGET/release/examples/e2e_bench.exe"
           $failed = $false
           foreach ($item in @(@{dir='audited'; sha=$env:AUDITED}, @{dir='correctness'; sha=$env:CORRECTNESS})) {
               $bin = Join-Path $PWD "$($item.dir)/target/$env:TARGET/release"
-              pwsh -NoLogo -NoProfile -File harness/scripts/windows-e2e-bench.ps1 -Revision $item.sha `
-                  -Bin $bin -Harness $harness -Output (Join-Path $output $item.dir) -Mode $mode
-              if ($LASTEXITCODE -ne 0) { $failed = $true }
+              $revisionOut = Join-Path $output $item.dir
+              # Alternate probe order across revisions. Each pair uses the same binaries.
+              $trials = if ($mode -ne 'telemetry') { @('default') } elseif ($item.dir -eq 'audited') {
+                  @('control', 'probed')
+              } else {
+                  @('probed', 'control')
+              }
+              if ($mode -eq 'telemetry') { New-Item -ItemType Directory -Path $revisionOut | Out-Null }
+              foreach ($trial in $trials) {
+                  $trialOut = if ($trial -eq 'default') { $revisionOut } else { Join-Path $revisionOut $trial }
+                  $arguments = @('-Revision', $item.sha, '-Bin', $bin, '-Harness', $harness, '-Output', $trialOut, '-Mode', $mode)
+                  if ($trial -eq 'probed') { $arguments += '-EnableProbes' }
+                  pwsh -NoLogo -NoProfile -File harness/scripts/windows-e2e-bench.ps1 @arguments
+                  if ($LASTEXITCODE -ne 0) { $failed = $true }
+              }
           }
           if ($failed) { exit 1 }
       - name: Upload Windows benchmark results
@@ -170,6 +204,6 @@ jobs:
           name: kms-e2e-${{ inputs.mode }}
           path: |
             ${{ runner.temp }}/kms-e2e-results/toolchain.json
-            ${{ runner.temp }}/kms-e2e-results/*/metadata.json
-            ${{ runner.temp }}/kms-e2e-results/*/*.jsonl
+            ${{ runner.temp }}/kms-e2e-results/**/metadata.json
+            ${{ runner.temp }}/kms-e2e-results/**/*.jsonl
           retention-days: 30
