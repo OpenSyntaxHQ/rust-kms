@@ -375,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn recovery_journal_process_interruption() -> Result<(), Box<dyn std::error::Error>> {
         use std::io::{BufRead, BufReader, Write};
         use std::process::{Command, Stdio};

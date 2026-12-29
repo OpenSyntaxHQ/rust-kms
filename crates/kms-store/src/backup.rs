@@ -800,6 +800,8 @@ fn create_backup(
         }
         // Invalidate previous evidence before any new destination is visible.
         store.begin_backup(&identity)?;
+        #[cfg(test)]
+        archive_interruption_tests::pause("staged")?;
         #[cfg(unix)]
         let publication = std::fs::hard_link(&tmp, output_path);
         #[cfg(windows)]
@@ -823,6 +825,8 @@ fn create_backup(
     }
     write_res?;
 
+    #[cfg(test)]
+    archive_interruption_tests::pause("published")?;
     store
         .publish_backup(&identity)
         .map_err(|e| StoreError::BackupMetadataUnconfirmed(Box::new(e)))?;
@@ -1123,6 +1127,139 @@ pub fn restore_encrypted_backup_pq_hpke_verified(
     ledger_path: &Path,
 ) -> Result<(BackupManifest, KmsStore), StoreError> {
     BackupReader::open(path, pin)?.restore(dir, keys, Some(secret), expected, ledger_path)
+}
+
+#[cfg(test)]
+mod archive_interruption_tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Command, Stdio};
+
+    const CHILD_DIR: &str = "KMS_TEST_ARCHIVE_INTERRUPTION_DIR";
+    const CHILD_STAGE: &str = "KMS_TEST_ARCHIVE_INTERRUPTION_STAGE";
+    const READY: &str = "READY TO INTERRUPT ARCHIVE PUBLICATION";
+    const TEST: &str =
+        "backup::archive_interruption_tests::archive_publication_process_interruption";
+
+    thread_local! {
+        static PAUSE_AT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn pause(stage: &str) -> std::io::Result<()> {
+        if PAUSE_AT.get() != Some(stage) {
+            return Ok(());
+        }
+        println!("{READY}");
+        std::io::stdout().flush()?;
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        Err(std::io::Error::other("parent did not terminate writer"))
+    }
+
+    #[test]
+    fn archive_publication_process_interruption() -> Result<(), Box<dyn std::error::Error>> {
+        // The child and the offline reader share a synthetic MEK and instance ID.
+        let instance = Uuid::from_u128(1);
+        let mek = kms_os::LockedBuf::from_slice_copy(&[0x34; 32])?;
+        let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
+        if let Some(path) = std::env::var_os(CHILD_DIR) {
+            let path = Path::new(&path);
+            let stage = match std::env::var(CHILD_STAGE)?.as_str() {
+                "staged" => "staged",
+                "published" => "published",
+                _ => return Err("invalid publication stage".into()),
+            };
+            PAUSE_AT.set(Some(stage));
+            let db = path.join("state.redb");
+            let store = KmsStore::open(&db, &path.join("invocation.redb"), derive()?)?;
+            create_encrypted_backup_with_options(
+                &store,
+                &db,
+                &path.join("sealed.mek"),
+                &path.join("archives/backup.rkmsbak"),
+                0,
+                hex::encode([0; 48]),
+                BackupOptions {
+                    identity_dir: Some(&path.join("custody")),
+                    ..BackupOptions::default()
+                },
+            )?;
+            return Err("writer missed the publication stage".into());
+        }
+
+        for stage in ["staged", "published"] {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path();
+            kms_os::set_private_path_permissions(path, 0o700)?;
+            let db = path.join("state.redb");
+            let ledger = path.join("invocation.redb");
+            let archives = path.join("archives");
+            let custody = path.join("custody");
+            let archive = archives.join("backup.rkmsbak");
+            kms_os::offline::private_dir(&archives)?;
+            kms_os::offline::private_dir(&custody)?;
+            kms_os::offline::create_private(&path.join("sealed.mek"), b"synthetic seal")?;
+            let store = KmsStore::create(&db, &ledger, instance, derive()?, "pq-hybrid")?;
+            store.put_str_encrypted(T_POLICIES, "policies", "fixture", b"retained policy")?;
+            drop(store);
+
+            let mut child = Command::new(std::env::current_exe()?)
+                .args([TEST, "--exact", "--nocapture"])
+                .env(CHILD_DIR, path)
+                .env(CHILD_STAGE, stage)
+                .stdout(Stdio::piped())
+                .spawn()?;
+            let stdout = child.stdout.take().ok_or("missing child stdout")?;
+            let ready = BufReader::new(stdout)
+                .lines()
+                .any(|line| line.is_ok_and(|line| line == READY));
+            let termination = if ready { child.kill() } else { Ok(()) };
+            let status = child.wait()?;
+            assert!(ready, "writer never reached {stage}: {status}");
+            termination?;
+            assert!(!status.success());
+
+            let store = KmsStore::open(&db, &ledger, derive()?)?;
+            assert_eq!(store.backup_health(None, 24)?.status, "pending");
+            drop(store);
+            let mut receipts = std::fs::read_dir(&custody)?;
+            let receipt = receipts.next().ok_or("missing origin custody file")??;
+            assert!(receipts.next().is_none());
+            let identity: BackupIdentity =
+                serde_json::from_reader(std::fs::File::open(receipt.path())?)?;
+            assert_eq!(
+                receipt.file_name(),
+                format!("{}.identity", identity.archive_sha384).as_str()
+            );
+            if stage == "staged" {
+                assert!(!archive.try_exists()?);
+                let mut staged = std::fs::read_dir(&archives)?;
+                let candidate = staged.next().ok_or("missing staged archive")??;
+                assert!(staged.next().is_none());
+                BackupReader::open(&candidate.path(), None)?.verify_identity(&identity)?;
+            } else {
+                assert_eq!(std::fs::read_dir(&archives)?.count(), 1);
+                let restored = path.join("restored");
+                kms_os::offline::private_dir(&restored)?;
+                let (_, store) = restore_encrypted_backup_verified(
+                    &archive,
+                    derive()?,
+                    &restored,
+                    None,
+                    &identity,
+                    &ledger,
+                )?;
+                assert_eq!(
+                    store
+                        .get_str_encrypted(T_POLICIES, "policies", "fixture")?
+                        .ok_or("missing restored policy")?
+                        .as_slice(),
+                    b"retained policy"
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

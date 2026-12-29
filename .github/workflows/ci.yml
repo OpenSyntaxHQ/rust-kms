@@ -169,6 +169,7 @@ jobs:
         run: |
           set -euo pipefail
           rustc -vV | grep -Fx "host: $TARGET"
+          findmnt --target "$(realpath "${TMPDIR:-/tmp}")" --noheadings --output TARGET,FSTYPE
           if [[ "$PROFILE" == default ]]; then
             cargo build --locked --target "$TARGET" -p kms-daemon -p kms-cli
             cargo test --workspace --locked --target "$TARGET"
@@ -291,6 +292,8 @@ jobs:
           $ErrorActionPreference = "Stop"
           $PSNativeCommandUseErrorActionPreference = $true
           $targetDir = "target\$env:TARGET\release"
+          $tempDrive = [IO.Path]::GetPathRoot([IO.Path]::GetTempPath()).Substring(0, 1)
+          Get-Volume -DriveLetter $tempDrive | Format-Table DriveLetter, FileSystem
           if ($env:PROFILE -eq "fips") {
             $features = "kms-daemon/fips,kms-cli/fips"
             # The locked FIPS provider requires a Release native build on Windows ARM64.
