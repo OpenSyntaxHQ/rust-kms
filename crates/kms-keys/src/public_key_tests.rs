@@ -137,7 +137,10 @@ fn public_rows_follow_rotation_destruction_and_purge() -> Result<(), Box<dyn std
     let record = manager.create_key(alias, AlgId::MlDsa65, KeyUsage::SignVerify)?;
     let first = manager.get_public_key(alias, None)?;
     assert_eq!(
-        record.versions[0].raw_public_key_sha384.as_deref(),
+        manager
+            .load_version_meta(&record, 1)?
+            .raw_public_key_sha384
+            .as_deref(),
         Some(first.raw_public_key_sha384.as_str())
     );
     let (sig, _, _, _) = manager.sign(alias, b"v1", "test")?;
@@ -169,18 +172,14 @@ fn public_rows_follow_rotation_destruction_and_purge() -> Result<(), Box<dyn std
         false,
         true,
     )?;
-    let mut pending = manager.get_key_by_ref(alias)?;
-    pending.versions[1].deletion_deadline_unix = Some(1);
+    let mut pending = manager.load_version_meta(&manager.get_key_by_ref(alias)?, 2)?;
+    pending.deletion_deadline_unix = Some(1);
     let key = record.key_uuid.as_bytes();
-    let blob = store.seal_value("keys", key, &serde_json::to_vec(&pending)?)?;
     let txn = store.db().begin_write()?;
-    let mut delta = store.row_mac("keys", key, &blob);
+    let mut delta = [0; 48];
     {
-        let mut table = txn.open_table(T_KEYS)?;
-        let previous = table
-            .insert(key, blob.as_slice())?
-            .ok_or("missing metadata")?;
-        xor_digest_into(&mut delta, &store.row_mac("keys", key, previous.value()));
+        let mut table = txn.open_table(T_KEY_VERSION_META)?;
+        manager.write_version_meta(&mut table, key, &pending, true, &mut delta)?;
     }
     store.commit_write_txn(txn, Some(delta))?;
     let receipts = manager.purge_expired_deletions()?;

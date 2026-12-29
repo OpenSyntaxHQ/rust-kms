@@ -21,8 +21,8 @@ use crate::schema::{
     META_BACKUP_STATUS, META_CANARY_BLOB, META_CANARY_DIGEST, META_INSTANCE_UUID,
     META_LEDGER_WATERMARK, META_POLICIES_MANAGED, META_PQC_PRESET, META_RECORD_EPOCH,
     META_SCHEMA_VERSION, META_SECURITY_HISTORY, META_STATE_ROOT, SCHEMA_VERSION, T_ALIASES,
-    T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES, T_PUBLIC_KEYS,
-    T_PURGE_OUTBOX, T_USAGE_INDEX, T_USED_NONCES,
+    T_KEY_VERSION_META, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES,
+    T_PUBLIC_KEYS, T_PURGE_OUTBOX, T_USAGE_INDEX, T_USED_NONCES,
 };
 
 const CANARY_KEY_NAME: &[u8] = b"__meta_canary__";
@@ -329,6 +329,15 @@ macro_rules! scan_tables_xor {
                 &compute_row_mac(mac, "key_versions", &ek, v.value()),
             );
         }
+        for item in rtxn.open_table(T_KEY_VERSION_META)?.iter()? {
+            let (k, v) = item?;
+            let (uuid, version) = k.value();
+            let key = crate::aead::encode_uuid_version_key(uuid, version);
+            xor_digest_into(
+                &mut acc,
+                &compute_row_mac(mac, "key_version_meta", &key, v.value()),
+            );
+        }
         for item in rtxn.open_table(T_PUBLIC_KEYS)?.iter()? {
             let (k, v) = item?;
             let (uuid, version) = k.value();
@@ -611,6 +620,7 @@ impl KmsStore {
         {
             let _ = wtxn.open_table(T_KEYS)?;
             let _ = wtxn.open_table(T_KEY_VERSIONS)?;
+            let _ = wtxn.open_table(T_KEY_VERSION_META)?;
             let _ = wtxn.open_table(T_PUBLIC_KEYS)?;
             let _ = wtxn.open_table(T_ALIASES)?;
             let _ = wtxn.open_table(T_USAGE_INDEX)?;
@@ -1699,12 +1709,12 @@ mod integrity_tests {
             matches!(
                 error,
                 StoreError::SchemaMismatch {
-                    found: 3,
+                    found: 4,
                     expected: SCHEMA_VERSION
                 }
             )
         };
-        write_version(&store, 3)?;
+        write_version(&store, 4)?;
         let savepoint = store.create_migration_savepoint()?;
         // Form an authenticated test archive whose outer schema is current but whose image is old.
         let created = create_encrypted_backup_with_options(
@@ -1728,7 +1738,7 @@ mod integrity_tests {
             read_preflight_binding(store.db(), &store.meta_mac)?;
         }
         let archived = std::fs::read(&archive)?;
-        write_version(&store, 3)?;
+        write_version(&store, 4)?;
         drop(store);
         assert!(
             restore_encrypted_backup_verified(
@@ -2028,14 +2038,17 @@ mod integrity_tests {
         let instance = Uuid::new_v4();
         let derive = || kms_core::derive_mek_subkeys(&mek, instance.as_bytes());
         let id = Uuid::new_v4();
-        let key = (id.as_bytes(), 1, "svc:test");
+        let principal = kms_core::sha384(b"svc:test");
+        let key = (id.as_bytes(), 1, &principal);
         let encoded = crate::aead::encode_usage_key(key.0, key.1, key.2);
+        let version_key = crate::aead::encode_uuid_version_key(id.as_bytes(), 1);
         let nonce = [9; 48];
         for modification in [
             "usage removed",
             "nonce removed",
             "nonce expiry changed",
             "old usage",
+            "version metadata removed",
         ] {
             let path = dir.path().join(modification);
             let store = KmsStore::create(
@@ -2047,11 +2060,18 @@ mod integrity_tests {
             )?;
             let saved = store.seal_value("usage_index", &encoded, b"first usage")?;
             let latest = store.seal_value("usage_index", &encoded, b"more usage")?;
+            let metadata = store.seal_value("key_version_meta", &version_key, b"metadata")?;
             let txn = store.db.begin_write()?;
             txn.open_table(T_USAGE_INDEX)?
                 .insert(key, latest.as_slice())?;
             txn.open_table(T_USED_NONCES)?.insert(&nonce, 1000)?;
+            txn.open_table(T_KEY_VERSION_META)?
+                .insert((id.as_bytes(), 1), metadata.as_slice())?;
             let mut delta = store.row_mac("usage_index", &encoded, &latest);
+            xor_digest_into(
+                &mut delta,
+                &store.row_mac("key_version_meta", &version_key, &metadata),
+            );
             xor_digest_into(
                 &mut delta,
                 &store.row_mac("used_nonces", &nonce, &1000u64.to_be_bytes()),
@@ -2074,6 +2094,10 @@ mod integrity_tests {
                 }
                 "nonce expiry changed" => {
                     txn.open_table(T_USED_NONCES)?.insert(&nonce, 1200)?;
+                }
+                "version metadata removed" => {
+                    txn.open_table(T_KEY_VERSION_META)?
+                        .remove((id.as_bytes(), 1))?;
                 }
                 _ => {
                     txn.open_table(T_USAGE_INDEX)?

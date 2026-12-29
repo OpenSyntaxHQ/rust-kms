@@ -686,18 +686,29 @@ impl KmsClient {
         page_size: Option<usize>,
         cursor: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        let path = collection_uri("/v1/keys", search, page_size, cursor);
+        let path = collection_uri(
+            "/v1/keys",
+            search.map(|value| ("search", value)),
+            page_size,
+            cursor,
+        );
         self.get_json(&path, None).await
     }
 
     pub async fn describe_key(
         &self,
         key_ref: &str,
+        page_size: Option<usize>,
+        cursor: Option<&str>,
         step_up: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        let key_ref = url_encode_query(key_ref);
-        self.get_json(&format!("/v1/keys/describe?key_ref={key_ref}"), step_up)
-            .await
+        let path = collection_uri(
+            "/v1/keys/describe",
+            Some(("key_ref", key_ref)),
+            page_size,
+            cursor,
+        );
+        self.get_json(&path, step_up).await
     }
 
     pub async fn get_public_key(
@@ -717,11 +728,17 @@ impl KmsClient {
     pub async fn get_usage(
         &self,
         key_ref: &str,
+        page_size: Option<usize>,
+        cursor: Option<&str>,
         step_up: Option<&str>,
     ) -> Result<serde_json::Value, SdkError> {
-        let key_ref = url_encode_query(key_ref);
-        self.get_json(&format!("/v1/keys/usage?key_ref={key_ref}"), step_up)
-            .await
+        let path = collection_uri(
+            "/v1/keys/usage",
+            Some(("key_ref", key_ref)),
+            page_size,
+            cursor,
+        );
+        self.get_json(&path, step_up).await
     }
 
     /// Envelope-encrypts a payload via KMS (`POST /v1/encrypt`).
@@ -1234,10 +1251,14 @@ impl KmsClient {
             .await
     }
 
-    pub async fn list_leases(&self, step_up: Option<&str>) -> Result<serde_json::Value, SdkError> {
-        self.authed_request("GET", "/v1/leases", step_up, None)
-            .await
-            .and_then(|reply| reply.read())
+    pub async fn list_leases(
+        &self,
+        page_size: Option<usize>,
+        cursor: Option<&str>,
+        step_up: Option<&str>,
+    ) -> Result<serde_json::Value, SdkError> {
+        let path = collection_uri("/v1/leases", None, page_size, cursor);
+        self.get_json(&path, step_up).await
     }
 
     pub async fn revoke_lease(
@@ -1752,13 +1773,13 @@ fn dek_cache_key(key_ref: &str, ctx: &EncryptionContext) -> Result<[u8; 48], Sdk
 
 fn collection_uri(
     route: &str,
-    search: Option<&str>,
+    extra: Option<(&str, &str)>,
     page_size: Option<usize>,
     cursor: Option<&str>,
 ) -> String {
     let mut query = Vec::new();
-    if let Some(search) = search {
-        query.push(format!("search={}", url_encode_query(search)));
+    if let Some((name, value)) = extra {
+        query.push(format!("{name}={}", url_encode_query(value)));
     }
     if let Some(page_size) = page_size {
         query.push(format!("page_size={page_size}"));

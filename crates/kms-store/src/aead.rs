@@ -153,12 +153,11 @@ pub fn encode_uuid_version_key(uuid: &[u8; 16], version: u32) -> [u8; 20] {
     out
 }
 
-/// Helper encoding a `(uuid[16], version_u32, principal)` composite key canonically for AAD binding.
-pub fn encode_usage_key(uuid: &[u8; 16], version: u32, principal: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(20 + principal.len());
-    out.extend_from_slice(uuid);
-    out.extend_from_slice(&version.to_be_bytes());
-    out.extend_from_slice(principal.as_bytes());
+/// Encodes a `(uuid, version, principal digest)` key for AAD and state-root binding.
+pub fn encode_usage_key(uuid: &[u8; 16], version: u32, principal_digest: &[u8; 48]) -> [u8; 68] {
+    let mut out = [0; 68];
+    out[..20].copy_from_slice(&encode_uuid_version_key(uuid, version));
+    out[20..].copy_from_slice(principal_digest);
     out
 }
 

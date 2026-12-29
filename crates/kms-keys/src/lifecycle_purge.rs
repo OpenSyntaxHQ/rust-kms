@@ -1,4 +1,6 @@
-use kms_store::T_PURGE_OUTBOX;
+use std::ops::Bound::{Excluded, Unbounded};
+
+use kms_store::{T_KEY_VERSION_META, T_PURGE_OUTBOX};
 
 use super::{
     AlgId, Durability, KeyError, KeyManager, KeyRecord, KeyVersionMeta, KeyVersionState,
@@ -65,38 +67,29 @@ impl KeyManager {
         now: u64,
     ) -> Result<(Option<Candidate>, Vec<Candidate>), KeyError> {
         let txn = self.store.db().begin_read().map_err(StoreError::from)?;
-        let table = txn.open_table(T_KEYS).map_err(StoreError::from)?;
-        let start = cursor.map_or(Uuid::nil(), |(uuid, _)| uuid);
-        let mut scanned = 0;
+        let table = txn
+            .open_table(T_KEY_VERSION_META)
+            .map_err(StoreError::from)?;
+        let start = cursor.as_ref().map_or(Unbounded, |(uuid, version)| {
+            Excluded((uuid.as_bytes(), *version))
+        });
+        let mut last = None;
         let mut candidates = Vec::new();
-        for item in table.range(start.as_bytes()..).map_err(StoreError::from)? {
-            let (key, value) = item.map_err(StoreError::from)?;
-            let uuid = Uuid::from_bytes(*key.value());
-            let bytes = self
-                .store
-                .open_value("keys", uuid.as_bytes(), value.value())?;
-            let record: KeyRecord = serde_json::from_slice(bytes.as_slice())?;
-            if record.versions.is_empty() {
-                return Err(StoreError::StateRootMismatch.into());
-            }
-            let start = match cursor {
-                Some((cursor_uuid, version)) if cursor_uuid == uuid => record
-                    .versions
-                    .partition_point(|candidate| candidate.version <= version),
-                _ => 0,
+        let mut rows = table.range((start, Unbounded)).map_err(StoreError::from)?;
+        for _ in 0..PURGE_BATCH_SIZE {
+            let Some(item) = rows.next() else {
+                return Ok((None, candidates));
             };
-            for version in &record.versions[start..] {
-                scanned += 1;
-                let candidate = (uuid, version.version);
-                if due(version, now) {
-                    candidates.push(candidate);
-                }
-                if scanned == PURGE_BATCH_SIZE {
-                    return Ok((Some(candidate), candidates));
-                }
+            let (key, value) = item.map_err(StoreError::from)?;
+            let (uuid, version) = key.value();
+            let meta = self.decode_version_meta(uuid, version, value.value())?;
+            let candidate = (Uuid::from_bytes(*uuid), version);
+            last = Some(candidate);
+            if due(&meta, now) {
+                candidates.push(candidate);
             }
         }
-        Ok((None, candidates))
+        Ok((last, candidates))
     }
 
     pub(super) fn destroy_expired_candidates(
@@ -116,28 +109,25 @@ impl KeyManager {
         let mut delta = [0; 48];
         let mut receipts = Vec::new();
         {
-            let mut keys = txn.open_table(T_KEYS).map_err(StoreError::from)?;
+            let keys = txn.open_table(T_KEYS).map_err(StoreError::from)?;
+            let mut metadata = txn
+                .open_table(T_KEY_VERSION_META)
+                .map_err(StoreError::from)?;
             let mut material = Self::open_version_material(&txn)?;
             let mut outbox = txn.open_table(T_PURGE_OUTBOX).map_err(StoreError::from)?;
             for group in candidates.chunk_by(|a, b| a.0 == b.0) {
                 let uuid = group[0].0;
-                let Some(previous) = keys.get(uuid.as_bytes()).map_err(StoreError::from)? else {
-                    continue;
-                };
+                let previous = keys
+                    .get(uuid.as_bytes())
+                    .map_err(StoreError::from)?
+                    .ok_or(StoreError::StateRootMismatch)?;
                 let bytes = self
                     .store
                     .open_value("keys", uuid.as_bytes(), previous.value())?;
-                let mut record: KeyRecord = serde_json::from_slice(bytes.as_slice())?;
-                let before = receipts.len();
+                let record: KeyRecord = serde_json::from_slice(bytes.as_slice())?;
                 for &(_, version) in group {
-                    let Ok(index) = record
-                        .versions
-                        .binary_search_by_key(&version, |meta| meta.version)
-                    else {
-                        continue;
-                    };
-                    let meta = &mut record.versions[index];
-                    if !due(meta, now)
+                    let mut meta = self.read_version_meta(&metadata, &record, version)?;
+                    if !due(&meta, now)
                         || self.version_usage_cooling_down(&txn, uuid, version, now)?
                     {
                         continue;
@@ -150,6 +140,13 @@ impl KeyManager {
                     )?;
                     meta.state = KeyVersionState::Destroyed;
                     meta.deletion_deadline_unix = None;
+                    self.write_version_meta(
+                        &mut metadata,
+                        uuid.as_bytes(),
+                        &meta,
+                        true,
+                        &mut delta,
+                    )?;
 
                     let receipt = PurgeReceipt {
                         trace_id: Uuid::new_v4(),
@@ -177,26 +174,6 @@ impl KeyManager {
                     );
                     receipts.push(receipt);
                 }
-                if before != receipts.len() {
-                    xor_digest_into(
-                        &mut delta,
-                        &self
-                            .store
-                            .row_mac("keys", uuid.as_bytes(), previous.value()),
-                    );
-                    drop(previous);
-                    let blob = self.store.seal_value(
-                        "keys",
-                        uuid.as_bytes(),
-                        &serde_json::to_vec(&record)?,
-                    )?;
-                    xor_digest_into(
-                        &mut delta,
-                        &self.store.row_mac("keys", uuid.as_bytes(), &blob),
-                    );
-                    keys.insert(uuid.as_bytes(), blob.as_slice())
-                        .map_err(StoreError::from)?;
-                }
             }
         }
         if !receipts.is_empty() {
@@ -215,6 +192,9 @@ impl KeyManager {
         let outbox = txn.open_table(T_PURGE_OUTBOX).map_err(StoreError::from)?;
         let private = txn.open_table(T_KEY_VERSIONS).map_err(StoreError::from)?;
         let public = txn.open_table(T_PUBLIC_KEYS).map_err(StoreError::from)?;
+        let metadata = txn
+            .open_table(T_KEY_VERSION_META)
+            .map_err(StoreError::from)?;
         let mut pending = Vec::new();
         for item in outbox
             .iter()
@@ -233,7 +213,8 @@ impl KeyManager {
                 || receipt.version != version
                 || receipt.alias != record.alias
                 || receipt.alg_id != record.alg_id
-                || Self::version_state(&record, version)? != KeyVersionState::Destroyed
+                || self.read_version_meta(&metadata, &record, version)?.state
+                    != KeyVersionState::Destroyed
                 || private
                     .get((uuid, version))
                     .map_err(StoreError::from)?

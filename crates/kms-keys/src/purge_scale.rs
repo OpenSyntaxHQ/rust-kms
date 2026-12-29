@@ -48,6 +48,7 @@ fn seed(
     {
         let mut keys = txn.open_table(T_KEYS)?;
         let mut versions = txn.open_table(T_KEY_VERSIONS)?;
+        let mut metadata = txn.open_table(T_KEY_VERSION_META)?;
         let mut aliases = txn.open_table(T_ALIASES)?;
         for index in 1..=count {
             let uuid = Uuid::from_u128(index as u128);
@@ -60,27 +61,27 @@ fn seed(
                 active_version: 2,
                 created_at_unix: now,
                 step_up_required: false,
-                versions: vec![
-                    KeyVersionMeta {
-                        version: 1,
-                        state: if due {
-                            KeyVersionState::PendingDeletion
-                        } else {
-                            KeyVersionState::Disabled
-                        },
-                        created_at_unix: now,
-                        deletion_deadline_unix: due.then(|| now.saturating_sub(1)),
-                        raw_public_key_sha384: None,
-                    },
-                    KeyVersionMeta {
-                        version: 2,
-                        state: KeyVersionState::Enabled,
-                        created_at_unix: now,
-                        deletion_deadline_unix: None,
-                        raw_public_key_sha384: None,
-                    },
-                ],
             };
+            let lifecycle = [
+                KeyVersionMeta {
+                    version: 1,
+                    state: if due {
+                        KeyVersionState::PendingDeletion
+                    } else {
+                        KeyVersionState::Disabled
+                    },
+                    created_at_unix: now,
+                    deletion_deadline_unix: due.then(|| now.saturating_sub(1)),
+                    raw_public_key_sha384: None,
+                },
+                KeyVersionMeta {
+                    version: 2,
+                    state: KeyVersionState::Enabled,
+                    created_at_unix: now,
+                    deletion_deadline_unix: None,
+                    raw_public_key_sha384: None,
+                },
+            ];
             let blob = store.seal_value("keys", uuid.as_bytes(), &serde_json::to_vec(&record)?)?;
             keys.insert(uuid.as_bytes(), blob.as_slice())?;
             xor_digest_into(&mut delta, &store.row_mac("keys", uuid.as_bytes(), &blob));
@@ -91,10 +92,15 @@ fn seed(
                 &mut delta,
                 &store.row_mac("aliases", record.alias.as_bytes(), &alias_blob),
             );
-            for version in [1, 2] {
+            for meta in lifecycle {
+                let version = meta.version;
+                let key = encode_uuid_version_key(uuid.as_bytes(), version);
+                let blob =
+                    store.seal_value("key_version_meta", &key, &serde_json::to_vec(&meta)?)?;
+                metadata.insert((uuid.as_bytes(), version), blob.as_slice())?;
+                xor_digest_into(&mut delta, &store.row_mac("key_version_meta", &key, &blob));
                 let (record, _) =
                     KeyManager::generate_version_record(store, AlgId::Aes256Gcm, uuid, version)?;
-                let key = encode_uuid_version_key(uuid.as_bytes(), version);
                 let bytes = Zeroizing::new(serde_json::to_vec(&record)?);
                 let blob = store.seal_value("key_versions", &key, &bytes)?;
                 versions.insert((uuid.as_bytes(), version), blob.as_slice())?;
@@ -122,6 +128,67 @@ fn latency_summary(samples: &[Duration]) -> [u128; 3] {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
     [50, 95, 100].map(|p| sorted[(sorted.len() * p).div_ceil(100) - 1].as_micros())
+}
+
+#[test]
+fn purge_seeks_to_the_next_page_within_a_single_key() -> Result<(), Box<dyn std::error::Error>> {
+    let (path, store) = super::tests::temp_store()?;
+    let manager = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
+    let key = manager.create_key(
+        "dev/purge/history",
+        AlgId::Aes256Gcm,
+        KeyUsage::EncryptDecrypt,
+    )?;
+    let uuid = key.key_uuid;
+    let now = kms_os::unix_now_secs();
+    let page = super::lifecycle_purge::PURGE_BATCH_SIZE as u32;
+    let txn = store.db().begin_write()?;
+    let mut delta = [0; 48];
+    {
+        let mut table = txn.open_table(T_KEY_VERSION_META)?;
+        for version in 2..=2 * page {
+            manager.write_version_meta(
+                &mut table,
+                uuid.as_bytes(),
+                &KeyVersionMeta {
+                    version,
+                    state: KeyVersionState::PendingDeletion,
+                    created_at_unix: now,
+                    deletion_deadline_unix: Some(now),
+                    raw_public_key_sha384: None,
+                },
+                false,
+                &mut delta,
+            )?;
+        }
+        // The malformed row lives beyond the first two pages. Reaching it proves
+        // that the cursor resumed at this key's next version rather than its start.
+        let invalid = b"invalid record";
+        table.insert((uuid.as_bytes(), 2 * page + 1), invalid.as_slice())?;
+        xor_digest_into(
+            &mut delta,
+            &store.row_mac(
+                "key_version_meta",
+                &encode_uuid_version_key(uuid.as_bytes(), 2 * page + 1),
+                invalid,
+            ),
+        );
+    }
+    store.commit_write_txn(txn, Some(delta))?;
+    let (after, first) = manager.scan_deletions(None, now)?;
+    assert_eq!(after, Some((uuid, page)));
+    assert_eq!(first, (2..=page).map(|v| (uuid, v)).collect::<Vec<_>>());
+    let (after, second) = manager.scan_deletions(after, now)?;
+    assert_eq!(after, Some((uuid, 2 * page)));
+    assert_eq!(
+        second,
+        (page + 1..=2 * page).map(|v| (uuid, v)).collect::<Vec<_>>()
+    );
+    assert!(manager.scan_deletions(after, now).is_err());
+    drop(manager);
+    drop(store);
+    std::fs::remove_dir_all(path)?;
+    Ok(())
 }
 
 #[test]
@@ -205,15 +272,15 @@ fn bounded_pages_recheck_and_recover_unconfirmed_destruction()
     );
     assert!(mgr.pending_purge_receipts()?.is_empty());
     assert_eq!(
-        KeyManager::version_state(&mgr.get_key_by_uuid(recent)?, 1)?,
+        mgr.version_state(&mgr.get_key_by_uuid(recent)?, 1)?,
         KeyVersionState::PendingDeletion
     );
     assert_eq!(
-        KeyManager::version_state(&mgr.get_key_by_uuid(cancelled)?, 1)?,
+        mgr.version_state(&mgr.get_key_by_uuid(cancelled)?, 1)?,
         KeyVersionState::Disabled
     );
     assert_eq!(
-        KeyManager::version_state(&mgr.get_key_by_uuid(Uuid::from_u128(129))?, 1)?,
+        mgr.version_state(&mgr.get_key_by_uuid(Uuid::from_u128(129))?, 1)?,
         KeyVersionState::Destroyed
     );
     Ok(())

@@ -1,7 +1,7 @@
 use redb::TableDefinition;
 
 /// On-disk schema version bound into every record's AEAD AAD.
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 /// Plaintext structural metadata authenticated with HMAC-SHA-384 under `meta_mac_key`.
 pub const T_META: TableDefinition<&str, &[u8]> = TableDefinition::new("meta");
@@ -13,6 +13,10 @@ pub const T_KEYS: TableDefinition<&[u8; 16], &[u8]> = TableDefinition::new("keys
 pub const T_KEY_VERSIONS: TableDefinition<(&[u8; 16], u32), &[u8]> =
     TableDefinition::new("key_versions");
 
+/// Authenticated lifecycle metadata, including destroyed versions, keyed by UUID and version.
+pub const T_KEY_VERSION_META: TableDefinition<(&[u8; 16], u32), &[u8]> =
+    TableDefinition::new("key_version_meta");
+
 /// Raw public key bytes authenticated by the state root and the version metadata digest.
 pub const T_PUBLIC_KEYS: TableDefinition<(&[u8; 16], u32), &[u8]> =
     TableDefinition::new("public_keys");
@@ -20,9 +24,10 @@ pub const T_PUBLIC_KEYS: TableDefinition<(&[u8; 16], u32), &[u8]> =
 /// Atomic human-friendly aliases: `"prod/payments/db-kek" -> EncryptedRecordBlob(key_uuid)`.
 pub const T_ALIASES: TableDefinition<&str, &[u8]> = TableDefinition::new("aliases");
 
-/// Usage index keyed by UUID, version and principal. An empty principal stores version totals.
-pub const T_USAGE_INDEX: TableDefinition<(&[u8; 16], u32, &str), &[u8]> =
-    TableDefinition::new("usage_index");
+type UsageKey = (&'static [u8; 16], u32, &'static [u8; 48]);
+
+/// Usage index keyed by UUID, version and principal digest. The empty principal stores totals.
+pub const T_USAGE_INDEX: TableDefinition<UsageKey, &[u8]> = TableDefinition::new("usage_index");
 
 /// Authenticated receipts awaiting durable automatic-destruction audit acknowledgement.
 pub const T_PURGE_OUTBOX: TableDefinition<(&[u8; 16], u32), &[u8]> =

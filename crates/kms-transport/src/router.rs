@@ -27,8 +27,8 @@ use kms_core::serde_zeroizing::{
 };
 use kms_core::{AlgId, EncryptionContext, KmsEnvelopeV1, hmac_sha384_verify};
 use kms_keys::{
-    DeriveKdf, KeyError, KeyManager, KeyOperation, KeyRecord, KeySummary, KeyUsage, KeyVersionMeta,
-    KeyVersionState,
+    DeriveKdf, KeyError, KeyManager, KeyOperation, KeyRecord, KeySummary, KeyUsage,
+    KeyVersionState, UsagePosition,
 };
 use kms_policy::{EvalRequest, PolicyDoc, PqcPreset, evaluate_policies, validate_policy_set};
 use kms_store::store::xor_digest_into;
@@ -2530,7 +2530,6 @@ struct KeyRecordReply<'a> {
     #[serde(flatten)]
     summary: KeySummaryReply<'a>,
     created_at_unix: u64,
-    versions: &'a [KeyVersionMeta],
 }
 
 impl<'a> From<&'a KeyRecord> for KeyRecordReply<'a> {
@@ -2545,7 +2544,6 @@ impl<'a> From<&'a KeyRecord> for KeyRecordReply<'a> {
                 step_up_required: record.step_up_required,
             },
             created_at_unix: record.created_at_unix,
-            versions: &record.versions,
         }
     }
 }
@@ -2764,6 +2762,30 @@ async fn audit_collection(
 #[serde(deny_unknown_fields)]
 struct KeyRefQuery {
     key_ref: String,
+    page_size: Option<usize>,
+    cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PageQuery {
+    page_size: Option<usize>,
+    cursor: Option<String>,
+}
+
+fn usage_point((version, digest): UsagePosition) -> [u8; 52] {
+    let mut point = [0; 52];
+    point[..4].copy_from_slice(&version.to_be_bytes());
+    point[4..].copy_from_slice(&digest);
+    point
+}
+
+fn usage_position(point: [u8; 52]) -> UsagePosition {
+    let mut version = [0; 4];
+    version.copy_from_slice(&point[..4]);
+    let mut hash = [0; 48];
+    hash.copy_from_slice(&point[4..]);
+    (u32::from_be_bytes(version), hash)
 }
 
 #[derive(Debug, Deserialize)]
@@ -2862,7 +2884,7 @@ async fn handle_get_usage(
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
     Query(q): Query<KeyRefQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let raw_ref = validate_key_ref(&q.key_ref)?;
     let (principal, trace_id, _is_admin) =
@@ -2870,6 +2892,14 @@ async fn handle_get_usage(
     let alias =
         resolve_canonical_for_caller(&svc, &peer, &principal, &trace_id, "kms:GetUsage", raw_ref)
             .await?;
+    let limit = collection::page_size(q.page_size)?;
+    let cursor = collection::Cursor {
+        store: &svc.store,
+        action: "kms:GetUsage",
+        principal: &principal,
+        search: Some(&alias),
+    };
+    let after = cursor.position(q.cursor.as_deref())?.map(usage_position);
     let auth = authorize_after_preflight(
         &svc,
         &headers,
@@ -2893,7 +2923,7 @@ async fn handle_get_usage(
     .await?;
     let keys = svc.keys.clone();
     let alias_c = alias.clone();
-    let usage = tokio::task::spawn_blocking(move || keys.get_usage(&alias_c))
+    let (usage, next) = tokio::task::spawn_blocking(move || keys.get_usage(&alias_c, after, limit))
         .await
         .map_err(|_| ApiError::internal("worker panicked"))??;
     audit_or_fail(
@@ -2913,9 +2943,14 @@ async fn handle_get_usage(
         },
     )
     .await?;
-    Ok(Json(
-        serde_json::json!({ "trace_id": auth.trace_id, "usage": usage }),
-    ))
+    collection::bounded_page(
+        &cursor,
+        serde_json::json!({ "trace_id": auth.trace_id, "usage": [], "next_cursor": null }),
+        "/usage",
+        usage,
+        next.map(usage_point),
+        |entry| usage_point(entry.position()),
+    )
 }
 
 async fn handle_describe_key(
@@ -2923,7 +2958,7 @@ async fn handle_describe_key(
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
     Query(q): Query<KeyRefQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let svc = state.require_unsealed()?;
     let raw_ref = validate_key_ref(&q.key_ref)?;
     let (principal, trace_id, _is_admin) =
@@ -2937,6 +2972,16 @@ async fn handle_describe_key(
         raw_ref,
     )
     .await?;
+    let limit = collection::page_size(q.page_size)?;
+    let cursor = collection::Cursor {
+        store: &svc.store,
+        action: "kms:DescribeKey",
+        principal: &principal,
+        search: Some(&alias),
+    };
+    let after = cursor
+        .position(q.cursor.as_deref())?
+        .map(u32::from_be_bytes);
     let auth = authorize_after_preflight(
         &svc,
         &headers,
@@ -2960,9 +3005,10 @@ async fn handle_describe_key(
     .await?;
     let keys = svc.keys.clone();
     let alias_c = alias.clone();
-    let rec = tokio::task::spawn_blocking(move || keys.get_key_by_ref(&alias_c))
-        .await
-        .map_err(|_| ApiError::internal("worker panicked"))??;
+    let (rec, versions, next) =
+        tokio::task::spawn_blocking(move || keys.describe_versions(&alias_c, after, limit))
+            .await
+            .map_err(|_| ApiError::internal("worker panicked"))??;
     audit_or_fail(
         &svc.audit,
         AuditParams {
@@ -2980,9 +3026,16 @@ async fn handle_describe_key(
         },
     )
     .await?;
-    Ok(Json(
-        serde_json::json!({ "trace_id": auth.trace_id, "key": KeyRecordReply::from(&rec) }),
-    ))
+    let mut key = serde_json::json!(KeyRecordReply::from(&rec));
+    key["versions"] = serde_json::json!([]);
+    collection::bounded_page(
+        &cursor,
+        serde_json::json!({ "trace_id": auth.trace_id, "key": key, "next_cursor": null }),
+        "/key/versions",
+        versions,
+        next.map(u32::to_be_bytes),
+        |meta| meta.version.to_be_bytes(),
+    )
 }
 
 /// Request body for `POST /v1/encrypt`.
@@ -4530,25 +4583,40 @@ async fn handle_list_leases(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, ApiError> {
+    Query(q): Query<PageQuery>,
+) -> Result<Response, ApiError> {
+    const ACTION: &str = "kms:ListLeases";
     let svc = state.require_unsealed()?;
-    let auth = authorize(
+    let (principal, trace_id, _) = authenticate_lease(&svc, &headers, &peer, ACTION, "*").await?;
+    let limit = collection::page_size(q.page_size)?;
+    let cursor = collection::Cursor {
+        store: &svc.store,
+        action: ACTION,
+        principal: &principal,
+        search: None,
+    };
+    let after = cursor.position(q.cursor.as_deref())?;
+    let auth = authorize_with_principal(
         &svc,
         &headers,
         &peer,
-        "kms:ListLeases",
+        &principal,
+        &trace_id,
+        ACTION,
         "*",
         &BTreeMap::new(),
     )
     .await?;
     let leases = svc.leases.clone();
-    let list = tokio::task::spawn_blocking(move || leases.list_active())
+    let (list, next) = tokio::task::spawn_blocking(move || leases.list_active_page(after, limit))
         .await
-        .map_err(|_| ApiError::internal("worker panicked"))?;
-    let sanitized: Vec<serde_json::Value> = list
+        .map_err(|_| ApiError::internal("worker panicked"))?
+        .map_err(|_| ApiError::internal("could not read lease history"))?;
+    let sanitized = list
         .into_iter()
-        .map(|l| {
-            serde_json::json!({
+        .map(|l| LeasePageItem {
+            position: l.token_hash,
+            reply: serde_json::json!({
                 "token_hash_hex": hex::encode(l.token_hash),
                 "principal": l.principal,
                 "scope": l.scope,
@@ -4557,7 +4625,7 @@ async fn handle_list_leases(
                 "expires_at_unix": l.expires_at_unix,
                 "is_step_up": l.is_step_up,
                 "is_admin": l.is_admin,
-            })
+            }),
         })
         .collect();
     audit_or_fail(
@@ -4566,7 +4634,7 @@ async fn handle_list_leases(
             trace_id: &auth.trace_id,
             user: &auth.principal,
             peer: &peer,
-            action: "kms:ListLeases",
+            action: ACTION,
             resource: "*",
             key_uuid: None,
             key_version: None,
@@ -4577,9 +4645,22 @@ async fn handle_list_leases(
         },
     )
     .await?;
-    Ok(Json(
-        serde_json::json!({ "trace_id": auth.trace_id, "leases": sanitized }),
-    ))
+    collection::bounded_page(
+        &cursor,
+        serde_json::json!({ "trace_id": auth.trace_id, "leases": [], "next_cursor": null }),
+        "/leases",
+        sanitized,
+        next,
+        |lease| lease.position,
+    )
+}
+
+#[derive(Serialize)]
+struct LeasePageItem {
+    #[serde(skip)]
+    position: [u8; 48],
+    #[serde(flatten)]
+    reply: serde_json::Value,
 }
 
 #[derive(Debug, Deserialize)]

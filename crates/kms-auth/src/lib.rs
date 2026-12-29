@@ -832,13 +832,55 @@ impl LeaseManager {
         Ok(())
     }
 
-    /// Lists all unexpired active leases (never includes raw tokens).
-    pub fn list_active(&self) -> Vec<LeaseRecord> {
+    /// Seek by token hash in a committed snapshot, scanning at most 512 rows per call.
+    pub fn list_active_page(
+        &self,
+        after: Option<[u8; 48]>,
+        limit: usize,
+    ) -> Result<(Vec<LeaseRecord>, Option<[u8; 48]>), AuthError> {
+        use std::ops::Bound::{Excluded, Unbounded};
+
+        if self.store.needs_reopen() {
+            return Err(StoreError::OutcomeUnknown.into());
+        }
+        let now = kms_os::unix_now_secs();
+        let txn = self.store.db().begin_read().map_err(StoreError::from)?;
+        let table = txn.open_table(T_LEASES).map_err(StoreError::from)?;
+        let start = after.as_ref().map_or(Unbounded, Excluded);
+        let mut rows = table.range((start, Unbounded)).map_err(StoreError::from)?;
+        let mut leases = Vec::new();
+        let mut last = None;
+        let limit = limit.clamp(1, 128);
+        for _ in 0..512 {
+            let Some(row) = rows.next() else {
+                return Ok((leases, None));
+            };
+            let (key, value) = row.map_err(StoreError::from)?;
+            let hash = key.value();
+            let bytes = self.store.open_value("leases", hash, value.value())?;
+            let lease: LeaseRecord = serde_json::from_slice(bytes.as_slice())?;
+            if lease.token_hash != *hash {
+                return Err(StoreError::StateRootMismatch.into());
+            }
+            if lease.expires_at_unix > now {
+                if leases.len() == limit {
+                    return Ok((leases, last));
+                }
+                leases.push(lease);
+            }
+            last = Some(*hash);
+        }
+        let more = rows.next().transpose().map_err(StoreError::from)?.is_some();
+        Ok((leases, last.filter(|_| more)))
+    }
+
+    #[cfg(test)]
+    fn list_active(&self) -> Vec<LeaseRecord> {
         let now = kms_os::unix_now_secs();
         self.active
             .iter()
-            .filter(|e| e.value().expires_at_unix > now)
-            .map(|e| e.value().clone())
+            .filter(|entry| entry.expires_at_unix > now)
+            .map(|entry| entry.value().clone())
             .collect()
     }
 
@@ -1085,6 +1127,37 @@ mod tests {
                 kms_os::unix_now_secs() + STEP_UP_TTL_SECS,
             )?
             .ok_or_else(|| "synthetic attestation rejected".into())
+    }
+
+    #[test]
+    fn lease_pages_skip_expired_rows_after_the_cursor() -> Result<(), Box<dyn std::error::Error>> {
+        let (path, store) = temp_store()?;
+        let manager = LeaseManager::load(store.clone())?;
+        let mut records = ["one", "two", "three"]
+            .map(|scope| {
+                manager
+                    .issue_lease("svc:page", scope, "unix:uid=5", None, false)
+                    .map(|lease| lease.record)
+            })
+            .into_iter()
+            .collect::<Result<Vec<_>, _>>()?;
+        records.sort_unstable_by_key(|record| record.token_hash);
+        let (page, cursor) = manager.list_active_page(None, 1)?;
+        assert_eq!(page[0].token_hash, records[0].token_hash);
+        assert_eq!(cursor, Some(records[0].token_hash));
+
+        let expired = &mut records[1];
+        expired.expires_at_unix = kms_os::unix_now_secs().saturating_sub(1);
+        manager.replace_lease_in_db(Some(&expired.token_hash), expired)?;
+        let (page, cursor) = manager.list_active_page(cursor, 1)?;
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].token_hash, records[2].token_hash);
+        assert!(cursor.is_none());
+
+        drop(manager);
+        drop(store);
+        std::fs::remove_dir_all(path)?;
+        Ok(())
     }
 
     fn redeem_test_nonce(

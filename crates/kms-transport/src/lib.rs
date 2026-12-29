@@ -3653,7 +3653,10 @@ actions = ["kms:GetUsage"]
         assert_eq!(st2, hyper::StatusCode::OK);
         let dek = gdk["plaintext_dek_b64"].as_str().ok_or("missing dek")?;
         let wrapped = gdk["wrapped_dek_b64"].as_str().ok_or("missing wrapped")?;
-        assert_eq!(keys.get_usage("prod/app/db-kek")?[0].op_count, 1);
+        assert_eq!(
+            keys.get_usage("prod/app/db-kek", None, 128)?.0[0].op_count,
+            1
+        );
 
         let (st3, dec) = send_json(
             "POST",
@@ -3672,12 +3675,13 @@ actions = ["kms:GetUsage"]
         for key_ref in [key.alias, key.key_uuid.to_string()] {
             let (status, response) = send_json(
                 "GET",
-                format!("/v1/keys/usage?key_ref={key_ref}"),
+                format!("/v1/keys/usage?key_ref={key_ref}&page_size=1"),
                 Some(tok.clone()),
                 serde_json::Value::Null,
             )
             .await?;
             assert_eq!(status, hyper::StatusCode::OK);
+            assert_eq!(response.get("next_cursor"), Some(&serde_json::Value::Null));
             let rows = response["usage"].as_array().ok_or("missing usage rows")?;
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0]["principal"], "svc:test-app");
@@ -3700,6 +3704,143 @@ actions = ["kms:GetUsage"]
     #[tokio::test]
     async fn collection_authorization_kv() -> Result<(), Box<dyn std::error::Error>> {
         check_collection("/v1/kv", "kms:KvList", "secrets").await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn history_pages_are_scoped_and_below_the_encoded_response_limit()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (_dir, state, keys, leases) = make_fixture(
+            r#"
+policy_version = 1
+name = "history"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:DescribeKey", "kms:GetUsage", "kms:ListLeases"]
+"#,
+            PqcPreset::PqHybrid,
+        )?;
+        let alias = "prod/keys/history";
+        let other = "prod/keys/other";
+        let key = keys.create_key(alias, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+        keys.create_key(other, AlgId::Aes256Gcm, KeyUsage::EncryptDecrypt)?;
+        // Escaping doubles the principal's encoded size. A full 128-row page would exceed 1 MiB.
+        let prefix = "\\".repeat(4500);
+        for index in 0..128 {
+            let principal = format!("{prefix}{index:03}");
+            keys.encrypt(
+                alias,
+                b"fixture",
+                &kms_core::EncryptionContext::new(),
+                &principal,
+            )?;
+        }
+        keys.rotate_key_verified(alias, 1)?;
+
+        // SAFETY: geteuid cannot fail.
+        let peer = PeerIdentity::Unix {
+            uid: unsafe { libc::geteuid() },
+            gid: 0,
+            pid: None,
+        };
+        let binding = peer.canonical_binding_key();
+        let lease = leases.issue_lease("svc:test-app", "history", &binding, None, false)?;
+        let second =
+            leases.issue_lease("svc:test-app", "history-secondary", &binding, None, false)?;
+        let third =
+            leases.issue_lease("svc:test-app", "history-tertiary", &binding, None, false)?;
+        let app = build_router(state);
+        let get = |uri: String| {
+            let (app, peer, token) = (&app, peer.clone(), lease.token.as_str());
+            async move { call_router(app, peer, "GET", &uri, Some(token), None, None).await }
+        };
+
+        let describe = format!("/v1/keys/describe?key_ref={alias}&page_size=1");
+        let (status, first) = get(describe.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(first["key"]["versions"][0]["version"], 1);
+        let cursor = first["next_cursor"]
+            .as_str()
+            .ok_or("missing version cursor")?;
+        let (status, _) = get(format!("/v1/keys/describe?key_ref={other}&cursor={cursor}")).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = get(format!("/v1/keys/usage?key_ref={alias}&cursor={cursor}")).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        keys.rotate_key_verified(alias, 2)?;
+        let (status, rest) = get(format!(
+            "/v1/keys/describe?key_ref={}&cursor={cursor}",
+            key.key_uuid
+        ))
+        .await?;
+        assert_eq!(status, StatusCode::OK);
+        let versions = rest["key"]["versions"]
+            .as_array()
+            .ok_or("missing remaining versions")?;
+        assert_eq!(versions.len(), 2);
+        assert_eq!(versions[0]["version"], 2);
+        assert_eq!(versions[1]["version"], 3);
+        assert!(rest["next_cursor"].is_null());
+
+        let usage = format!("/v1/keys/usage?key_ref={alias}&page_size=128");
+        let (status, page) = get(usage.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let cursor = page["next_cursor"]
+            .as_str()
+            .ok_or("missing size-limited usage cursor")?;
+        let (status, rest) = get(format!("{usage}&cursor={cursor}")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(rest["next_cursor"].is_null());
+        let mut actual = Vec::new();
+        for reply in [&page, &rest] {
+            assert!(
+                serde_json::to_vec(reply)?.len()
+                    < kms_core::serde_zeroizing::MAX_RPC_RESPONSE_BYTES
+            );
+            let entries = reply["usage"].as_array().ok_or("missing usage")?;
+            assert!((1..128).contains(&entries.len()));
+            for row in entries {
+                let principal = row["principal"].as_str().ok_or("missing principal")?;
+                actual.push(kms_core::sha384(principal.as_bytes()));
+            }
+        }
+        let mut expected: Vec<_> = (0..128)
+            .map(|index| kms_core::sha384(format!("{prefix}{index:03}").as_bytes()))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(actual, expected);
+
+        let (status, page) = get("/v1/leases?page_size=1".into()).await?;
+        assert_eq!(status, StatusCode::OK);
+        let hash = page["leases"][0]["token_hash_hex"]
+            .as_str()
+            .ok_or("missing lease hash")?;
+        let cursor = page["next_cursor"].as_str().ok_or("missing lease cursor")?;
+        let mut hashes = [
+            lease.record.token_hash,
+            second.record.token_hash,
+            third.record.token_hash,
+        ];
+        hashes.sort_unstable();
+        assert_eq!(hash, hex::encode(hashes[0]));
+        let removed = if hashes[1] == lease.record.token_hash {
+            hashes[2]
+        } else {
+            hashes[1]
+        };
+        assert_eq!(leases.revoke_by_hash(&removed)?, 1);
+        let expected = if removed == hashes[1] {
+            hashes[2]
+        } else {
+            hashes[1]
+        };
+        let (status, rest) = get(format!("/v1/leases?page_size=1&cursor={cursor}")).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(rest["leases"].as_array().ok_or("missing leases")?.len(), 1);
+        assert_eq!(rest["leases"][0]["token_hash_hex"], hex::encode(expected));
+        assert!(rest["next_cursor"].is_null());
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -4269,7 +4410,7 @@ actions = ["*"]
         )
         .await?;
         assert_eq!(st, StatusCode::FORBIDDEN);
-        assert!(keys.get_usage("prod/ca/root")?.is_empty());
+        assert!(keys.get_usage("prod/ca/root", None, 128)?.0.is_empty());
 
         // Cross-principal step-up token -> 403!
         let wrong_prin_su = issue_fixture_step_up(

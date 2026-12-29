@@ -410,10 +410,14 @@ enum KeyCmd {
     Describe {
         alias: String,
         #[command(flatten)]
+        page: PageInput,
+        #[command(flatten)]
         step_up: StepUpInput,
     },
     Usage {
         alias: String,
+        #[command(flatten)]
+        page: PageInput,
         #[command(flatten)]
         step_up: StepUpInput,
     },
@@ -583,7 +587,12 @@ enum KeyCmd {
 
 #[derive(Debug, Subcommand)]
 enum LeaseCmd {
-    List(StepUpInput),
+    List {
+        #[command(flatten)]
+        page: PageInput,
+        #[command(flatten)]
+        step_up: StepUpInput,
+    },
     Revoke {
         #[arg(long)]
         principal: String,
@@ -1543,17 +1552,35 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::Describe { alias, step_up } => {
+                KeyCmd::Describe {
+                    alias,
+                    page,
+                    step_up,
+                } => {
                     let token = step_up.read()?;
                     let res = client
-                        .describe_key(&alias, token.as_deref().map(String::as_str))
+                        .describe_key(
+                            &alias,
+                            page.page_size,
+                            page.cursor.as_deref(),
+                            token.as_deref().map(String::as_str),
+                        )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
-                KeyCmd::Usage { alias, step_up } => {
+                KeyCmd::Usage {
+                    alias,
+                    page,
+                    step_up,
+                } => {
                     let token = step_up.read()?;
                     let res = client
-                        .get_usage(&alias, token.as_deref().map(String::as_str))
+                        .get_usage(
+                            &alias,
+                            page.page_size,
+                            page.cursor.as_deref(),
+                            token.as_deref().map(String::as_str),
+                        )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }
@@ -2005,10 +2032,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Lease { sub } => {
             let client = client_for();
             match sub {
-                LeaseCmd::List(step_up) => {
+                LeaseCmd::List { page, step_up } => {
                     let token = step_up.read()?;
                     let res = client
-                        .list_leases(token.as_deref().map(String::as_str))
+                        .list_leases(
+                            page.page_size,
+                            page.cursor.as_deref(),
+                            token.as_deref().map(String::as_str),
+                        )
                         .await?;
                     println!("{}", serde_json::to_string_pretty(&res)?);
                 }

@@ -18,8 +18,8 @@ use kms_core::{
 use kms_policy::{AlgCheck, CryptoOpKind, PqcPreset, evaluate_algorithm, validate_resource_path};
 use kms_store::store::xor_digest_into;
 use kms_store::{
-    KmsStore, StoreError, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_PUBLIC_KEYS, T_USAGE_INDEX,
-    encode_usage_key, encode_uuid_version_key,
+    KmsStore, StoreError, T_ALIASES, T_KEY_VERSION_META, T_KEY_VERSIONS, T_KEYS, T_PUBLIC_KEYS,
+    T_USAGE_INDEX, encode_usage_key, encode_uuid_version_key,
 };
 use redb::{Durability, ReadTransaction, ReadableDatabase, ReadableTable, WriteTransaction};
 use serde::{Deserialize, Serialize};
@@ -27,8 +27,10 @@ use thiserror::Error;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
+mod history;
 mod lifecycle_purge;
 
+pub use history::UsagePosition;
 pub use lifecycle_purge::PurgeReceipt;
 
 /// Default scheduled soft-deletion window (14 days, allowed 7..=30 days).
@@ -137,6 +139,7 @@ pub enum KeyOperation {
 
 /// Stored metadata for a logical KMS key (`T_KEYS`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyRecord {
     pub key_uuid: Uuid,
     pub alias: String,
@@ -145,7 +148,6 @@ pub struct KeyRecord {
     pub active_version: u32,
     pub created_at_unix: u64,
     pub step_up_required: bool,
-    pub versions: Vec<KeyVersionMeta>,
 }
 
 /// Lightweight key metadata summary (loaded from `T_KEYS` without touching secret material).
@@ -159,8 +161,9 @@ pub struct KeySummary {
     pub step_up_required: bool,
 }
 
-/// Per-version metadata embedded inside [`KeyRecord`].
+/// Per-version metadata persisted separately from the logical key.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KeyVersionMeta {
     pub version: u32,
     pub state: KeyVersionState,
@@ -513,7 +516,7 @@ impl KeyManager {
             kms_core::kem::validate_kem_ciphertext_len(alg, length)?;
         }
         let version = version.unwrap_or(record.active_version);
-        let state = Self::version_state(&record, version)?;
+        let state = self.version_state(&record, version)?;
         let (eligible, kind) = if producing {
             (state.allows_encrypt_or_sign(), CryptoOpKind::EncryptOrSign)
         } else {
@@ -611,7 +614,8 @@ impl KeyManager {
             let mut table = txn.open_table(T_USAGE_INDEX).map_err(StoreError::from)?;
             for &(key_uuid, version) in versions {
                 for principal in [principal, VERSION_USAGE_PRINCIPAL] {
-                    let key = (key_uuid.as_bytes(), version, principal);
+                    let digest = sha384(principal.as_bytes());
+                    let key = (key_uuid.as_bytes(), version, &digest);
                     let encoded = encode_usage_key(key.0, key.1, key.2);
                     let mut usage =
                         if let Some(previous) = table.get(key).map_err(StoreError::from)? {
@@ -624,7 +628,14 @@ impl KeyManager {
                             let bytes =
                                 self.store
                                     .open_value("usage_index", &encoded, previous.value())?;
-                            serde_json::from_slice::<UsageEntry>(bytes.as_slice())?
+                            let entry: UsageEntry = serde_json::from_slice(bytes.as_slice())?;
+                            if entry.key_uuid != key_uuid
+                                || entry.version != version
+                                || entry.principal != principal
+                            {
+                                return Err(StoreError::StateRootMismatch.into());
+                            }
+                            entry
                         } else {
                             UsageEntry {
                                 key_uuid,
@@ -663,7 +674,8 @@ impl KeyManager {
         now: u64,
     ) -> Result<bool, KeyError> {
         let table = txn.open_table(T_USAGE_INDEX).map_err(StoreError::from)?;
-        let key = (uuid.as_bytes(), version, VERSION_USAGE_PRINCIPAL);
+        let digest = sha384(VERSION_USAGE_PRINCIPAL.as_bytes());
+        let key = (uuid.as_bytes(), version, &digest);
         let Some(row) = table.get(key).map_err(StoreError::from)? else {
             return Ok(false);
         };
@@ -672,6 +684,12 @@ impl KeyManager {
             .store
             .open_value("usage_index", &encoded, row.value())?;
         let usage: UsageEntry = serde_json::from_slice(bytes.as_slice())?;
+        if usage.key_uuid != uuid
+            || usage.version != version
+            || usage.principal != VERSION_USAGE_PRINCIPAL
+        {
+            return Err(StoreError::StateRootMismatch.into());
+        }
         Ok(now.saturating_sub(usage.last_used_unix) < self.usage_cooldown_secs)
     }
 
@@ -984,13 +1002,13 @@ impl KeyManager {
             active_version: 1,
             created_at_unix: now,
             step_up_required,
-            versions: vec![KeyVersionMeta {
-                version: 1,
-                state: KeyVersionState::Enabled,
-                created_at_unix: now,
-                deletion_deadline_unix: None,
-                raw_public_key_sha384: public_key.as_deref().map(|pk| hex::encode(sha384(pk))),
-            }],
+        };
+        let version_meta = KeyVersionMeta {
+            version: 1,
+            state: KeyVersionState::Enabled,
+            created_at_unix: now,
+            deletion_deadline_unix: None,
+            raw_public_key_sha384: public_key.as_deref().map(|pk| hex::encode(sha384(pk))),
         };
 
         let key_pt = serde_json::to_vec(&key_rec)?;
@@ -1028,6 +1046,16 @@ impl KeyManager {
             let mut t_vers = wtxn
                 .open_table(T_KEY_VERSIONS)
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
+            let mut metadata = wtxn
+                .open_table(T_KEY_VERSION_META)
+                .map_err(StoreError::from)?;
+            self.write_version_meta(
+                &mut metadata,
+                uuid.as_bytes(),
+                &version_meta,
+                false,
+                &mut delta,
+            )?;
             t_keys
                 .insert(uuid.as_bytes(), key_blob.as_slice())
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
@@ -1152,14 +1180,6 @@ impl KeyManager {
         Ok(serde_json::from_slice(pt.as_slice())?)
     }
 
-    fn version_state(rec: &KeyRecord, version: u32) -> Result<KeyVersionState, KeyError> {
-        rec.versions
-            .iter()
-            .find(|v| v.version == version)
-            .map(|v| v.state)
-            .ok_or_else(|| KeyError::NotFound(format!("{}:v{version}", rec.alias)))
-    }
-
     /// Scans at most 512 logical keys from one committed inventory snapshot.
     /// The continuation is the last scanned store key when additional rows exist.
     pub fn list_keys(
@@ -1209,37 +1229,9 @@ impl KeyManager {
         Ok((out, last.filter(|_| more)))
     }
 
-    /// Returns per-principal usage from one committed read snapshot.
-    pub fn get_usage(&self, key_ref: &str) -> Result<Vec<UsageEntry>, KeyError> {
-        let _lifecycle = self.lifecycle_read()?;
-        let txn = self.store.db().begin_read().map_err(StoreError::from)?;
-        let key_uuid = self.resolve_key_ref(&txn, key_ref)?;
-        self.read_key(&txn, key_uuid)?;
-        let table = txn.open_table(T_USAGE_INDEX).map_err(StoreError::from)?;
-        let mut entries = Vec::new();
-        for item in table
-            .range((key_uuid.as_bytes(), 0, "")..)
-            .map_err(StoreError::from)?
-        {
-            let (key, row) = item.map_err(StoreError::from)?;
-            let (uuid, version, principal) = key.value();
-            if uuid != key_uuid.as_bytes() {
-                break;
-            }
-            if principal == VERSION_USAGE_PRINCIPAL {
-                continue;
-            }
-            let encoded = encode_usage_key(uuid, version, principal);
-            let bytes = self
-                .store
-                .open_value("usage_index", &encoded, row.value())?;
-            entries.push(serde_json::from_slice(bytes.as_slice())?);
-        }
-        Ok(entries)
-    }
-
     /// Validates the expected active version before any approval is consumed.
     pub fn check_rotation(&self, key_ref: &str, expected: u32) -> Result<KeyRecord, KeyError> {
+        let _lifecycle = self.lifecycle_read()?;
         let record = self.get_key_by_ref(key_ref)?;
         self.check_rotation_record(&record, expected)?;
         Ok(record)
@@ -1256,7 +1248,7 @@ impl KeyManager {
                 actual: record.active_version,
             });
         }
-        let state = Self::version_state(record, expected)?;
+        let state = self.version_state(record, expected)?;
         if state != KeyVersionState::Enabled {
             return Err(KeyError::StateDenied {
                 version: expected,
@@ -1408,7 +1400,11 @@ impl KeyManager {
                     actual: live_rec.active_version,
                 });
             }
-            let live_state = Self::version_state(&live_rec, expected_old_ver)?;
+            let mut metadata = wtxn
+                .open_table(T_KEY_VERSION_META)
+                .map_err(StoreError::from)?;
+            let mut outgoing = self.read_version_meta(&metadata, &live_rec, expected_old_ver)?;
+            let live_state = outgoing.state;
             if live_state != KeyVersionState::Enabled {
                 return Err(KeyError::StateDenied {
                     version: expected_old_ver,
@@ -1416,19 +1412,29 @@ impl KeyManager {
                     op: "rotate",
                 });
             }
-            for v in &mut live_rec.versions {
-                if v.version == expected_old_ver {
-                    v.state = KeyVersionState::RetiredDecryptOnly;
-                }
-            }
+            outgoing.state = KeyVersionState::RetiredDecryptOnly;
+            self.write_version_meta(
+                &mut metadata,
+                live_rec.key_uuid.as_bytes(),
+                &outgoing,
+                true,
+                &mut delta,
+            )?;
             live_rec.active_version = new_ver;
-            live_rec.versions.push(KeyVersionMeta {
+            let incoming = KeyVersionMeta {
                 version: new_ver,
                 state: KeyVersionState::Enabled,
                 created_at_unix: kms_os::unix_now_secs(),
                 deletion_deadline_unix: None,
                 raw_public_key_sha384: public_key.as_deref().map(|pk| hex::encode(sha384(pk))),
-            });
+            };
+            self.write_version_meta(
+                &mut metadata,
+                live_rec.key_uuid.as_bytes(),
+                &incoming,
+                false,
+                &mut delta,
+            )?;
             let key_pt = serde_json::to_vec(&live_rec)?;
             let key_blob = self
                 .store
@@ -1500,9 +1506,13 @@ impl KeyManager {
         let now = kms_os::unix_now_secs();
         let txn = self.store.db().begin_write().map_err(StoreError::from)?;
         self.check_transition_usage(&txn, &record, version, target, force_with_approval, now)?;
-        Self::transition_index(
+        let metadata = txn
+            .open_table(T_KEY_VERSION_META)
+            .map_err(StoreError::from)?;
+        let version_meta = self.read_version_meta(&metadata, &record, version)?;
+        Self::validate_transition(
             &record,
-            version,
+            &version_meta,
             target,
             allow_active,
             emergency_destroy,
@@ -1546,14 +1556,15 @@ impl KeyManager {
         Ok(())
     }
 
-    fn transition_index(
+    fn validate_transition(
         rec: &KeyRecord,
-        version: u32,
+        vmeta: &KeyVersionMeta,
         target: KeyVersionState,
         allow_active: bool,
         emergency_destroy: bool,
         now: u64,
-    ) -> Result<usize, KeyError> {
+    ) -> Result<(), KeyError> {
+        let version = vmeta.version;
         if version == rec.active_version
             && matches!(
                 target,
@@ -1570,12 +1581,6 @@ impl KeyManager {
                 target,
             });
         }
-        let index = rec
-            .versions
-            .iter()
-            .position(|v| v.version == version)
-            .ok_or_else(|| KeyError::NotFound(format!("{}:v{version}", rec.alias)))?;
-        let vmeta = &rec.versions[index];
         if !vmeta.state.can_transition_to(target) {
             return Err(KeyError::InvalidTransition {
                 from: vmeta.state,
@@ -1595,7 +1600,7 @@ impl KeyManager {
                 });
             }
         }
-        Ok(index)
+        Ok(())
     }
 
     /// Transitions a key version with explicit emergency flags for `allow_active` and
@@ -1633,35 +1638,25 @@ impl KeyManager {
                 force_with_approval,
                 now,
             )?;
-            let mut t_keys = wtxn
+            let t_keys = wtxn
                 .open_table(T_KEYS)
                 .map_err(|e| KeyError::Redb(e.to_string()))?;
             let existing_blob = t_keys
                 .get(initial_rec.key_uuid.as_bytes())
                 .map_err(|e| KeyError::Redb(e.to_string()))?
                 .ok_or_else(|| KeyError::NotFound(initial_rec.key_uuid.to_string()))?;
-            let old_key_mac = self.store.row_mac(
-                "keys",
-                initial_rec.key_uuid.as_bytes(),
-                existing_blob.value(),
-            );
             let existing_pt = self.store.open_value(
                 "keys",
                 initial_rec.key_uuid.as_bytes(),
                 existing_blob.value(),
             )?;
-            drop(existing_blob);
-            let mut rec: KeyRecord = serde_json::from_slice(existing_pt.as_slice())?;
+            let rec: KeyRecord = serde_json::from_slice(existing_pt.as_slice())?;
 
-            let index = Self::transition_index(
-                &rec,
-                version,
-                target,
-                allow_active,
-                emergency_destroy,
-                now,
-            )?;
-            let vmeta = &mut rec.versions[index];
+            let mut metadata = wtxn
+                .open_table(T_KEY_VERSION_META)
+                .map_err(StoreError::from)?;
+            let mut vmeta = self.read_version_meta(&metadata, &rec, version)?;
+            Self::validate_transition(&rec, &vmeta, target, allow_active, emergency_destroy, now)?;
             vmeta.state = target;
             if target == KeyVersionState::PendingDeletion {
                 let win = deletion_window_secs.unwrap_or(DEFAULT_DELETION_WINDOW_SECS);
@@ -1670,20 +1665,13 @@ impl KeyManager {
                 vmeta.deletion_deadline_unix = None;
             }
 
-            let key_pt = serde_json::to_vec(&rec)?;
-            let key_blob = self
-                .store
-                .seal_value("keys", rec.key_uuid.as_bytes(), &key_pt)?;
-            t_keys
-                .insert(rec.key_uuid.as_bytes(), key_blob.as_slice())
-                .map_err(|e| KeyError::Redb(e.to_string()))?;
-            xor_digest_into(&mut delta, &old_key_mac);
-            xor_digest_into(
+            self.write_version_meta(
+                &mut metadata,
+                rec.key_uuid.as_bytes(),
+                &vmeta,
+                true,
                 &mut delta,
-                &self
-                    .store
-                    .row_mac("keys", rec.key_uuid.as_bytes(), &key_blob),
-            );
+            )?;
             if target == KeyVersionState::Destroyed {
                 let mut versions = Self::open_version_material(&wtxn)?;
                 self.remove_version_material(
@@ -1767,12 +1755,10 @@ impl KeyManager {
         rec: &KeyRecord,
         version: u32,
     ) -> Result<(Vec<u8>, String), KeyError> {
-        let meta = rec
-            .versions
-            .iter()
-            .find(|meta| meta.version == version)
-            .filter(|meta| meta.state != KeyVersionState::Destroyed)
-            .ok_or_else(|| KeyError::NotFound(format!("{}:v{version}", rec.alias)))?;
+        let meta = self.load_version_meta(rec, version)?;
+        if meta.state == KeyVersionState::Destroyed {
+            return Err(KeyError::NotFound(format!("{}:v{version}", rec.alias)));
+        }
         if !rec.alg_id.is_kem() && !rec.alg_id.is_signature() {
             return Err(KeyError::UsageMismatch("key has no public key".into()));
         }
@@ -1816,7 +1802,7 @@ impl KeyManager {
     ) -> Result<(KmsEnvelopeV1, Option<&'static str>), KeyError> {
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
-        let st = Self::version_state(&rec, rec.active_version)?;
+        let st = self.version_state(&rec, rec.active_version)?;
         if !st.allows_encrypt_or_sign() {
             return Err(KeyError::StateDenied {
                 version: rec.active_version,
@@ -1854,7 +1840,7 @@ impl KeyManager {
     ) -> Result<DecryptOutput, KeyError> {
         let rec = self.get_key_by_uuid(env.key_uuid)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
-        let st = Self::version_state(&rec, env.key_version)?;
+        let st = self.version_state(&rec, env.key_version)?;
         if !st.allows_decrypt_or_verify() {
             return Err(KeyError::StateDenied {
                 version: env.key_version,
@@ -1932,7 +1918,7 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_uuid(env.key_uuid)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
-        let st = Self::version_state(&rec, env.key_version)?;
+        let st = self.version_state(&rec, env.key_version)?;
         if !st.allows_decrypt_or_verify() {
             return Err(KeyError::StateDenied {
                 version: env.key_version,
@@ -2006,7 +1992,7 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
-        let st = Self::version_state(&rec, rec.active_version)?;
+        let st = self.version_state(&rec, rec.active_version)?;
         if !st.allows_encrypt_or_sign() {
             return Err(KeyError::StateDenied {
                 version: rec.active_version,
@@ -2030,7 +2016,7 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
-        let st = Self::version_state(&rec, version)?;
+        let st = self.version_state(&rec, version)?;
         if !st.allows_decrypt_or_verify() {
             return Err(KeyError::StateDenied {
                 version,
@@ -2091,7 +2077,7 @@ impl KeyManager {
             return Err(KeyError::UsageMismatch("key is not a signing key".into()));
         }
         let warn = self.check_alg_policy(record.alg_id, CryptoOpKind::EncryptOrSign)?;
-        let state = Self::version_state(record, record.active_version)?;
+        let state = self.version_state(record, record.active_version)?;
         if !state.allows_encrypt_or_sign() {
             return Err(KeyError::StateDenied {
                 version: record.active_version,
@@ -2133,7 +2119,7 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
-        let st = Self::version_state(&rec, version)?;
+        let st = self.version_state(&rec, version)?;
         if !st.allows_decrypt_or_verify() {
             return Err(KeyError::StateDenied {
                 version,
@@ -2156,7 +2142,7 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
-        let st = Self::version_state(&rec, rec.active_version)?;
+        let st = self.version_state(&rec, rec.active_version)?;
         if !st.allows_encrypt_or_sign() {
             return Err(KeyError::StateDenied {
                 version: rec.active_version,
@@ -2189,7 +2175,7 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::DecryptOrVerify)?;
-        let st = Self::version_state(&rec, version)?;
+        let st = self.version_state(&rec, version)?;
         if !st.allows_decrypt_or_verify() {
             return Err(KeyError::StateDenied {
                 version,
@@ -2249,7 +2235,7 @@ impl KeyManager {
         let _lifecycle = self.lifecycle_read()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_alg_policy(rec.alg_id, CryptoOpKind::EncryptOrSign)?;
-        let st = Self::version_state(&rec, rec.active_version)?;
+        let st = self.version_state(&rec, rec.active_version)?;
         if !st.allows_encrypt_or_sign() {
             return Err(KeyError::StateDenied {
                 version: rec.active_version,
@@ -2330,7 +2316,8 @@ mod tests {
         Ok(())
     }
 
-    fn temp_store() -> Result<(std::path::PathBuf, Arc<KmsStore>), Box<dyn std::error::Error>> {
+    pub(super) fn temp_store()
+    -> Result<(std::path::PathBuf, Arc<KmsStore>), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("rust-kms-keys-test-{}", Uuid::new_v4()));
         std::fs::create_dir_all(&dir)?;
         kms_os::set_private_path_permissions(&dir, 0o700)?;
@@ -2551,29 +2538,20 @@ mod tests {
             Some(MIN_DELETION_WINDOW_SECS),
             true,
         )?;
-        assert_eq!(pending.versions[0].state, KeyVersionState::PendingDeletion);
+        assert_eq!(
+            mgr.version_state(&pending, 1)?,
+            KeyVersionState::PendingDeletion
+        );
         assert!(mgr.purge_expired_deletions()?.is_empty());
 
         // Backdate deletion deadline to the past to exercise purge_expired_deletions().
-        let mut expired = pending;
-        expired.versions[0].deletion_deadline_unix =
-            Some(kms_os::unix_now_secs().saturating_sub(1));
-        let key_pt = serde_json::to_vec(&expired)?;
-        let key_blob = store.seal_value("keys", rec.key_uuid.as_bytes(), &key_pt)?;
+        let mut expired = mgr.load_version_meta(&pending, 1)?;
+        expired.deletion_deadline_unix = Some(kms_os::unix_now_secs().saturating_sub(1));
         {
             let wtxn = store.db().begin_write()?;
-            let mut t = wtxn.open_table(T_KEYS)?;
-            let mut delta = store.row_mac("keys", rec.key_uuid.as_bytes(), &key_blob);
-            {
-                let previous = t
-                    .get(rec.key_uuid.as_bytes())?
-                    .ok_or("test key record missing")?;
-                xor_digest_into(
-                    &mut delta,
-                    &store.row_mac("keys", rec.key_uuid.as_bytes(), previous.value()),
-                );
-            }
-            t.insert(rec.key_uuid.as_bytes(), key_blob.as_slice())?;
+            let mut t = wtxn.open_table(T_KEY_VERSION_META)?;
+            let mut delta = [0; 48];
+            mgr.write_version_meta(&mut t, rec.key_uuid.as_bytes(), &expired, true, &mut delta)?;
             drop(t);
             store.commit_write_txn(wtxn, Some(delta))?;
         }
@@ -2661,8 +2639,9 @@ mod tests {
         let store = Arc::new(KmsStore::open(&db_path, &ledger_path, derive()?)?);
         let mgr = KeyManager::new(store.clone(), PqcPreset::PqHybrid);
         let after = mgr.get_key_by_uuid(rec.key_uuid)?;
-        assert_eq!(after.versions[0].state, KeyVersionState::Destroyed);
-        assert!(after.versions[0].deletion_deadline_unix.is_none());
+        let meta = mgr.load_version_meta(&after, 1)?;
+        assert_eq!(meta.state, KeyVersionState::Destroyed);
+        assert!(meta.deletion_deadline_unix.is_none());
         {
             let rtxn = store.db().begin_read()?;
             let t_vers = rtxn.open_table(T_KEY_VERSIONS)?;
@@ -2681,7 +2660,7 @@ mod tests {
         assert!(reopened.check_integrity()?);
         let mgr = KeyManager::new(Arc::new(reopened), PqcPreset::PqHybrid);
         assert_eq!(
-            KeyManager::version_state(&mgr.get_key_by_ref(&rec.alias)?, 1)?,
+            mgr.version_state(&mgr.get_key_by_ref(&rec.alias)?, 1)?,
             KeyVersionState::Destroyed,
         );
         assert_eq!(mgr.pending_purge_receipts()?, receipts);
@@ -2868,17 +2847,14 @@ mod tests {
             let (plaintext, _, _) = decrypt.join().map_err(|_| "decrypt panicked")??;
             assert_eq!(plaintext.as_slice(), b"historical");
             let disabled = disable.join().map_err(|_| "disable panicked")??;
-            assert_eq!(
-                KeyManager::version_state(&disabled, 1)?,
-                KeyVersionState::Disabled
-            );
+            assert_eq!(mgr.version_state(&disabled, 1)?, KeyVersionState::Disabled);
             Ok(())
         })?;
 
         let uuid = rec.key_uuid.to_string();
         for key_ref in [alias, uuid.as_str()] {
             assert_eq!(
-                KeyManager::version_state(&mgr.get_key_by_ref(key_ref)?, 1)?,
+                mgr.version_state(&mgr.get_key_by_ref(key_ref)?, 1)?,
                 KeyVersionState::Disabled
             );
         }
@@ -2894,7 +2870,7 @@ mod tests {
             mgr.transition_version(alias, 1, KeyVersionState::PendingDeletion, None, false),
             Err(KeyError::KeyInActiveUse(_))
         ));
-        let usage = mgr.get_usage(alias)?;
+        let usage = mgr.get_usage(alias, None, 128)?.0;
         assert_eq!(usage.len(), 2);
         let reader = usage
             .iter()
@@ -2969,11 +2945,12 @@ mod tests {
         assert!(reopened.check_integrity()?);
         let mgr = KeyManager::new(Arc::new(reopened), PqcPreset::PqHybrid);
         for key_ref in [alias, key.key_uuid.to_string().as_str()] {
-            let rec = mgr.get_key_by_ref(key_ref)?;
+            let (rec, versions, next) = mgr.describe_versions(key_ref, None, 128)?;
             assert_eq!(rec.active_version, 2);
-            assert_eq!(rec.versions.len(), 2);
+            assert_eq!(versions.len(), 2);
+            assert!(next.is_none());
             assert_eq!(
-                KeyManager::version_state(&rec, 1)?,
+                mgr.version_state(&rec, 1)?,
                 KeyVersionState::RetiredDecryptOnly
             );
         }
@@ -3093,7 +3070,7 @@ mod tests {
             subkeys()?,
         )?);
         let manager = KeyManager::new(store, PqcPreset::PqHybrid);
-        let usage = manager.get_usage(ALIAS)?;
+        let usage = manager.get_usage(ALIAS, None, 128)?.0;
         assert_eq!(usage.len(), 1);
         assert_eq!(
             (
@@ -3145,7 +3122,7 @@ mod tests {
             keys,
         )?;
         let mgr = KeyManager::new(Arc::new(store), PqcPreset::PqHybrid);
-        let entries = mgr.get_usage(alias)?;
+        let entries = mgr.get_usage(alias, None, 128)?.0;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].op_count, 64);
         drop(mgr);
@@ -3168,8 +3145,8 @@ mod tests {
             mgr.re_encrypt(&envelope, &ctx, "prod/payments/absent", &ctx, "svc:migrate")
                 .is_err()
         );
-        assert_eq!(mgr.get_usage(source)?.len(), 1);
-        assert!(mgr.get_usage(destination)?.is_empty());
+        assert_eq!(mgr.get_usage(source, None, 128)?.0.len(), 1);
+        assert!(mgr.get_usage(destination, None, 128)?.0.is_empty());
 
         mgr.store.lose_next_commit_ack_for_test();
         assert!(matches!(
@@ -3188,7 +3165,7 @@ mod tests {
             PqcPreset::PqHybrid,
         );
         for key in [source, destination] {
-            let rows = mgr.get_usage(key)?;
+            let rows = mgr.get_usage(key, None, 128)?.0;
             let migration = rows
                 .iter()
                 .find(|row| row.principal == "svc:migrate")
@@ -3216,7 +3193,7 @@ mod tests {
         let principal = "\u{10ffff}tail";
         mgr.record_usage(&[(key.key_uuid, 1), (key.key_uuid, u32::MAX)], principal)?;
         mgr.record_usage(&[(other.key_uuid, u32::MAX)], principal)?;
-        let rows = mgr.get_usage(alias)?;
+        let rows = mgr.get_usage(alias, None, 128)?.0;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].version, 1);
         assert_eq!(rows[1].version, u32::MAX);
@@ -3242,7 +3219,7 @@ mod tests {
         ));
         assert!(mgr.store.needs_reopen());
         assert!(matches!(
-            mgr.get_usage(alias),
+            mgr.get_usage(alias, None, 128),
             Err(KeyError::Store(StoreError::OutcomeUnknown))
         ));
         let keys = Arc::try_unwrap(mgr.store)
@@ -3254,7 +3231,7 @@ mod tests {
             keys,
         )?;
         let mgr = KeyManager::new(Arc::new(store), PqcPreset::PqHybrid);
-        let entries = mgr.get_usage(alias)?;
+        let entries = mgr.get_usage(alias, None, 128)?.0;
         assert_eq!(entries.len(), 1);
         assert_eq!(
             (entries[0].principal.as_str(), entries[0].op_count),

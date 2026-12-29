@@ -19,8 +19,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::schema::{
-    SCHEMA_VERSION, T_ALIASES, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES, T_META, T_POLICIES,
-    T_PUBLIC_KEYS, T_PURGE_OUTBOX, T_USAGE_INDEX, T_USED_NONCES,
+    SCHEMA_VERSION, T_ALIASES, T_KEY_VERSION_META, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES,
+    T_META, T_POLICIES, T_PUBLIC_KEYS, T_PURGE_OUTBOX, T_USAGE_INDEX, T_USED_NONCES,
 };
 use crate::store::{KmsStore, StoreError};
 use crate::{BackupIdentity, InvocationLedger, LedgerWatermark};
@@ -530,6 +530,7 @@ fn snapshot_db_bytes(
         copy_table(&rtxn, &wtxn, T_META)?;
         copy_table(&rtxn, &wtxn, T_KEYS)?;
         copy_table(&rtxn, &wtxn, T_KEY_VERSIONS)?;
+        copy_table(&rtxn, &wtxn, T_KEY_VERSION_META)?;
         copy_table(&rtxn, &wtxn, T_PUBLIC_KEYS)?;
         copy_table(&rtxn, &wtxn, T_ALIASES)?;
         copy_table(&rtxn, &wtxn, T_USAGE_INDEX)?;

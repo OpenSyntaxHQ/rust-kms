@@ -5,7 +5,10 @@ use kms_core::{
 use kms_store::KmsStore;
 use zeroize::Zeroizing;
 
-use super::ApiError;
+use super::{ApiError, MAX_RPC_RESPONSE_BYTES, Response, secret_response};
+
+use serde::Serialize;
+use serde_json::Value;
 
 const MAX_PAGE_SIZE: usize = 128;
 const DEFAULT_PAGE_SIZE: usize = 64;
@@ -66,4 +69,72 @@ impl Cursor<'_> {
         aes256_gcm_open_raw(self.key()?.as_bytes(), nonce, &self.context()?, ciphertext)
             .map_err(|_| invalid())
     }
+
+    pub fn position<const N: usize>(
+        &self,
+        token: Option<&str>,
+    ) -> Result<Option<[u8; N]>, ApiError> {
+        token
+            .map(|token| {
+                self.decode(token)?
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| ApiError::bad_request("invalid collection cursor"))
+            })
+            .transpose()
+    }
+}
+
+/// Counts the encoded envelope, separators, items and continuation before writing a response.
+pub(super) fn bounded_page<T: Serialize, const N: usize>(
+    cursor: &Cursor<'_>,
+    mut body: Value,
+    array: &str,
+    rows: Vec<T>,
+    next: Option<[u8; N]>,
+    position: impl Fn(&T) -> [u8; N],
+) -> Result<Response, ApiError> {
+    let serialization_error = |_| ApiError::internal("could not serialize collection");
+    let mut bytes = serde_json::to_vec(&body)
+        .map_err(serialization_error)?
+        .len();
+    // The initial body contains a four-byte null. A cursor is a quoted base64url
+    // token containing the nonce, position and authentication tag.
+    let cursor_bytes = (4 * (AEAD_NONCE_LEN + N + 16)).div_ceil(3) + 2 - 4;
+    let items = body
+        .pointer_mut(array)
+        .and_then(Value::as_array_mut)
+        .ok_or_else(|| ApiError::internal("collection reply array missing"))?;
+    let mut last = None;
+    let mut continuation = next;
+    let total = rows.len();
+    for (index, row) in rows.into_iter().enumerate() {
+        let value = serde_json::to_value(&row).map_err(serialization_error)?;
+        let size = serde_json::to_vec(&value)
+            .map_err(serialization_error)?
+            .len();
+        let new_size = bytes
+            .saturating_add(size)
+            .saturating_add(usize::from(index != 0));
+        let extra = if next.is_some() || index + 1 < total {
+            cursor_bytes
+        } else {
+            0
+        };
+        if new_size.saturating_add(extra) >= MAX_RPC_RESPONSE_BYTES {
+            continuation = Some(last.ok_or_else(|| {
+                ApiError::internal("collection entry exceeds response size limit")
+            })?);
+            break;
+        }
+        bytes = new_size;
+        items.push(value);
+        last = Some(position(&row));
+    }
+    body["next_cursor"] = Value::from(
+        continuation
+            .map(|point| cursor.encode(&point))
+            .transpose()?,
+    );
+    secret_response(&body)
 }
