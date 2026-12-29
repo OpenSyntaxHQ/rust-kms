@@ -49,6 +49,8 @@ jobs:
         with:
           name: unsigned-release-handoff
           path: handoff
+      - name: Native toolchain
+        run: ./scripts/windows-fips-toolchain.ps1 -Target x86_64-pc-windows-msvc
       - name: Build a distinct CLI
         run: cargo build --locked --target x86_64-pc-windows-msvc -p kms-cli
       - name: Verify signed executable identity
