@@ -8,8 +8,7 @@ param(
     [Parameter(Mandatory)] [string] $Bin,
     [Parameter(Mandatory)] [string] $Harness,
     [Parameter(Mandatory)] [string] $Output,
-    [Parameter(Mandatory)] [ValidateSet('smoke', 'full', 'telemetry')] [string] $Mode,
-    [switch] $EnableProbes
+    [Parameter(Mandatory)] [ValidateSet('smoke', 'full')] [string] $Mode
 )
 
 Set-StrictMode -Version Latest
@@ -62,7 +61,7 @@ function Write-PrivateText([string] $Path, [string] $Content) {
     Protect-Path $Path $false
 }
 
-function New-Child([string] $Executable, [string[]] $Arguments, [bool] $Probe = $false) {
+function New-Child([string] $Executable, [string[]] $Arguments) {
     $info = [Diagnostics.ProcessStartInfo]::new($Executable)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -71,8 +70,6 @@ function New-Child([string] $Executable, [string[]] $Arguments, [bool] $Probe = 
     $info.RedirectStandardError = $true
     $info.RedirectStandardInput = $true
     $info.Environment['RUST_LOG'] = 'info'
-    [void] $info.Environment.Remove('KMS_BENCH_PROBES')
-    if ($Probe) { $info.Environment['KMS_BENCH_PROBES'] = '1' }
     foreach ($argument in $Arguments) { $info.ArgumentList.Add($argument) }
     $child = [Diagnostics.Process]::Start($info)
     try { $child.StandardInput.Close() } catch { Close-Child $child; throw }
@@ -118,7 +115,6 @@ function Get-ErrorCategory([string] $Diagnostic) {
         'rotation did not complete successfully during the interval' { return 'rotation-control' }
         'active lease count|return live lease count' { return 'lease-fixture' }
         'without successful requests' { return 'no-successful-requests' }
-        'server probe' { return 'server-probe-evidence' }
         'ACL|owner SID|Access is denied|os error 5\b' { return 'permissions' }
         'sharing violation|os error (32|33)\b' { return 'sharing-or-lock' }
         'unknown field|TOML parse error|fixture identi' { return 'configuration' }
@@ -225,7 +221,7 @@ actions = ["*"]
 
         Set-Stage "$Workload TLS fixture"
         $certDir = Join-Path $dir 'certs'
-        $extraClients = if ($Workload -ne 'traffic' -or $Mode -eq 'telemetry') { 0 } elseif ($Mode -eq 'smoke') { 2 } else { 250 }
+        $extraClients = if ($Workload -ne 'traffic') { 0 } elseif ($Mode -eq 'smoke') { 2 } else { 250 }
         $certResult = Invoke-Child $harnessExe @('certs', $certDir, [string] $extraClients) 60000
         Assert-Success $certResult
         $pin = $certResult.Out.Trim()
@@ -255,10 +251,9 @@ actions = ["*"]
         Set-Stage "$Workload init"
         Assert-Success (Invoke-Child $cli $initArgs 60000)
         Set-Stage "$Workload readiness"
-        $logPath = Join-Path $dir 'daemon.stderr'
-        $log = [IO.File]::Open($logPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+        $log = [IO.File]::Open((Join-Path $dir 'daemon.stderr'), [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
         try {
-            $server = New-Child $daemon @('--config', $config) ($EnableProbes.IsPresent)
+            $server = New-Child $daemon @('--config', $config)
             $discard = $null
             $logTask = $null
             try {
@@ -304,12 +299,6 @@ actions = ["*"]
         } finally {
             $log.Dispose()
         }
-        if ($EnableProbes) {
-            Set-Stage "$Workload server probes"
-            $ledgerAvailable = $currentFormat.ToString().ToLowerInvariant()
-            Assert-Success (Invoke-Child $harnessExe @('probe-evidence', $logPath, $results,
-                (Join-Path $outputDir 'server-probes.jsonl'), $ledgerAvailable))
-        }
     } finally {
         [IO.Directory]::Delete($dir, $true)
     }
@@ -321,7 +310,6 @@ $failureStage = $null
 $fixtureRoot = $null
 $metadata = $null
 try {
-    if ($EnableProbes -and $Mode -ne 'telemetry') { throw 'Expected telemetry mode for server probes.' }
     if (-not $IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
         throw 'Expected Windows x64.'
     }
@@ -383,18 +371,17 @@ try {
         cli_sha256 = (Get-FileHash -LiteralPath $cli -Algorithm SHA256).Hash.ToLowerInvariant()
         harness_sha256 = (Get-FileHash -LiteralPath $harnessExe -Algorithm SHA256).Hash.ToLowerInvariant()
         rust_log = 'info'
-        server_probes = if ($EnableProbes) { 'aggregate-v1' } else { 'off' }
-        missing_server_metrics = if ($EnableProbes) { ,@() } else {
-            @('executor_lag', 'lifecycle_lock_wait_and_hold', 'redb_commit_latency', 'audit_batch_size_and_sync_latency')
-        }
+        # Process and client observations are available for both unmodified binaries.
+        # Neither binary exports these internal timings.
+        missing_server_metrics = @('executor_lag', 'lifecycle_lock_wait_and_hold', 'redb_commit_latency',
+            'audit_batch_size_and_sync_latency')
         result = 'running'
         stage = $stage
         workloads = [ordered] @{}
     }
     $metadataPath = Join-Path $outputDir 'metadata.json'
     [IO.File]::WriteAllText($metadataPath, ($metadata | ConvertTo-Json -Depth 4))
-    $workloads = if ($Mode -eq 'telemetry') { @('traffic') } else { @('traffic', 'backup-seed', 'backup-recipient') }
-    foreach ($workload in $workloads) {
+    foreach ($workload in @('traffic', 'backup-seed', 'backup-recipient')) {
         try {
             Invoke-Workload $workload
             $metadata.workloads[$workload] = @{ result = 'completed' }

@@ -4,8 +4,6 @@
 mod client;
 #[path = "e2e_bench/measure.rs"]
 mod measure;
-#[path = "e2e_bench/probe_evidence.rs"]
-mod probe_evidence;
 #[path = "e2e_bench/workloads.rs"]
 mod workloads;
 
@@ -31,14 +29,6 @@ async fn run() -> Result<(), Error> {
                 return Err("too many ephemeral client identities".into());
             }
             println!("{}", client::generate_certs(Path::new(dir), count)?);
-        }
-        [command, log, traffic, output, ledger] if command == "probe-evidence" => {
-            probe_evidence::write(
-                Path::new(log),
-                Path::new(traffic),
-                Path::new(output),
-                ledger.parse()?,
-            )?;
         }
         [
             command,
@@ -74,8 +64,7 @@ async fn run() -> Result<(), Error> {
         _ => {
             return Err(concat!(
                 "usage: e2e_bench certs DIR EXTRA_CLIENTS | ",
-                "e2e_bench run MODE WORKLOAD IPC SID ADDRESS CERT_DIR PID BACKUP_DIR OUTPUT_JSONL | ",
-                "e2e_bench probe-evidence DAEMON_LOG TRAFFIC_JSONL OUTPUT_JSONL HAS_LEDGER"
+                "e2e_bench run MODE WORKLOAD IPC SID ADDRESS CERT_DIR PID BACKUP_DIR OUTPUT_JSONL"
             )
             .into());
         }
