@@ -160,6 +160,16 @@ def verify_binary_target(path, profile):
     require(valid, f"{path}: wrong executable format or architecture for {profile}")
 
 
+def run_windows_powershell(command, variables, *, timeout=None):
+    powershell_home = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0"
+    # A Python process launched by PowerShell 7 inherits its incompatible module search path.
+    env = {key: value for key, value in os.environ.items() if key.upper() != "PSMODULEPATH"}
+    env["PSModulePath"] = str(powershell_home / "Modules")
+    env.update(variables)
+    subprocess.run([str(powershell_home / "powershell.exe"), "-NoProfile", "-NonInteractive", "-Command", command],
+                   env=env, check=True, timeout=timeout)
+
+
 def smoke(repo, stage, profile, locked):
     names = build_files(profile, locked)
     exact_files(stage, names)
@@ -224,10 +234,9 @@ def smoke(repo, stage, profile, locked):
                     Set-Acl -LiteralPath $path -AclObject $acl
                 }
             """
-            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
-                           env={**os.environ, "KMS_RELEASE_SMOKE_SID": sid,
-                                "KMS_RELEASE_SMOKE_PATHS": json.dumps([str(path) for path in (config, data, custody)])},
-                           check=True, timeout=30)
+            run_windows_powershell(command, {"KMS_RELEASE_SMOKE_SID": sid,
+                                             "KMS_RELEASE_SMOKE_PATHS": json.dumps([str(config), str(data), str(custody)])},
+                                  timeout=30)
 
         logfile = root / "daemon.log"
         with logfile.open("w", encoding="utf-8") as log:
@@ -590,7 +599,6 @@ def verify_signed_pe(unsigned, signed, name):
 def verify_windows(bundle, locked, certificate_sha256):
     require(os.name == "nt", "Authenticode verification requires native Windows")
     require(bool(re.fullmatch(r"[0-9a-f]{64}", certificate_sha256)), "invalid certificate SHA-256 pin")
-    powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
     command = """
         $ErrorActionPreference = 'Stop'
         $signature = Get-AuthenticodeSignature -LiteralPath $env:KMS_RELEASE_VERIFY_PE
@@ -610,9 +618,8 @@ def verify_windows(bundle, locked, certificate_sha256):
     for name in sorted(windows_files(locked)):
         path = (bundle / name).resolve()
         # Pass the checked path through the environment as data, not PowerShell source.
-        subprocess.run([str(powershell), "-NoProfile", "-NonInteractive", "-Command", command],
-                       env={**os.environ, "KMS_RELEASE_VERIFY_PE": str(path),
-                            "KMS_RELEASE_CERTIFICATE_SHA256": certificate_sha256}, check=True)
+        run_windows_powershell(command, {"KMS_RELEASE_VERIFY_PE": str(path),
+                                         "KMS_RELEASE_CERTIFICATE_SHA256": certificate_sha256})
 
 
 def verify_signature(bundle, cli, pubkey, key_sha384):

@@ -185,6 +185,7 @@ class ReleaseHandoffTests(unittest.TestCase):
             return subprocess.CompletedProcess(command, 0)
 
         with (
+            patch.dict(release.os.environ, {"SystemRoot": str(self.root), "PSMODULEPATH": "pwsh7/Modules"}),
             patch.object(release, "exact_files"),
             patch.object(release, "verify_binary_target"),
             patch.object(release.subprocess, "run", side_effect=complete) as run,
@@ -199,7 +200,10 @@ class ReleaseHandoffTests(unittest.TestCase):
         self.assertEqual(status[1], "--socket")
         self.assertTrue(status[2].startswith(r"\\.\pipe\rust-kms-"))
         self.assertEqual(status[3:], ["--windows-server-sid", sid, "status"])
-        (acl_call,) = [call for call in run.call_args_list if call.args[0][0] == "powershell.exe"]
+        powershell_home = self.root / "System32/WindowsPowerShell/v1.0"
+        (acl_call,) = [call for call in run.call_args_list if call.args[0][0] == str(powershell_home / "powershell.exe")]
+        module_paths = [value for key, value in acl_call.kwargs["env"].items() if key.upper() == "PSMODULEPATH"]
+        self.assertEqual(module_paths, [str(powershell_home / "Modules")])
         self.assertEqual(acl_call.kwargs["env"]["KMS_RELEASE_SMOKE_SID"], sid)
         self.assertIn('SetSecurityDescriptorSddlForm("O:${sid}D:P(A;;FA;;;$sid)", $sections)', acl_call.args[0][-1])
         protected = json.loads(acl_call.kwargs["env"]["KMS_RELEASE_SMOKE_PATHS"])
