@@ -199,6 +199,11 @@ class ReleaseHandoffTests(unittest.TestCase):
         self.assertEqual(status[1], "--socket")
         self.assertTrue(status[2].startswith(r"\\.\pipe\rust-kms-"))
         self.assertEqual(status[3:], ["--windows-server-sid", sid, "status"])
+        (acl_call,) = [call for call in run.call_args_list if call.args[0][0] == "powershell.exe"]
+        self.assertEqual(acl_call.kwargs["env"]["KMS_RELEASE_SMOKE_SID"], sid)
+        self.assertIn('SetSecurityDescriptorSddlForm("O:${sid}D:P(A;;FA;;;$sid)", $sections)', acl_call.args[0][-1])
+        protected = json.loads(acl_call.kwargs["env"]["KMS_RELEASE_SMOKE_PATHS"])
+        self.assertEqual([Path(path).name for path in protected], ["config.toml", "data", "custody"])
 
     def test_each_target_archive_contains_its_own_payload(self):
         bundle, output = self.root / "bundle", self.root / "packages"

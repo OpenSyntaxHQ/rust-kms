@@ -213,11 +213,21 @@ def smoke(repo, stage, profile, locked):
         if linux:
             config.chmod(0o600)
         else:
-            for path in (config, data, custody):
-                subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{sid}:(F)"],
-                               check=True, timeout=10, stdout=subprocess.DEVNULL)
-                subprocess.run(["icacls", str(path), "/setowner", f"*{sid}"],
-                               check=True, timeout=10, stdout=subprocess.DEVNULL)
+            # Replace the DACL. Removing inheritance alone retains explicit ACEs.
+            command = """
+                $ErrorActionPreference = 'Stop'
+                $sid = $env:KMS_RELEASE_SMOKE_SID
+                $sections = [System.Security.AccessControl.AccessControlSections]'Owner, Access'
+                foreach ($path in (ConvertFrom-Json -InputObject $env:KMS_RELEASE_SMOKE_PATHS)) {
+                    $acl = Get-Acl -LiteralPath $path
+                    $acl.SetSecurityDescriptorSddlForm("O:${sid}D:P(A;;FA;;;$sid)", $sections)
+                    Set-Acl -LiteralPath $path -AclObject $acl
+                }
+            """
+            subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", command],
+                           env={**os.environ, "KMS_RELEASE_SMOKE_SID": sid,
+                                "KMS_RELEASE_SMOKE_PATHS": json.dumps([str(path) for path in (config, data, custody)])},
+                           check=True, timeout=30)
 
         logfile = root / "daemon.log"
         with logfile.open("w", encoding="utf-8") as log:
