@@ -706,19 +706,28 @@ async fn prepare_automatic_start(
     result.map_err(|error| error as Box<dyn std::error::Error>)
 }
 
-async fn run_daemon(
-    cfg_path: PathBuf,
-    external_stop: Option<tokio::sync::oneshot::Receiver<()>>,
-    on_ready: Option<Box<dyn FnOnce() + Send>>,
-    on_stopping: Option<Box<dyn FnOnce() + Send>>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg_file = open_verified_readonly_config_file(&cfg_path)?;
+struct DaemonStartup {
+    cfg: DaemonConfig,
+    instance_lock: kms_os::offline::InstanceLock,
+    lifecycle: Arc<DaemonLifecycle>,
+    bootstrap_policies: Arc<RwLock<Vec<PolicyDoc>>>,
+    auth_bindings: Arc<AuthBindings>,
+    step_up_hmac_key: Option<Zeroizing<[u8; 48]>>,
+    recovery_verifier: Option<Arc<RecoveryVerifier>>,
+    known_uuid: Uuid,
+    automatic: Option<(UnsealedServices, bool)>,
+}
+
+fn prepare_daemon(
+    cfg_path: &Path,
+) -> Result<DaemonStartup, Box<dyn std::error::Error + Send + Sync>> {
+    let cfg_file = open_verified_readonly_config_file(cfg_path)?;
     let cfg_text = read_file_to_string_capped(
         cfg_file,
         MAX_CONFIG_FILE_BYTES,
         &cfg_path.display().to_string(),
     )?;
-    let cfg: DaemonConfig = toml::from_str(&cfg_text)?;
+    let mut cfg: DaemonConfig = toml::from_str(&cfg_text)?;
 
     // MANDATORY FIRST ACTION: Harden process dumps, umask, and data_dir permissions (0700).
     harden_process(&cfg.data_dir)?;
@@ -742,17 +751,22 @@ async fn run_daemon(
     let recipient_kem = parse_recipient_kem(
         cfg.backup_recipient_alg.as_deref(),
         cfg.backup_recipient_pubkey_b64.as_deref(),
-    )?;
-    let audit_hmac_key = load_audit_hmac_key(cfg.audit_hmac_key_file.as_ref())?;
-    let step_up_hmac_key = load_step_up_hmac_key(cfg.step_up_hmac_key_file.as_ref())?;
+    )
+    .map_err(|error| error.to_string())?;
+    let audit_hmac_key =
+        load_audit_hmac_key(cfg.audit_hmac_key_file.as_ref()).map_err(|error| error.to_string())?;
+    let step_up_hmac_key = load_step_up_hmac_key(cfg.step_up_hmac_key_file.as_ref())
+        .map_err(|error| error.to_string())?;
     let recovery_verifier = cfg
         .backup_recovery_verifier_pubkey_b64
         .as_deref()
-        .map(|key| -> Result<_, Box<dyn std::error::Error>> {
-            let pin = RecoveryVerifier::new(B64.decode(key.trim())?)
-                .map_err(|_| "invalid ML-DSA-65 backup recovery verifier public key")?;
-            Ok(Arc::new(pin))
-        })
+        .map(
+            |key| -> Result<_, Box<dyn std::error::Error + Send + Sync>> {
+                let pin = RecoveryVerifier::new(B64.decode(key.trim())?)
+                    .map_err(|_| "invalid ML-DSA-65 backup recovery verifier public key")?;
+                Ok(Arc::new(pin))
+            },
+        )
         .transpose()?;
     let lifecycle = Arc::new(DaemonLifecycle {
         data_dir: cfg.data_dir.clone(),
@@ -772,36 +786,73 @@ async fn run_daemon(
         config.backup_directories()?;
     }
 
-    let file_policies = load_policies_from_dir(cfg.policy_dir.as_ref())
-        .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
+    let file_policies = load_policies_from_dir(cfg.policy_dir.as_ref())?;
     let bootstrap_policies = Arc::new(RwLock::new(file_policies.clone()));
-    let auth_bindings = Arc::new(
-        cfg.auth_bindings
-            .into_bindings()
-            .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?,
-    );
+    let auth_bindings = Arc::new(std::mem::take(&mut cfg.auth_bindings).into_bindings()?);
 
     let sealed_path = cfg.data_dir.join("sealed.mek");
     let known_uuid = match std::fs::symlink_metadata(&sealed_path) {
         Ok(_) => {
             open_verified_private_file(&lifecycle.invocation_ledger_path)?;
-            read_sealed_header(&sealed_path)?.instance_uuid
+            read_sealed_header(&sealed_path)
+                .map_err(|error| error.to_string())?
+                .instance_uuid
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Uuid::nil(),
         Err(e) => return Err(e.into()),
     };
 
-    let state = match try_auto_unseal(&lifecycle, cfg.unseal_mode)? {
-        Some((instance_uuid, mek)) => {
-            let db_managed = AtomicBool::new(false);
-            let svc = open_services(
-                &lifecycle,
-                instance_uuid,
-                mek,
-                auth_bindings.clone(),
-                Arc::new(RwLock::new(file_policies)),
-                &db_managed,
-            )?;
+    let automatic =
+        match try_auto_unseal(&lifecycle, cfg.unseal_mode).map_err(|error| error.to_string())? {
+            Some((instance_uuid, mek)) => {
+                let db_managed = AtomicBool::new(false);
+                let svc = open_services(
+                    &lifecycle,
+                    instance_uuid,
+                    mek,
+                    auth_bindings.clone(),
+                    Arc::new(RwLock::new(file_policies)),
+                    &db_managed,
+                )?;
+                Some((svc, db_managed.into_inner()))
+            }
+            None => None,
+        };
+    Ok(DaemonStartup {
+        cfg,
+        instance_lock,
+        lifecycle,
+        bootstrap_policies,
+        auth_bindings,
+        step_up_hmac_key,
+        recovery_verifier,
+        known_uuid,
+        automatic,
+    })
+}
+
+async fn run_daemon(
+    cfg_path: PathBuf,
+    external_stop: Option<tokio::sync::oneshot::Receiver<()>>,
+    on_ready: Option<Box<dyn FnOnce() + Send>>,
+    on_stopping: Option<Box<dyn FnOnce() + Send>>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let DaemonStartup {
+        mut cfg,
+        instance_lock: _instance_lock,
+        lifecycle,
+        bootstrap_policies,
+        auth_bindings,
+        step_up_hmac_key,
+        recovery_verifier,
+        known_uuid,
+        automatic,
+    } = tokio::task::spawn_blocking(move || prepare_daemon(&cfg_path))
+        .await?
+        .map_err(|error| error as Box<dyn std::error::Error>)?;
+
+    let state = match automatic {
+        Some((svc, db_managed)) => {
             prepare_automatic_start(
                 &svc,
                 recovery_verifier.clone(),
@@ -817,7 +868,7 @@ async fn run_daemon(
                 .with_step_up_hmac_key(step_up_hmac_key);
             app_state
                 .policies_db_managed
-                .store(db_managed.load(Ordering::Acquire), Ordering::Release);
+                .store(db_managed, Ordering::Release);
             app_state
         }
         None => {
@@ -834,14 +885,18 @@ async fn run_daemon(
     }
     .with_recovery_verifier(recovery_verifier);
 
-    let mtls = if let Some(mtls) = &cfg.mtls {
-        let tls = kms_transport::load_pq_mtls_config_from_pem_files(
-            &mtls.server_cert_pem,
-            &mtls.server_key_pem,
-            &mtls.client_ca_pem,
-            mtls.cnsa2_strict,
-        )?;
-        let listener = tokio::net::TcpListener::bind(&mtls.listen_addr).await?;
+    let mtls = if let Some(mtls) = cfg.mtls.take() {
+        let (listen_addr, tls) = tokio::task::spawn_blocking(move || {
+            let tls = kms_transport::load_pq_mtls_config_from_pem_files(
+                &mtls.server_cert_pem,
+                &mtls.server_key_pem,
+                &mtls.client_ca_pem,
+                mtls.cnsa2_strict,
+            )?;
+            Ok::<_, kms_transport::TransportError>((mtls.listen_addr, tls))
+        })
+        .await??;
+        let listener = tokio::net::TcpListener::bind(&listen_addr).await?;
         tracing::info!(addr = %listener.local_addr()?, "bound PQ mTLS listener");
         Some((listener, tls))
     } else {

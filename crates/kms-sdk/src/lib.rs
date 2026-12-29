@@ -1384,6 +1384,7 @@ impl KmsClient {
         Ok(val.read::<KvReply>()?.value_b64)
     }
 
+    /// Appends a secret version. The server refuses writes at 1,024 versions per path.
     pub async fn kv_put(
         &self,
         path: &str,
@@ -1642,6 +1643,7 @@ impl KmsClient {
                             | "BadRequest"
                             | "NotFound"
                             | "Conflict"
+                            | "KvVersionCapacity"
                             | "RateLimited"
                             | "PayloadTooLarge"
                     )
@@ -1669,29 +1671,35 @@ impl KmsClient {
 
     #[cfg(unix)]
     async fn connect_sender(&self) -> Result<Sender, SdkError> {
-        kms_os::verify_unix_socket_endpoint(&self.socket_path, self.unix_server_uid)?;
-        let stream = tokio::time::timeout(
-            self.connect_timeout,
-            tokio::net::UnixStream::connect(&self.socket_path),
-        )
-        .await
-        .map_err(|_| SdkError::Timeout)??;
-        if let Some(uid) = self.unix_server_uid
-            && stream.peer_cred()?.uid() != uid
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::PermissionDenied,
-                "Unix socket peer differs from the configured server UID",
-            )
-            .into());
+        let path = self.socket_path.clone();
+        let expected_uid = self.unix_server_uid;
+        let mut verify = tokio::task::spawn_blocking(move || {
+            kms_os::verify_unix_socket_endpoint(&path, expected_uid)
+        });
+        let result = tokio::time::timeout(self.connect_timeout, async {
+            (&mut verify)
+                .await
+                .map_err(|_| SdkError::Http("socket verification worker failed".into()))??;
+            let stream = tokio::net::UnixStream::connect(&self.socket_path).await?;
+            if let Some(uid) = expected_uid
+                && stream.peer_cred()?.uid() != uid
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Unix socket peer differs from the configured server UID",
+                )
+                .into());
+            }
+            hyper::client::conn::http1::handshake(TokioIo::new(stream))
+                .await
+                .map_err(|_| SdkError::Http("handshake failed".into()))
+        })
+        .await;
+        if result.is_err() {
+            // Abort removes queued checks. Running metadata reads finish independently.
+            verify.abort();
         }
-        let (sender, conn) = tokio::time::timeout(
-            self.connect_timeout,
-            hyper::client::conn::http1::handshake(TokioIo::new(stream)),
-        )
-        .await
-        .map_err(|_| SdkError::Timeout)?
-        .map_err(|_| SdkError::Http("handshake failed".into()))?;
+        let (sender, conn) = result.map_err(|_| SdkError::Timeout)??;
         tokio::spawn(async move {
             let _ = conn.await;
         });
@@ -1926,6 +1934,32 @@ mod tests {
         let (peer, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept()).await??;
         assert_eq!(peer.peer_cred()?.uid(), kms_os::effective_uid());
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_ancestry_uses_the_connect_deadline() -> Result<(), Box<dyn std::error::Error>> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()?;
+        runtime.block_on(async {
+            let temp = private_socket_test_dir()?;
+            let client = KmsClient::with_socket(temp.path().join("missing.sock"))
+                .with_timeouts(Duration::from_millis(25), Duration::from_secs(1));
+            let (release, blocked) = std::sync::mpsc::channel::<()>();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                let _ = started.send(());
+                let _ = blocked.recv();
+            });
+            ready.await?;
+            let result = client.connect_sender().await;
+            drop(release);
+            worker.await?;
+            assert!(matches!(result, Err(SdkError::Timeout)));
+            Ok(())
+        })
     }
 
     #[cfg(unix)]

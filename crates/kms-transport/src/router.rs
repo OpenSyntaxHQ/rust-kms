@@ -812,6 +812,13 @@ fn mutation_store_error(error: StoreError) -> ApiError {
     } else {
         Effect::NotApplied
     });
+    if let StoreError::KvVersionCapacity { limit } = error {
+        return ApiError {
+            status: StatusCode::CONFLICT,
+            code: "KvVersionCapacity",
+            message: format!("KV path has reached its {limit} version limit"),
+        };
+    }
     ApiError::internal("storage mutation failed")
 }
 
@@ -5496,6 +5503,8 @@ async fn handle_kv_list(
     )
 }
 
+const MAX_KV_VERSIONS_PER_PATH: u32 = 1024;
+
 async fn handle_kv_put(
     State(state): State<AppState>,
     Extension(peer): Extension<PeerIdentity>,
@@ -5535,9 +5544,13 @@ async fn handle_kv_put(
                 .next_back()
                 .transpose()?
                 .map_or(0u32, |(k, _)| k.value().1);
-            let next_ver = max_ver
-                .checked_add(1)
-                .ok_or_else(|| StoreError::Io(std::io::Error::other("kv version overflow")))?;
+            // Versions increase consecutively and only a whole-path delete resets them.
+            if max_ver >= MAX_KV_VERSIONS_PER_PATH {
+                return Err(StoreError::KvVersionCapacity {
+                    limit: MAX_KV_VERSIONS_PER_PATH,
+                });
+            }
+            let next_ver = max_ver + 1;
             let enc_key = kms_store::encode_kv_key(&path_c, next_ver);
             let blob = store.seal_value("kv_secrets", &enc_key, &body)?;
             t.insert((path_c.as_str(), next_ver), blob.as_slice())?;
@@ -5551,6 +5564,7 @@ async fn handle_kv_put(
     .map_err(|_| ApiError::internal("worker panicked"))?
     .map_err(mutation_store_error)?;
 
+    operation::effect(Effect::Applied);
     audit_or_fail(
         &svc.audit,
         AuditParams {
@@ -5728,18 +5742,17 @@ async fn handle_kv_delete(
         let mut delta = [0u8; 48];
         let count = {
             let mut t = wtxn.open_table(T_KV_SECRETS)?;
-            let mut vers = Vec::new();
-            for item in t.range((path_c.as_str(), 0u32)..=(path_c.as_str(), u32::MAX))? {
-                let (k, v) = item?;
-                let ver = k.value().1;
-                let ek = kms_store::encode_kv_key(&path_c, ver);
-                xor_digest_into(&mut delta, &store.row_mac("kv_secrets", &ek, v.value()));
-                vers.push(ver);
-            }
-            for v in &vers {
-                t.remove((path_c.as_str(), *v))?;
-            }
-            vers.len()
+            let mut count = 0usize;
+            t.retain_in(
+                (path_c.as_str(), 0u32)..=(path_c.as_str(), u32::MAX),
+                |(path, version), value| {
+                    let key = kms_store::encode_kv_key(path, version);
+                    xor_digest_into(&mut delta, &store.row_mac("kv_secrets", &key, value));
+                    count += 1;
+                    false
+                },
+            )?;
+            count
         };
         if count > 0 {
             store.commit_write_txn(wtxn, Some(delta))?;
@@ -5750,6 +5763,11 @@ async fn handle_kv_delete(
     .map_err(|_| ApiError::internal("worker panicked"))?
     .map_err(mutation_store_error)?;
 
+    operation::effect(if deleted == 0 {
+        Effect::NotApplied
+    } else {
+        Effect::Applied
+    });
     audit_or_fail(
         &svc.audit,
         AuditParams {

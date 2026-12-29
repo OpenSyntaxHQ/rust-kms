@@ -1280,11 +1280,40 @@ impl KeyManager {
         expected_old_ver: u32,
         sample_ciphertext: Option<&[u8]>,
     ) -> Result<(KeyRecord, u32, u32, Option<&'static str>), KeyError> {
+        let planned = self.check_rotation(key_ref, expected_old_ver)?;
+        let new_ver = expected_old_ver
+            .checked_add(1)
+            .ok_or_else(|| KeyError::RotationVerifyFailed("key version overflow".into()))?;
+        let (candidate, public_key) =
+            Self::generate_version_record(&self.store, planned.alg_id, planned.key_uuid, new_ver)?;
+        Self::verify_version_material(
+            &candidate,
+            planned.alg_id,
+            planned.key_uuid,
+            new_ver,
+            public_key.as_deref(),
+        )
+        .map_err(|e| {
+            KeyError::RotationVerifyFailed(format!("candidate v{new_ver} verification failed: {e}"))
+        })?;
+        let ver_key = encode_uuid_version_key(planned.key_uuid.as_bytes(), new_ver);
+        let ver_blob =
+            self.store
+                .seal_value("key_versions", &ver_key, candidate.encode()?.as_ref())?;
+        drop(candidate);
+
+        // The candidate may have lost a race with another rotation or transition.
+        // Recheck under the lifecycle writer before loading or using outgoing material.
         let _lifecycle = self.lifecycle_write()?;
         let rec = self.get_key_by_ref(key_ref)?;
         let warn = self.check_rotation_record(&rec, expected_old_ver)?;
+        if rec.key_uuid != planned.key_uuid || rec.alg_id != planned.alg_id {
+            return Err(KeyError::RotationVerifyFailed(
+                "rotation target changed while preparing candidate".into(),
+            ));
+        }
 
-        // Verify outgoing private material before generating a replacement.
+        // Verify the live outgoing private material before publishing the replacement.
         let old_ver_rec = self.load_version(rec.key_uuid, expected_old_ver)?;
         let outgoing_public = if rec.alg_id.is_signature() {
             Some(self.load_public_key(&rec, expected_old_ver)?.0)
@@ -1347,29 +1376,7 @@ impl KeyManager {
             }
         }
 
-        // 2. Generate and verify new version `v + 1` with overflow guard.
-        let new_ver = expected_old_ver
-            .checked_add(1)
-            .ok_or_else(|| KeyError::RotationVerifyFailed("key version overflow".into()))?;
-        let (new_ver_rec, public_key) =
-            Self::generate_version_record(&self.store, rec.alg_id, rec.key_uuid, new_ver)?;
-        Self::verify_version_material(
-            &new_ver_rec,
-            rec.alg_id,
-            rec.key_uuid,
-            new_ver,
-            public_key.as_deref(),
-        )
-        .map_err(|e| {
-            KeyError::RotationVerifyFailed(format!("candidate v{new_ver} verification failed: {e}"))
-        })?;
-
-        let ver_key = encode_uuid_version_key(rec.key_uuid.as_bytes(), new_ver);
-        let ver_blob =
-            self.store
-                .seal_value("key_versions", &ver_key, new_ver_rec.encode()?.as_ref())?;
-
-        // 3. Atomic single-transaction cutover with live reload to close TOCTOU races.
+        // Atomic cutover, with a live reload inside the redb writer.
         let mut wtxn = self
             .store
             .db()
@@ -2748,6 +2755,48 @@ mod tests {
         let next_generation = KeyManager::new(mgr.store.clone(), PqcPreset::PqHybrid);
         next_generation.prepare_signing(&summary.alias)?;
         let _ = std::fs::remove_file(&path);
+        Ok(())
+    }
+
+    #[test]
+    fn conflicting_rotations_publish_only_one_candidate() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let (path, store) = temp_store()?;
+        let keys = KeyManager::new(store, PqcPreset::PqHybrid);
+        let alias = "prod/payments/rotation-race";
+        keys.create_key(alias, AlgId::MlDsa65, KeyUsage::SignVerify)?;
+        let start = std::sync::Barrier::new(2);
+        let outcomes = std::thread::scope(|scope| {
+            let rotate = || {
+                start.wait();
+                keys.rotate_key_verified(alias, 1).map(|(_, _, new)| new)
+            };
+            [scope.spawn(rotate), scope.spawn(rotate)].map(|worker| worker.join())
+        });
+        let mut committed = 0;
+        for outcome in outcomes {
+            match outcome.map_err(|_| "rotation worker panicked")? {
+                Ok(2) => committed += 1,
+                Err(KeyError::ActiveVersionChanged {
+                    expected: 1,
+                    actual: 2,
+                }) => {}
+                other => return Err(format!("unexpected rotation result {other:?}").into()),
+            }
+        }
+        assert_eq!(committed, 1);
+        let public = keys.get_public_key(alias, None)?;
+        assert_eq!(public.version, 2);
+        let message = b"winning candidate";
+        let (signature, ..) = keys.sign(alias, message, "svc:app")?;
+        assert!(kms_core::verify_signature(
+            public.alg_id,
+            &public.public_key,
+            message,
+            &signature,
+        )?);
+        drop(keys);
+        std::fs::remove_dir_all(path)?;
         Ok(())
     }
 

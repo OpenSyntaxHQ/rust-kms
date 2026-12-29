@@ -3845,6 +3845,114 @@ actions = ["kms:DescribeKey", "kms:GetUsage", "kms:ListLeases"]
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn kv_version_capacity_rejects_concurrent_overflow_and_preserves_atomic_delete()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use kms_store::store::xor_digest_into;
+        use kms_store::{StoreError, T_KV_SECRETS, encode_kv_key};
+
+        let (_dir, state, _, leases) = make_fixture(
+            r#"
+policy_version = 1
+name = "kv"
+principals = ["svc:test-app"]
+[[rules]]
+effect = "allow"
+resources = ["*"]
+actions = ["kms:KvPut", "kms:KvGet", "kms:KvDelete"]
+"#,
+            PqcPreset::PqHybrid,
+        )?;
+        let target = "prod/kv/limited";
+        let neighbor = "prod/kv/limited-other";
+        state
+            .maintain(move |services| {
+                let store = &services.store;
+                let txn = store.db().begin_write()?;
+                let mut delta = [0; 48];
+                {
+                    let mut table = txn.open_table(T_KV_SECRETS)?;
+                    for (path, version) in (1..1024)
+                        .map(|version| (target, version))
+                        .chain(std::iter::once((neighbor, 1)))
+                    {
+                        let key = encode_kv_key(path, version);
+                        let value = store.seal_value("kv_secrets", &key, b"null")?;
+                        xor_digest_into(&mut delta, &store.row_mac("kv_secrets", &key, &value));
+                        table.insert((path, version), value.as_slice())?;
+                    }
+                }
+                store.commit_write_txn(txn, Some(delta))?;
+                Ok::<_, StoreError>(())
+            })
+            .await?
+            .ok_or("fixture is sealed")??;
+
+        let app = build_router(state);
+        let peer = PeerIdentity::Unix {
+            uid: kms_os::effective_uid(),
+            gid: 0,
+            pid: None,
+        };
+        let lease = leases.issue_lease(
+            "svc:test-app",
+            "kv",
+            &peer.canonical_binding_key(),
+            None,
+            false,
+        )?;
+        let uri = format!("/v1/kv/{target}");
+        let put = || {
+            tower_service_call::call_with_headers(
+                &app,
+                peer.clone(),
+                "POST",
+                &uri,
+                Some(&lease.token),
+                None,
+                Some(serde_json::json!("test value")),
+            )
+        };
+        let (first, second) = tokio::join!(put(), put());
+        let mut accepted = 0;
+        for (status, headers, response) in [first?, second?] {
+            if status == StatusCode::OK {
+                assert_eq!(response["version"], 1024);
+                accepted += 1;
+            } else {
+                assert_eq!(status, StatusCode::CONFLICT);
+                assert_eq!(response["error"], "KvVersionCapacity");
+                assert_eq!(headers["x-kms-mutation-state"], "not_applied");
+            }
+        }
+        assert_eq!(accepted, 1);
+
+        let request = |method, uri| {
+            call_router(
+                &app,
+                peer.clone(),
+                method,
+                uri,
+                Some(&lease.token),
+                None,
+                None,
+            )
+        };
+        let (status, deletion) = request("DELETE", &uri).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(deletion["deleted_versions"], 1024);
+        assert_eq!(request("GET", &uri).await?.0, StatusCode::NOT_FOUND);
+        assert_eq!(
+            request("GET", &format!("/v1/kv/{neighbor}")).await?.0,
+            StatusCode::OK
+        );
+        let (status, _, recreated) = put().await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(recreated["version"], 1);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn kv_pagination_traverses_an_inventory_larger_than_the_rpc_budget()
     -> Result<(), Box<dyn std::error::Error>> {
         use kms_store::store::xor_digest_into;

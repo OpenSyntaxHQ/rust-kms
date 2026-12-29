@@ -1,5 +1,7 @@
+use std::io::{self, Read};
 use std::sync::Arc;
 
+use kms_core::serde_zeroizing::SecretBuffer;
 use rustls::crypto::CryptoProvider;
 use rustls::server::WebPkiClientVerifier;
 use rustls::{NamedGroup, RootCertStore, ServerConfig};
@@ -121,29 +123,20 @@ pub fn build_pq_mtls_server_config(
     Ok(Arc::new(config))
 }
 
-/// Loads server cert chain, private key, and client CA roots from PEM files on disk using
-/// fd-based `O_NOFOLLOW` + `fstat` verification (zero path-TOCTOU) and constructs a TLS 1.3-only
-/// PQ mutual-TLS [`ServerConfig`].
-const MAX_PEM_FILE_BYTES: u64 = 256 * 1024;
+const MAX_PEM_FILE_BYTES: usize = 256 * 1024;
 
-fn read_verified_pem_file(
-    path: &std::path::Path,
-    label: &str,
-) -> Result<std::fs::File, TransportError> {
-    let f = kms_os::open_verified_readonly_config_file(path)
-        .map_err(|e| TransportError::Tls(format!("insecure {label} permissions: {e}")))?;
-    let len = f
-        .metadata()
-        .map_err(|e| TransportError::Tls(format!("stat {label} failed: {e}")))?
-        .len();
-    if len > MAX_PEM_FILE_BYTES {
-        return Err(TransportError::Tls(format!(
-            "{label} exceeds {MAX_PEM_FILE_BYTES} byte cap"
-        )));
-    }
-    Ok(f)
+fn read_pem(reader: impl Read, label: &str) -> Result<SecretBuffer, TransportError> {
+    SecretBuffer::read_from(reader, MAX_PEM_FILE_BYTES).map_err(|error| {
+        if error.kind() == io::ErrorKind::InvalidData {
+            TransportError::Tls(format!("{label} exceeds {MAX_PEM_FILE_BYTES} byte cap"))
+        } else {
+            TransportError::Tls(format!("read {label} failed: {error}"))
+        }
+    })
 }
 
+/// Loads the TLS certificate chain, private key and client roots from verified file handles.
+/// Each file is read to EOF under a streaming size cap before parsing or provider work.
 pub fn load_pq_mtls_config_from_pem_files(
     server_cert_pem: &std::path::Path,
     server_key_pem: &std::path::Path,
@@ -151,29 +144,25 @@ pub fn load_pq_mtls_config_from_pem_files(
     cnsa2_strict: bool,
 ) -> Result<Arc<ServerConfig>, TransportError> {
     use rustls_pki_types::pem::PemObject;
-    use std::io::BufReader;
 
-    let cert_file = read_verified_pem_file(server_cert_pem, "server cert PEM")?;
-    let certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_reader_iter(&mut BufReader::new(cert_file))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| TransportError::Tls(format!("parse server cert PEM failed: {e}")))?;
+    let cert_file = kms_os::open_verified_readonly_config_file(server_cert_pem)
+        .map_err(|e| TransportError::Tls(format!("insecure server cert PEM permissions: {e}")))?;
+    let cert_pem = read_pem(cert_file, "server cert PEM")?;
+    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(cert_pem.as_ref())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| TransportError::Tls(format!("parse server cert PEM failed: {e}")))?;
     if certs.is_empty() {
         return Err(TransportError::Tls(
             "server cert PEM contains no certs".into(),
         ));
     }
 
-    let key_file = kms_os::open_verified_private_file(server_key_pem)
-        .map_err(|e| TransportError::Tls(format!("insecure server key permissions: {e}")))?;
-    let key = PrivateKeyDer::from_pem_reader(&mut BufReader::new(key_file))
-        .map_err(|e| TransportError::Tls(format!("parse server key PEM failed: {e}")))?;
-
-    let ca_file = read_verified_pem_file(client_ca_pem, "client CA PEM")?;
-    let ca_certs: Vec<CertificateDer<'static>> =
-        CertificateDer::pem_reader_iter(&mut BufReader::new(ca_file))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| TransportError::Tls(format!("parse client CA PEM failed: {e}")))?;
+    let ca_file = kms_os::open_verified_readonly_config_file(client_ca_pem)
+        .map_err(|e| TransportError::Tls(format!("insecure client CA PEM permissions: {e}")))?;
+    let ca_pem = read_pem(ca_file, "client CA PEM")?;
+    let ca_certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem.as_ref())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| TransportError::Tls(format!("parse client CA PEM failed: {e}")))?;
     if ca_certs.is_empty() {
         return Err(TransportError::Tls(
             "client CA PEM contains no certs".into(),
@@ -186,5 +175,40 @@ pub fn load_pq_mtls_config_from_pem_files(
             .map_err(|e| TransportError::Tls(format!("invalid client CA cert: {e}")))?;
     }
 
+    let key_file = kms_os::open_verified_private_file(server_key_pem)
+        .map_err(|e| TransportError::Tls(format!("insecure server key permissions: {e}")))?;
+    let key_pem = read_pem(key_file, "server key PEM")?;
+    let key = PrivateKeyDer::from_pem_slice(key_pem.as_ref())
+        .map_err(|e| TransportError::Tls(format!("parse server key PEM failed: {e}")))?;
+    drop(key_pem);
+
     build_pq_mtls_server_config(certs, key, roots, cnsa2_strict)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn pem_stream_rejects_a_file_that_grows_past_the_cap() -> std::io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let reader = file.reopen()?;
+        assert_eq!(reader.metadata()?.len(), 0);
+        let mut writer = std::fs::OpenOptions::new().append(true).open(file.path())?;
+        writer.write_all(&vec![b'\n'; MAX_PEM_FILE_BYTES])?;
+        assert_eq!(
+            read_pem(file.reopen()?, "server key PEM")
+                .map_err(io::Error::other)?
+                .as_ref()
+                .len(),
+            MAX_PEM_FILE_BYTES
+        );
+        writer.write_all(b"\n")?;
+        assert!(matches!(
+            read_pem(reader, "server key PEM"),
+            Err(TransportError::Tls(message)) if message == "server key PEM exceeds 262144 byte cap"
+        ));
+        Ok(())
+    }
 }

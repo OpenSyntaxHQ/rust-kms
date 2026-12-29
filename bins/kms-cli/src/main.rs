@@ -366,6 +366,7 @@ enum PolicyCmd {
 
 #[derive(Debug, Subcommand)]
 enum KvCmd {
+    /// Append a secret version, up to 1,024 versions per path.
     Put {
         path: String,
         #[arg(long, conflicts_with = "step_up_token_stdin")]

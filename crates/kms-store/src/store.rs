@@ -124,6 +124,9 @@ pub enum StoreError {
     #[error("backup database image exceeds {limit_bytes} bytes")]
     BackupCapacity { limit_bytes: u64 },
 
+    #[error("KV path has reached its {limit} version limit")]
+    KvVersionCapacity { limit: u32 },
+
     #[error("invalid backup recovery evidence")]
     InvalidRecoveryEvidence,
 
