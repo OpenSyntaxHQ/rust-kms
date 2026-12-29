@@ -1207,6 +1207,9 @@ dependencies = [
 name = "rust-kms-fuzz"
 version = "0.0.0"
 dependencies = [
+ "axum",
+ "hyper",
+ "hyper-util",
  "kms-audit",
  "kms-core",
  "kms-policy",
@@ -1216,6 +1219,7 @@ dependencies = [
  "libfuzzer-sys",
  "serde_json",
  "tempfile",
+ "tokio",
  "uuid",
 ]
 

@@ -14,6 +14,7 @@ const FILES: [&str; 4] = [
     "sealed.mek.shamir-escrow",
     "sealed.mek.original",
 ];
+const MAX_JOURNAL_BYTES: usize = 16 * 1024;
 type Image = [Option<String>; FILES.len()];
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,6 +53,20 @@ pub struct Journal {
     pub keyed: bool,
     old: Image,
     new: Image,
+}
+
+impl Journal {
+    /// Decode the bounded on-disk journal. Installing it requires a verified instance lock.
+    pub fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() > MAX_JOURNAL_BYTES {
+            return Err(io::Error::other("oversized journal"));
+        }
+        let journal: Self = serde_json::from_slice(bytes)?;
+        if journal.version != 1 {
+            return Err(io::Error::other("unsupported journal version"));
+        }
+        Ok(journal)
+    }
 }
 
 #[derive(Debug)]
@@ -136,15 +151,9 @@ impl Install {
         let mut bytes = Vec::new();
         kms_os::open_verified_private_file(&lock.dir().join(JOURNAL))
             .map_err(io::Error::other)?
-            .take(16385)
+            .take((MAX_JOURNAL_BYTES + 1) as u64)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > 16384 {
-            return Err(io::Error::other("oversized journal"));
-        }
-        let journal: Journal = serde_json::from_slice(&bytes)?;
-        if journal.version != 1 {
-            return Err(io::Error::other("unsupported journal version"));
-        }
+        let journal = Journal::from_bytes(&bytes)?;
         Ok(Self { lock, journal })
     }
 
@@ -169,7 +178,7 @@ impl Install {
             .target()
             .join(format!(".kms-journal-{}", Uuid::new_v4()));
         let bytes = serde_json::to_vec(&self.journal)?;
-        if bytes.len() > 16384 {
+        if bytes.len() > MAX_JOURNAL_BYTES {
             return Err(io::Error::other("oversized operation state"));
         }
         create_private(&tmp, &bytes)?;

@@ -20,8 +20,8 @@ use kms_os::{
 use kms_os::{SeccompPolicy, install_seccomp_filter};
 use kms_policy::{PolicyDoc, PqcPreset, validate_policy_set};
 use kms_seal::{
-    Argon2idSealProvider, Pbkdf2SealProvider, SealProvider, SealedMekFile, ShamirMetadata,
-    ShamirSealProvider, UnsealInput,
+    Argon2idSealProvider, MAX_SEALED_MEK_BYTES, Pbkdf2SealProvider, SealProvider, SealedMekFile,
+    ShamirMetadata, ShamirSealProvider, UnsealInput,
 };
 use kms_store::{KmsStore, META_PQC_PRESET, RecoveryVerifier, StoreError, T_POLICIES};
 use kms_transport::{
@@ -58,7 +58,6 @@ struct Args {
 
 const MAX_CONFIG_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_KEY_FILE_BYTES: u64 = 256;
-const MAX_SEALED_MEK_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -283,12 +282,10 @@ fn read_sealed_header(sealed_path: &Path) -> Result<SealedMekFile, Box<dyn std::
     let file = open_verified_private_file(sealed_path)?;
     let bytes = read_file_bytes_capped(
         file,
-        MAX_SEALED_MEK_BYTES,
+        MAX_SEALED_MEK_BYTES as u64,
         &sealed_path.display().to_string(),
     )?;
-    let sealed: SealedMekFile = serde_json::from_slice(&bytes)?;
-    sealed.validate_header()?;
-    Ok(sealed)
+    Ok(SealedMekFile::from_bytes(&bytes)?)
 }
 
 fn shamir_provider_from_sealed(sealed: &SealedMekFile) -> Result<ShamirSealProvider, String> {

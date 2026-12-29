@@ -14,9 +14,9 @@ pub use passphrase::{
     Argon2idSealProvider, PBKDF2_MAX_ITERATIONS, PBKDF2_MIN_ITERATIONS, Pbkdf2SealProvider,
 };
 pub use provider::{
-    PROVIDER_ARGON2ID_V1, PROVIDER_LINUX_TPM2_V1, PROVIDER_PBKDF2_V1, PROVIDER_SHAMIR_V1,
-    PROVIDER_WIN_CNG_PCP_V1, SEAL_FORMAT_VERSION, SEAL_MAGIC, SealError, SealProvider,
-    SealedMekFile, UnsealInput,
+    MAX_SEALED_MEK_BYTES, PROVIDER_ARGON2ID_V1, PROVIDER_LINUX_TPM2_V1, PROVIDER_PBKDF2_V1,
+    PROVIDER_SHAMIR_V1, PROVIDER_WIN_CNG_PCP_V1, SEAL_FORMAT_VERSION, SEAL_MAGIC, SealError,
+    SealProvider, SealedMekFile, UnsealInput,
 };
 pub use shamir::{SHARE_ENVELOPE_VERSION, ShamirMetadata, ShamirSealProvider};
 pub use windows_cng::{

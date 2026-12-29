@@ -1,9 +1,7 @@
 #![no_main]
 use libfuzzer_sys::fuzz_target;
 
-// Note: full raw HTTP/1.1 framing fuzzing through kms_transport::build_router requires
-// adding tokio/hyper/http-body-util to fuzz/Cargo.toml, and most internal *Req DTOs in
-// crates/kms-transport/src/router.rs are currently crate-private.
+// Raw HTTP framing and body budgets are exercised by fuzz_http_ingress.
 fuzz_target!(|data: &[u8]| {
     // Exercise all public transport request-header sanitizers, DTO parsers, auth binding
     // resolution, and X.509 certificate CN/SPKI extraction.

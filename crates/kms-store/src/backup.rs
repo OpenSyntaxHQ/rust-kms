@@ -66,6 +66,11 @@ pub struct BackupManifest {
 }
 
 impl BackupManifest {
+    /// Parse the bounded archive framing and manifest syntax without authenticating either.
+    pub fn parse_unverified(raw: &[u8]) -> Result<Self, StoreError> {
+        Ok(parse_backup_v3(raw)?.manifest)
+    }
+
     fn identity(&self, digest: [u8; 48]) -> Result<BackupIdentity, StoreError> {
         let mut tip = [0; 48];
         hex::decode_to_slice(&self.audit_tip_hash, &mut tip)

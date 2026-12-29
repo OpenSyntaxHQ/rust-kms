@@ -6,6 +6,7 @@ use uuid::Uuid;
 /// Magic header bytes identifying a `SealedMekFile`.
 pub const SEAL_MAGIC: [u8; 8] = *b"RKMSSEAL";
 pub const SEAL_FORMAT_VERSION: u16 = 1;
+pub const MAX_SEALED_MEK_BYTES: usize = 1024 * 1024;
 
 /// Provider identifiers persisted inside `SealedMekFile`.
 pub const PROVIDER_SHAMIR_V1: &str = "shamir-gf256-v1";
@@ -64,6 +65,16 @@ pub struct SealedMekFile {
 }
 
 impl SealedMekFile {
+    /// Decode a bounded on-disk header before selecting or invoking a sealing provider.
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, SealError> {
+        if bytes.len() > MAX_SEALED_MEK_BYTES {
+            return Err(SealError::InvalidFormat("oversized sealed MEK".into()));
+        }
+        let sealed: Self = serde_json::from_slice(bytes)?;
+        sealed.validate_header()?;
+        Ok(sealed)
+    }
+
     /// Computes the canonical `mek_check` commitment bound to `instance_uuid`.
     pub fn compute_mek_check(instance_uuid: Uuid, mek: &[u8; 32]) -> [u8; 48] {
         let mut buf = zeroize::Zeroizing::new(Vec::with_capacity(9 + 16 + 32));

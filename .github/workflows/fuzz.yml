@@ -1,6 +1,23 @@
 name: Fuzz
 
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/fuzz.yml'
+      - 'fuzz/**'
+      - 'crates/kms-core/**'
+      - 'crates/kms-seal/**'
+      - 'crates/kms-store/**'
+      - 'crates/kms-transport/**'
+  pull_request:
+    paths:
+      - '.github/workflows/fuzz.yml'
+      - 'fuzz/**'
+      - 'crates/kms-core/**'
+      - 'crates/kms-seal/**'
+      - 'crates/kms-store/**'
+      - 'crates/kms-transport/**'
   schedule:
     - cron: "0 2 * * 6"
   workflow_dispatch:
@@ -31,12 +48,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target:
-          - fuzz_envelope_decode
-          - fuzz_ipc_frame
-          - fuzz_policy_eval
-          - fuzz_shamir_share
-          - fuzz_audit_verify
+        target: >-
+          ${{ fromJSON(
+            (github.event_name == 'push' || github.event_name == 'pull_request')
+            && '["fuzz_http_ingress","fuzz_archive_header","fuzz_sealed_mek","fuzz_recovery_journal"]'
+            || '["fuzz_envelope_decode","fuzz_ipc_frame","fuzz_policy_eval","fuzz_shamir_share","fuzz_audit_verify","fuzz_http_ingress","fuzz_archive_header","fuzz_sealed_mek","fuzz_recovery_journal"]'
+          ) }}
     defaults:
       run:
         shell: bash
@@ -57,7 +74,7 @@ jobs:
       - name: Fuzz
         id: fuzz
         env:
-          DURATION_SECS: ${{ inputs.duration_secs || '300' }}
+          DURATION_SECS: ${{ (github.event_name == 'push' || github.event_name == 'pull_request') && '60' || inputs.duration_secs || '300' }}
           FUZZ_TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
@@ -66,6 +83,10 @@ jobs:
           esac
           corpus_dir="$(mktemp -d "$RUNNER_TEMP/$FUZZ_TARGET-corpus.XXXXXX")"
           artifact_dir="$(mktemp -d "$RUNNER_TEMP/$FUZZ_TARGET-artifacts.XXXXXX")"
+          seed_dir="fuzz/seeds/$FUZZ_TARGET"
+          if [[ -d "$seed_dir" ]]; then
+            cp -R -- "$seed_dir/." "$corpus_dir/"
+          fi
           printf 'artifact_dir=%s\n' "$artifact_dir" >> "$GITHUB_OUTPUT"
           cargo +nightly fuzz run "$FUZZ_TARGET" "$corpus_dir" \
             -- -max_total_time="$DURATION_SECS" -artifact_prefix="$artifact_dir/"

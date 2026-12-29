@@ -12,6 +12,9 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+axum = { version = "0.8.9", default-features = false }
+hyper = { version = "1.13.1", features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", features = ["service", "tokio"] }
 libfuzzer-sys = "0.4"
 kms-core = { path = "../crates/kms-core" }
 kms-policy = { path = "../crates/kms-policy" }
@@ -21,6 +24,7 @@ kms-audit = { path = "../crates/kms-audit" }
 kms-transport = { path = "../crates/kms-transport" }
 serde_json = "1.0.157"
 tempfile = "3.27.0"
+tokio = { version = "1.55.0", features = ["io-util", "macros", "rt", "time"] }
 uuid = "1.29.3"
 
 [[bin]]
@@ -54,6 +58,34 @@ bench = false
 [[bin]]
 name = "fuzz_audit_verify"
 path = "fuzz_targets/fuzz_audit_verify.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_http_ingress"
+path = "fuzz_targets/fuzz_http_ingress.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_archive_header"
+path = "fuzz_targets/fuzz_archive_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sealed_mek"
+path = "fuzz_targets/fuzz_sealed_mek.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_recovery_journal"
+path = "fuzz_targets/fuzz_recovery_journal.rs"
 test = false
 doc = false
 bench = false

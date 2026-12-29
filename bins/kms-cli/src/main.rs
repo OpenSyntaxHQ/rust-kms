@@ -2190,8 +2190,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             if manifest.audit_hmac_enabled && audit_key.is_none() {
                 return Err("backup requires its audit HMAC key".into());
             }
-            let sealed: SealedMekFile = serde_json::from_slice(reader.sealed_mek())?;
-            sealed.validate_header()?;
+            let sealed = SealedMekFile::from_bytes(reader.sealed_mek())?;
             if sealed.instance_uuid != manifest.instance_uuid {
                 return Err("backup seal instance mismatch".into());
             }

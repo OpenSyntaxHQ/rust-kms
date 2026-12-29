@@ -4,7 +4,7 @@ use kms_audit::{
 };
 use kms_core::{DerivedSubkeys, derive_mek_subkeys};
 use kms_os::offline::{InstanceLock, create_private};
-use kms_seal::SealedMekFile;
+use kms_seal::{MAX_SEALED_MEK_BYTES, SealedMekFile};
 use kms_store::{
     BackupIdentity, InvocationLedger, KmsStore, MAX_RECOVERY_EVIDENCE_BYTES,
     install::{Install, Kind, Phase},
@@ -33,11 +33,10 @@ pub(super) fn read_seal(path: &Path) -> Result<SealedMekFile> {
 fn read_seal_with_bytes(path: &Path) -> Result<(SealedMekFile, zeroize::Zeroizing<Vec<u8>>)> {
     let bytes = super::read_capped_bytes(
         kms_os::open_verified_private_file(path)?,
-        1024 * 1024,
+        MAX_SEALED_MEK_BYTES as u64,
         "sealed MEK",
     )?;
-    let sealed: SealedMekFile = serde_json::from_slice(&bytes)?;
-    sealed.validate_header()?;
+    let sealed = SealedMekFile::from_bytes(&bytes)?;
     Ok((sealed, bytes))
 }
 
