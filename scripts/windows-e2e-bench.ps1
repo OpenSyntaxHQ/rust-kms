@@ -7,7 +7,8 @@ param(
     [Parameter(Mandatory)] [string] $Output,
     [Parameter(Mandatory)] [ValidateSet('smoke', 'full')] [string] $Mode,
     [switch] $InvocationLedger,
-    [switch] $BackupOnly
+    [switch] $BackupOnly,
+    [switch] $RotationOnly
 )
 
 Set-StrictMode -Version Latest
@@ -379,7 +380,7 @@ try {
     }
     $metadataPath = Join-Path $outputDir 'metadata.json'
     [IO.File]::WriteAllText($metadataPath, ($metadata | ConvertTo-Json -Depth 4))
-    $workloads = if ($BackupOnly) { @('backup-seed', 'backup-recipient') } else {
+    $workloads = if ($RotationOnly) { @('rotation') } elseif ($BackupOnly) { @('backup-seed', 'backup-recipient') } else {
         @('traffic', 'backup-seed', 'backup-recipient')
     }
     foreach ($workload in $workloads) {

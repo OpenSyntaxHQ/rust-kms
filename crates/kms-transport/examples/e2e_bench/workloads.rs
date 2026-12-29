@@ -91,6 +91,7 @@ impl Mode {
 
 pub enum Workload {
     Traffic,
+    Rotation,
     SeedBackup,
     RecipientBackup,
 }
@@ -99,6 +100,7 @@ impl Workload {
     pub fn parse(input: &str) -> Result<Self, Error> {
         match input {
             "traffic" => Ok(Self::Traffic),
+            "rotation" => Ok(Self::Rotation),
             "backup-seed" => Ok(Self::SeedBackup),
             "backup-recipient" => Ok(Self::RecipientBackup),
             _ => Err("unknown Windows benchmark workload".into()),
@@ -118,9 +120,12 @@ impl Workload {
         evidence: &mut Evidence,
     ) -> Result<(), Error> {
         let ipc = Session::login(ipc, "ipc").await?;
-        ipc.create_key(SIGN_KEY, "ML-DSA-65", "sign-verify").await?;
-        ipc.create_key(ENCRYPT_KEY, "AES-256-GCM", "encrypt-decrypt")
-            .await?;
+        if !matches!(self, Self::Rotation) {
+            ipc.create_key(SIGN_KEY, "ML-DSA-65", "sign-verify").await?;
+            ipc.create_key(ENCRYPT_KEY, "AES-256-GCM", "encrypt-decrypt")
+                .await?;
+        }
+        let mtls = Session::login(mtls, "mtls").await?;
         let mut matrix = Matrix {
             mode,
             process,
@@ -128,8 +133,10 @@ impl Workload {
         };
         match self {
             Self::Traffic => {
-                let mtls = Session::login(mtls, "mtls").await?;
                 matrix.traffic(&ipc, &mtls, address, certs).await?;
+            }
+            Self::Rotation => {
+                matrix.rotations(&ipc, &mtls).await?;
             }
             Self::SeedBackup | Self::RecipientBackup => {
                 let kind = if matches!(self, Self::SeedBackup) {
@@ -137,7 +144,6 @@ impl Workload {
                 } else {
                     "pq-hpke"
                 };
-                let mtls = Session::login(mtls, "mtls").await?;
                 matrix.backups(&ipc, &mtls, backup_dir, kind).await?;
             }
         }

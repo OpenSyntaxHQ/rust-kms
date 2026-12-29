@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Linux Criterion, Windows end-to-end, or Windows backup comparison"
+        description: "Linux Criterion, Windows end-to-end, or a focused Windows comparison"
         required: false
         default: "smoke"
         type: choice
-        options: [smoke, full, windows-smoke, windows-full, windows-backup]
+        options: [smoke, full, windows-smoke, windows-full, windows-backup, windows-rotation]
 
 permissions: {}
 
@@ -70,7 +70,7 @@ jobs:
 
   windows-end-to-end:
     name: Windows end-to-end / x64
-    if: inputs.mode == 'windows-smoke' || inputs.mode == 'windows-full' || inputs.mode == 'windows-backup'
+    if: startsWith(inputs.mode, 'windows-')
     runs-on: windows-2025
     timeout-minutes: 330
     permissions:
@@ -79,10 +79,10 @@ jobs:
       run:
         shell: pwsh
     env:
-      FIRST_REF: ${{ inputs.mode == 'windows-backup' && '33bc4781d381751657579dc9e198c3b7af1ec6a5' || '81efd3d1a4c838a359757b32f2c40d007ef71bd7' }}
-      SECOND_REF: ${{ inputs.mode == 'windows-backup' && github.sha || '3791b22bc083c6a915397ac62500bffb7a4bd7d4' }}
-      FIRST_LABEL: ${{ inputs.mode == 'windows-backup' && 'baseline' || 'audited' }}
-      SECOND_LABEL: ${{ inputs.mode == 'windows-backup' && 'current' || 'correctness' }}
+      FIRST_REF: ${{ inputs.mode == 'windows-rotation' && '5b1bca977c5213b8fd8c3853a3216b9fbf143536' || inputs.mode == 'windows-backup' && '33bc4781d381751657579dc9e198c3b7af1ec6a5' || '81efd3d1a4c838a359757b32f2c40d007ef71bd7' }}
+      SECOND_REF: ${{ contains(fromJSON('["windows-backup", "windows-rotation"]'), inputs.mode) && github.sha || '3791b22bc083c6a915397ac62500bffb7a4bd7d4' }}
+      FIRST_LABEL: ${{ contains(fromJSON('["windows-backup", "windows-rotation"]'), inputs.mode) && 'baseline' || 'audited' }}
+      SECOND_LABEL: ${{ contains(fromJSON('["windows-backup", "windows-rotation"]'), inputs.mode) && 'current' || 'correctness' }}
       TARGET: x86_64-pc-windows-msvc
     steps:
       - name: Check out benchmark driver
@@ -158,11 +158,12 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $mode = if ($env:MODE -eq 'windows-smoke') { 'smoke' } else { 'full' }
           $backupOnly = $env:MODE -eq 'windows-backup'
+          $rotationOnly = $env:MODE -eq 'windows-rotation'
           $output = Join-Path $env:RUNNER_TEMP 'kms-e2e-results'
           $harness = Join-Path $PWD "harness/target/$env:TARGET/release/examples/e2e_bench.exe"
           $failed = $false
           $revisions = @(
-              @{dir='first'; sha=$env:FIRST_REF; label=$env:FIRST_LABEL; ledger=$backupOnly},
+              @{dir='first'; sha=$env:FIRST_REF; label=$env:FIRST_LABEL; ledger=($backupOnly -or $rotationOnly)},
               @{dir='second'; sha=$env:SECOND_REF; label=$env:SECOND_LABEL; ledger=$true}
           )
           foreach ($item in $revisions) {
@@ -171,6 +172,7 @@ jobs:
                   '-Output', (Join-Path $output $item.label), '-Mode', $mode)
               if ($item.ledger) { $arguments += '-InvocationLedger' }
               if ($backupOnly) { $arguments += '-BackupOnly' }
+              if ($rotationOnly) { $arguments += '-RotationOnly' }
               pwsh -NoLogo -NoProfile -File harness/scripts/windows-e2e-bench.ps1 @arguments
               if ($LASTEXITCODE -ne 0) { $failed = $true }
           }
