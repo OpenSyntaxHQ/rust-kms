@@ -5,10 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use kms_core::{
-    AEAD_NONCE_LEN, AlgId, DerivedSubkeys, EncryptionContext, KmsEnvelopeV1, StoredKemSecret,
-    StoredSigningSecret, aes256_gcm_open_raw, aes256_gcm_seal_raw, ct_eq, fill_random,
-    hkdf_sha384_locked, hpke_open_secret, hpke_seal_to_public, random_locked, sha384,
-    sha384_reader, sign_message, verify_signature,
+    AEAD_NONCE_LEN, AEAD_TAG_LEN, Aes256GcmKey, AlgId, DerivedSubkeys, EncryptionContext,
+    KmsEnvelopeV1, StoredKemSecret, StoredSigningSecret, ct_eq, fill_random, hkdf_sha384_locked,
+    hpke_open_secret, hpke_seal_to_public, random_locked, sha384, sha384_reader, sign_message,
+    verify_signature,
 };
 use redb::backends::FileBackend;
 use redb::{
@@ -17,6 +17,7 @@ use redb::{
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::schema::{
     SCHEMA_VERSION, T_ALIASES, T_KEY_VERSION_META, T_KEY_VERSIONS, T_KEYS, T_KV_SECRETS, T_LEASES,
@@ -145,12 +146,12 @@ struct ParsedBackupV3<'a> {
     ct_bytes: &'a [u8],
 }
 
-fn read_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, StoreError> {
+fn read_file_capped(path: &Path, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>, StoreError> {
     #[cfg(unix)]
-    let file = kms_os::open_file_nofollow(path, std::fs::OpenOptions::new().read(true))
+    let mut file = kms_os::open_file_nofollow(path, std::fs::OpenOptions::new().read(true))
         .map_err(|e| StoreError::Io(std::io::Error::other(e.to_string())))?;
     #[cfg(not(unix))]
-    let file = std::fs::File::open(path)?;
+    let mut file = std::fs::File::open(path)?;
 
     let len = usize::try_from(file.metadata()?.len())
         .map_err(|_| StoreError::Io(std::io::Error::other("file size overflows usize")))?;
@@ -160,15 +161,16 @@ fn read_file_capped(path: &Path, max_bytes: usize) -> Result<Vec<u8>, StoreError
             path.display()
         ))));
     }
-    let mut buf = Vec::with_capacity(len);
-    file.take(max_bytes as u64 + 1).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(StoreError::Io(std::io::Error::other(format!(
-            "file `{}` grew beyond max backup cap ({max_bytes} bytes)",
-            path.display()
-        ))));
+    let mut buf = Zeroizing::new(Vec::new());
+    buf.try_reserve_exact(len).map_err(std::io::Error::other)?;
+    buf.resize(len, 0);
+    file.read_exact(&mut buf)?;
+    let mut extra = Zeroizing::new([0u8; 1]);
+    match file.read_exact(extra.as_mut()) {
+        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(buf),
+        Err(error) => Err(error.into()),
+        Ok(()) => Err(std::io::Error::other("backup input grew while reading").into()),
     }
-    Ok(buf)
 }
 
 fn sync_dir(dir: &Path) -> Result<(), StoreError> {
@@ -512,7 +514,7 @@ fn snapshot_db_bytes(
     snap_parent: &Path,
     limit: usize,
     after_read: impl FnOnce() -> Result<(), StoreError>,
-) -> Result<(Vec<u8>, LedgerWatermark), StoreError> {
+) -> Result<(Zeroizing<Vec<u8>>, LedgerWatermark), StoreError> {
     let snap_path = snap_parent.join(format!(".rust-kms-snap-{}.redb", Uuid::new_v4()));
     let file = kms_os::offline::create_private_file(&snap_path)?;
     let _guard = TempSnapGuard(snap_path.clone());
@@ -586,7 +588,7 @@ fn create_backup(
     audit_seq: u64,
     audit_tip_hash: String,
     options: BackupOptions<'_>,
-    snapshot: impl FnOnce(&KmsStore, &Path) -> Result<(Vec<u8>, LedgerWatermark), StoreError>,
+    snapshot: impl FnOnce(&KmsStore, &Path) -> Result<(Zeroizing<Vec<u8>>, LedgerWatermark), StoreError>,
 ) -> Result<CreatedBackup, StoreError> {
     let _creation = store
         .backup_creation
@@ -621,7 +623,7 @@ fn create_backup(
         .or_else(|| db_path.parent().filter(|p| !p.as_os_str().is_empty()))
         .unwrap_or_else(|| Path::new("."));
     store.checkpoint_invocation_ledger()?;
-    let (db_bytes, ledger_watermark) = snapshot(store, snap_parent)?;
+    let (mut db_bytes, ledger_watermark) = snapshot(store, snap_parent)?;
     let sealed_mek_bytes = read_file_capped(sealed_mek_path, MAX_SEALED_MEK_LEN)?;
     let now = kms_os::unix_now_secs();
 
@@ -749,16 +751,17 @@ fn create_backup(
         Some(cek) => cek,
         None => derive_backup_enc_key(store.subkeys().backup_kek_seed.as_bytes(), &manifest)?,
     };
-    let ct = aes256_gcm_seal_raw(derived_key.as_bytes(), &nonce, &header, &db_bytes)?;
-    let ct_len = u64::try_from(ct.len())
-        .map_err(|_| StoreError::Io(std::io::Error::other("backup payload too large")))?
-        .to_be_bytes();
+    // The tag stays separate so sealing and writing never grow the payload allocation.
+    let key = Aes256GcmKey::new(derived_key.as_bytes())?;
+    let tag = key.seal_in_place(&nonce, &header, &mut db_bytes)?;
+    let ct_len = (db_bytes.len() as u64 + AEAD_TAG_LEN as u64).to_be_bytes();
     let identity = manifest.identity(sha384_reader(
         header
             .as_slice()
             .chain(nonce.as_slice())
             .chain(ct_len.as_slice())
-            .chain(ct.as_slice()),
+            .chain(db_bytes.as_slice())
+            .chain(tag.as_slice()),
     )?)?;
 
     let parent = output_path
@@ -776,7 +779,9 @@ fn create_backup(
         f.write_all(&header)?;
         f.write_all(&nonce)?;
         f.write_all(&ct_len)?;
-        f.write_all(&ct)?;
+        f.write_all(&db_bytes)?;
+        f.write_all(&tag)?;
+        drop(db_bytes);
         f.sync_all()?;
         drop(f);
         if let Some(dir) = options.identity_dir {
@@ -820,29 +825,30 @@ fn create_backup(
 }
 
 fn stage_restore_files(
-    parsed: &ParsedBackupV3<'_>,
+    manifest: &BackupManifest,
+    sealed_mek: &[u8],
     db_bytes: &[u8],
     staging_dir: &Path,
 ) -> Result<(), StoreError> {
     if !ct_eq(
         hex::encode(sha384(db_bytes)).as_bytes(),
-        parsed.manifest.db_sha384.as_bytes(),
+        manifest.db_sha384.as_bytes(),
     ) || !ct_eq(
-        hex::encode(sha384(parsed.sealed_mek_bytes)).as_bytes(),
-        parsed.manifest.sealed_mek_sha384.as_bytes(),
+        hex::encode(sha384(sealed_mek)).as_bytes(),
+        manifest.sealed_mek_sha384.as_bytes(),
     ) {
         return Err(StoreError::MetaMacMismatch(
             "backup payload SHA-384 mismatch".into(),
         ));
     }
     write_file_atomic_exclusive(&staging_dir.join("state.redb"), db_bytes)?;
-    write_file_atomic_exclusive(&staging_dir.join("sealed.mek"), parsed.sealed_mek_bytes)?;
+    write_file_atomic_exclusive(&staging_dir.join("sealed.mek"), sealed_mek)?;
     Ok(())
 }
 
 /// A bounded archive image shared by preflight and payload verification.
 pub struct BackupReader {
-    bytes: Vec<u8>,
+    bytes: Zeroizing<Vec<u8>>,
     manifest: BackupManifest,
     sealed: Vec<u8>,
     identity: BackupIdentity,
@@ -942,22 +948,17 @@ impl BackupReader {
     }
 
     fn stage(
-        &self,
+        &mut self,
         unlock: Unlock<'_>,
         dir: &Path,
         ledger: &InvocationLedger,
     ) -> Result<(), StoreError> {
         ensure_dir_empty(dir)?;
         let parsed = parse_backup_v3(&self.bytes)?;
-        let plain = match unlock {
+        let key = match unlock {
             Unlock::Seed(seed) if self.manifest.backup_mode == BACKUP_MODE_MEK_SEED => {
                 let key = derive_backup_enc_key(seed, &self.manifest)?;
-                aes256_gcm_open_raw(
-                    key.as_bytes(),
-                    &parsed.nonce,
-                    parsed.aad_bytes,
-                    parsed.ct_bytes,
-                )?
+                Aes256GcmKey::new(key.as_bytes())?
             }
             Unlock::Recipient(secret)
                 if self.manifest.recipient_kem_alg.as_deref() == Some(secret.alg_id.as_str()) =>
@@ -973,7 +974,7 @@ impl BackupReader {
                     .as_slice()
                     .try_into()
                     .map_err(|_| StoreError::MetaMacMismatch("invalid CEK length".into()))?;
-                aes256_gcm_open_raw(key, &parsed.nonce, parsed.aad_bytes, parsed.ct_bytes)?
+                Aes256GcmKey::new(key)?
             }
             _ => {
                 return Err(StoreError::MetaMacMismatch(
@@ -981,13 +982,20 @@ impl BackupReader {
                 ));
             }
         };
+        let aad_len = parsed.aad_bytes.len();
+        let payload_start = self.bytes.len() - parsed.ct_bytes.len();
+        let nonce = parsed.nonce;
+        // Keep the authenticated outer header and encrypted payload in disjoint
+        // slices of the same allocation. AWS-LC authenticates before release.
+        let (header, ciphertext) = self.bytes.split_at_mut(payload_start);
+        let plain = key.open_in_place(&nonce, &header[..aad_len], ciphertext)?;
         ledger.require(self.manifest.instance_uuid, self.manifest.ledger_watermark)?;
-        stage_restore_files(&parsed, &plain, dir)
+        stage_restore_files(&self.manifest, &self.sealed, plain, dir)
     }
 
     /// Verify the archive and the authenticated store in the private installation workspace.
     pub fn stage_verified(
-        &self,
+        mut self,
         op: &crate::install::Install,
         keys: DerivedSubkeys,
         recipient: Option<&StoredKemSecret>,
@@ -1010,6 +1018,7 @@ impl BackupReader {
         );
         let staging = op.stage();
         self.stage(unlock, &staging, &ledger)?;
+        drop(self.bytes);
         KmsStore::open_restored(
             &staging.join("state.redb"),
             keys,
@@ -1053,7 +1062,8 @@ impl BackupReader {
         ledger_path: &Path,
     ) -> Result<(BackupManifest, KmsStore), StoreError> {
         self.verify_identity(expected)?;
-        let ledger = InvocationLedger::open(ledger_path, self.manifest.instance_uuid, &keys)?;
+        let manifest = self.manifest.clone();
+        let ledger = InvocationLedger::open(ledger_path, manifest.instance_uuid, &keys)?;
         let mut op = self.begin(dir, expected)?;
         let staged = match self.stage_verified(&op, keys, recipient, Arc::clone(&ledger)) {
             Ok(store) => store,
@@ -1074,7 +1084,7 @@ impl BackupReader {
                 &ledger,
             )
             .map_err(std::io::Error::other)?;
-            if uuid != self.manifest.instance_uuid {
+            if uuid != manifest.instance_uuid {
                 return Err(std::io::Error::other(
                     "installed database identity mismatch",
                 ));
@@ -1083,7 +1093,7 @@ impl BackupReader {
         })?;
         let lock = op.finish()?;
         let store = KmsStore::open_with_ledger(&lock.dir().join("state.redb"), keys, ledger)?;
-        Ok((self.manifest, store))
+        Ok((manifest, store))
     }
 }
 
@@ -1113,6 +1123,42 @@ pub fn restore_encrypted_backup_pq_hpke_verified(
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a disposable 512 MiB payload and its encrypted file"]
+    fn near_cap_backup_payload_seals_and_opens_in_its_read_allocation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        kms_os::set_private_path_permissions(dir.path(), 0o700)?;
+        let snapshot = dir.path().join("synthetic.redb");
+        let mut file = kms_os::offline::create_private_file(&snapshot)?;
+        file.write_all(b"synthetic payload")?;
+        file.set_len(MAX_BACKUP_DB_BYTES as u64)?;
+        drop(file);
+
+        let key = Aes256GcmKey::new(&[0x34; 32])?;
+        let nonce = [0x45; AEAD_NONCE_LEN];
+        let aad = b"synthetic backup header";
+        let mut db = read_file_capped(&snapshot, MAX_BACKUP_DB_BYTES)?;
+        let addr = db.as_ptr();
+        let tag = key.seal_in_place(&nonce, aad, &mut db)?;
+        assert_eq!(db.as_ptr(), addr);
+        let encrypted = dir.path().join("payload-with-tag");
+        let mut file = kms_os::offline::create_private_file(&encrypted)?;
+        file.write_all(&db)?;
+        file.write_all(&tag)?;
+        drop(db);
+        drop(file);
+
+        let mut archive = read_file_capped(&encrypted, MAX_BACKUP_DB_BYTES + AEAD_TAG_LEN)?;
+        let addr = archive.as_ptr();
+        let plain = key.open_in_place(&nonce, aad, &mut archive)?;
+        assert_eq!(plain.as_ptr(), addr);
+        assert_eq!(plain.len(), MAX_BACKUP_DB_BYTES);
+        assert!(plain.starts_with(b"synthetic payload"));
+        assert_eq!(plain.last(), Some(&0));
+        Ok(())
+    }
 
     #[test]
     fn snapshot_capacity_is_enforced_before_exceeding_the_file_limit()

@@ -345,6 +345,26 @@ mod tests {
             )
             .is_err()
         );
+        // Even with matching outer identity, a bad AEAD tag cannot publish plaintext.
+        let mut tampered_identity = manifest.identity.clone();
+        tampered_identity.archive_sha384 = hex::encode(kms_core::sha384(&tampered));
+        assert!(matches!(
+            restore_encrypted_backup_verified(
+                &bad_path,
+                derive_mek_subkeys(&mek, uuid.as_bytes())?,
+                empty_tamper_dst.path(),
+                None,
+                &tampered_identity,
+                &ledger_path,
+            ),
+            Err(StoreError::Crypto(kms_core::CoreError::AuthTagMismatch))
+        ));
+        let truncated = bak_dir.path().join("truncated.rkmsbak");
+        std::fs::write(&truncated, &tampered[..last])?;
+        assert!(matches!(
+            BackupReader::open(&truncated, None),
+            Err(StoreError::MetaMacMismatch(_))
+        ));
         for entry in std::fs::read_dir(empty_tamper_dst.path())? {
             assert_eq!(entry?.file_name(), kms_os::offline::LOCK);
         }

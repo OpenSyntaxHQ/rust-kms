@@ -42,6 +42,59 @@ impl Aes256GcmKey {
     ) -> Result<Zeroizing<Vec<u8>>, CoreError> {
         aes256_gcm_open_raw_with_key(&self.0, nonce_bytes, aad, ciphertext_and_tag)
     }
+
+    /// Seals a caller-owned mutable buffer and returns the separate authentication tag.
+    /// Use a zeroizing buffer and discard it on failure.
+    pub fn seal_in_place(
+        &self,
+        nonce: &[u8; AEAD_NONCE_LEN],
+        aad: &[u8],
+        plaintext: &mut [u8],
+    ) -> Result<[u8; AEAD_TAG_LEN], CoreError> {
+        aes256_gcm_seal_in_place(&self.0, nonce, aad, plaintext)
+    }
+
+    /// Opens authenticated ciphertext in the same buffer and returns the plaintext slice.
+    /// Use a zeroizing buffer and discard it on failure.
+    pub fn open_in_place<'buf>(
+        &self,
+        nonce: &[u8; AEAD_NONCE_LEN],
+        aad: &[u8],
+        ciphertext_and_tag: &'buf mut [u8],
+    ) -> Result<&'buf [u8], CoreError> {
+        aes256_gcm_open_in_place(&self.0, nonce, aad, ciphertext_and_tag)
+    }
+}
+
+fn aes256_gcm_seal_in_place(
+    key: &LessSafeKey,
+    nonce: &[u8; AEAD_NONCE_LEN],
+    aad: &[u8],
+    plaintext: &mut [u8],
+) -> Result<[u8; AEAD_TAG_LEN], CoreError> {
+    let tag = key
+        .seal_in_place_separate_tag(
+            Nonce::assume_unique_for_key(*nonce),
+            Aad::from(aad),
+            plaintext,
+        )
+        .map_err(|_| CoreError::CryptoFailed)?;
+    tag.as_ref().try_into().map_err(|_| CoreError::CryptoFailed)
+}
+
+fn aes256_gcm_open_in_place<'buf>(
+    key: &LessSafeKey,
+    nonce: &[u8; AEAD_NONCE_LEN],
+    aad: &[u8],
+    ciphertext_and_tag: &'buf mut [u8],
+) -> Result<&'buf [u8], CoreError> {
+    key.open_in_place(
+        Nonce::assume_unique_for_key(*nonce),
+        Aad::from(aad),
+        ciphertext_and_tag,
+    )
+    .map(|plain| &*plain)
+    .map_err(|_| CoreError::AuthTagMismatch)
 }
 
 /// Low-level AES-256-GCM seal using a pre-built [`LessSafeKey`] (avoids per-call key schedule).
@@ -51,13 +104,10 @@ pub fn aes256_gcm_seal_raw_with_key(
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, CoreError> {
-    let nonce = Nonce::assume_unique_for_key(*nonce_bytes);
     let mut buf = Zeroizing::new(Vec::with_capacity(plaintext.len() + AEAD_TAG_LEN));
     buf.extend_from_slice(plaintext);
-    let tag = lsk
-        .seal_in_place_separate_tag(nonce, Aad::from(aad), buf.as_mut_slice())
-        .map_err(|_| CoreError::CryptoFailed)?;
-    buf.extend_from_slice(tag.as_ref());
+    let tag = aes256_gcm_seal_in_place(lsk, nonce_bytes, aad, buf.as_mut_slice())?;
+    buf.extend_from_slice(&tag);
     Ok(std::mem::take(&mut *buf))
 }
 
@@ -71,12 +121,8 @@ pub fn aes256_gcm_open_raw_with_key(
     if ciphertext_and_tag.len() < AEAD_TAG_LEN {
         return Err(CoreError::AuthTagMismatch);
     }
-    let nonce = Nonce::assume_unique_for_key(*nonce_bytes);
     let mut buf = Zeroizing::new(ciphertext_and_tag.to_vec());
-    let plain_len = lsk
-        .open_in_place(nonce, Aad::from(aad), buf.as_mut_slice())
-        .map_err(|_| CoreError::AuthTagMismatch)?
-        .len();
+    let plain_len = aes256_gcm_open_in_place(lsk, nonce_bytes, aad, buf.as_mut_slice())?.len();
     buf.truncate(plain_len);
     Ok(buf)
 }

@@ -2230,6 +2230,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
                 None => None,
             };
             let uuid = manifest.instance_uuid;
+            let audit_seq = manifest.audit_seq;
             let lock = recovery::lock_target(&target_dir)?;
             let ledger_path = kms_os::offline::private_file_path_outside(
                 &invocation_ledger_path,
@@ -2291,8 +2292,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
             writeln!(
                 std::io::stdout().lock(),
-                "RESTORE VERIFIED for instance_uuid={uuid} audit_seq={}",
-                manifest.audit_seq
+                "RESTORE VERIFIED for instance_uuid={uuid} audit_seq={audit_seq}"
             )
             .map_err(|e| {
                 format!("instance {uuid} restored, could not write the confirmation: {e}")
