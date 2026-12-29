@@ -4,11 +4,11 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "Linux Criterion smoke/full or Windows end-to-end smoke/full"
+        description: "Linux Criterion, Windows end-to-end, or Windows backup comparison"
         required: false
         default: "smoke"
         type: choice
-        options: [smoke, full, windows-smoke, windows-full]
+        options: [smoke, full, windows-smoke, windows-full, windows-backup]
 
 permissions: {}
 
@@ -70,7 +70,7 @@ jobs:
 
   windows-end-to-end:
     name: Windows end-to-end / x64
-    if: inputs.mode == 'windows-smoke' || inputs.mode == 'windows-full'
+    if: inputs.mode == 'windows-smoke' || inputs.mode == 'windows-full' || inputs.mode == 'windows-backup'
     runs-on: windows-2025
     timeout-minutes: 330
     permissions:
@@ -79,8 +79,10 @@ jobs:
       run:
         shell: pwsh
     env:
-      AUDITED: 81efd3d1a4c838a359757b32f2c40d007ef71bd7
-      CORRECTNESS: 3791b22bc083c6a915397ac62500bffb7a4bd7d4
+      FIRST_REF: ${{ inputs.mode == 'windows-backup' && '33bc4781d381751657579dc9e198c3b7af1ec6a5' || '81efd3d1a4c838a359757b32f2c40d007ef71bd7' }}
+      SECOND_REF: ${{ inputs.mode == 'windows-backup' && github.sha || '3791b22bc083c6a915397ac62500bffb7a4bd7d4' }}
+      FIRST_LABEL: ${{ inputs.mode == 'windows-backup' && 'baseline' || 'audited' }}
+      SECOND_LABEL: ${{ inputs.mode == 'windows-backup' && 'current' || 'correctness' }}
       TARGET: x86_64-pc-windows-msvc
     steps:
       - name: Check out benchmark driver
@@ -88,18 +90,18 @@ jobs:
         with:
           persist-credentials: false
           path: harness
-      - name: Check out audited sources
+      - name: Check out first release revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.AUDITED }}
+          ref: ${{ env.FIRST_REF }}
           persist-credentials: false
-          path: audited
-      - name: Check out correctness sources
+          path: first
+      - name: Check out second release revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ env.CORRECTNESS }}
+          ref: ${{ env.SECOND_REF }}
           persist-credentials: false
-          path: correctness
+          path: second
       - name: Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
@@ -128,17 +130,19 @@ jobs:
               run_id = $env:GITHUB_RUN_ID
               run_attempt = $env:GITHUB_RUN_ATTEMPT
               harness_commit = (git -C harness rev-parse HEAD)
-              audited_commit = (git -C audited rev-parse HEAD)
-              correctness_commit = (git -C correctness rev-parse HEAD)
           }
-          if ($toolchain.audited_commit -cne $env:AUDITED -or $toolchain.correctness_commit -cne $env:CORRECTNESS) {
+          $first = git -C first rev-parse HEAD
+          $second = git -C second rev-parse HEAD
+          if ($first -cne $env:FIRST_REF -or $second -cne $env:SECOND_REF) {
               throw 'The measured sources do not match their pinned revisions.'
           }
-          $toolchain.audited_lock_sha256 = (Get-FileHash audited/Cargo.lock).Hash
-          $toolchain.correctness_lock_sha256 = (Get-FileHash correctness/Cargo.lock).Hash
+          $toolchain["$($env:FIRST_LABEL)_commit"] = $first
+          $toolchain["$($env:SECOND_LABEL)_commit"] = $second
+          $toolchain["$($env:FIRST_LABEL)_lock_sha256"] = (Get-FileHash first/Cargo.lock).Hash
+          $toolchain["$($env:SECOND_LABEL)_lock_sha256"] = (Get-FileHash second/Cargo.lock).Hash
           $toolchain.harness_lock_sha256 = (Get-FileHash harness/Cargo.lock).Hash
           $toolchain | ConvertTo-Json | Set-Content (Join-Path $output 'toolchain.json')
-          foreach ($revision in 'audited', 'correctness') {
+          foreach ($revision in 'first', 'second') {
               Push-Location $revision
               try { cargo build --release --locked --target $env:TARGET -p kms-daemon -p kms-cli }
               finally { Pop-Location }
@@ -152,14 +156,22 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $false
-          $mode = if ($env:MODE -eq 'windows-full') { 'full' } else { 'smoke' }
+          $mode = if ($env:MODE -eq 'windows-smoke') { 'smoke' } else { 'full' }
+          $backupOnly = $env:MODE -eq 'windows-backup'
           $output = Join-Path $env:RUNNER_TEMP 'kms-e2e-results'
           $harness = Join-Path $PWD "harness/target/$env:TARGET/release/examples/e2e_bench.exe"
           $failed = $false
-          foreach ($item in @(@{dir='audited'; sha=$env:AUDITED}, @{dir='correctness'; sha=$env:CORRECTNESS})) {
+          $revisions = @(
+              @{dir='first'; sha=$env:FIRST_REF; label=$env:FIRST_LABEL; ledger=$backupOnly},
+              @{dir='second'; sha=$env:SECOND_REF; label=$env:SECOND_LABEL; ledger=$true}
+          )
+          foreach ($item in $revisions) {
               $bin = Join-Path $PWD "$($item.dir)/target/$env:TARGET/release"
-              pwsh -NoLogo -NoProfile -File harness/scripts/windows-e2e-bench.ps1 -Revision $item.sha `
-                  -Bin $bin -Harness $harness -Output (Join-Path $output $item.dir) -Mode $mode
+              $arguments = @('-Revision', $item.sha, '-Bin', $bin, '-Harness', $harness,
+                  '-Output', (Join-Path $output $item.label), '-Mode', $mode)
+              if ($item.ledger) { $arguments += '-InvocationLedger' }
+              if ($backupOnly) { $arguments += '-BackupOnly' }
+              pwsh -NoLogo -NoProfile -File harness/scripts/windows-e2e-bench.ps1 @arguments
               if ($LASTEXITCODE -ne 0) { $failed = $true }
           }
           if ($failed) { exit 1 }

@@ -1,21 +1,19 @@
 #Requires -Version 7.2
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)] [ValidateSet(
-        '81efd3d1a4c838a359757b32f2c40d007ef71bd7',
-        '3791b22bc083c6a915397ac62500bffb7a4bd7d4'
-    )] [string] $Revision,
+    [Parameter(Mandatory)] [ValidatePattern('\A[0-9a-fA-F]{40}\z')] [string] $Revision,
     [Parameter(Mandatory)] [string] $Bin,
     [Parameter(Mandatory)] [string] $Harness,
     [Parameter(Mandatory)] [string] $Output,
-    [Parameter(Mandatory)] [ValidateSet('smoke', 'full')] [string] $Mode
+    [Parameter(Mandatory)] [ValidateSet('smoke', 'full')] [string] $Mode,
+    [switch] $InvocationLedger,
+    [switch] $BackupOnly
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $Revision = $Revision.ToLowerInvariant()
 $Mode = $Mode.ToLowerInvariant()
-$currentFormat = $Revision -eq '3791b22bc083c6a915397ac62500bffb7a4bd7d4'
 
 function Assert-PlainDirectory([string] $Path) {
     $item = Get-Item -LiteralPath $Path -Force
@@ -201,7 +199,7 @@ actions = ["*"]
         )
         $initArgs = @('init', '--data-dir', $data, '--audit-dir', $audit, '--threshold', '3', '--shares', '5',
             '--pqc-preset', 'pq-hybrid', '--shares-output-file', $shares)
-        if ($currentFormat) {
+        if ($InvocationLedger) {
             $settings += "invocation_ledger_path = $(Toml-String $ledger)", "backup_identity_dir = $(Toml-String $identities)"
             $initArgs += '--invocation-ledger-path', $ledger
         }
@@ -381,7 +379,10 @@ try {
     }
     $metadataPath = Join-Path $outputDir 'metadata.json'
     [IO.File]::WriteAllText($metadataPath, ($metadata | ConvertTo-Json -Depth 4))
-    foreach ($workload in @('traffic', 'backup-seed', 'backup-recipient')) {
+    $workloads = if ($BackupOnly) { @('backup-seed', 'backup-recipient') } else {
+        @('traffic', 'backup-seed', 'backup-recipient')
+    }
+    foreach ($workload in $workloads) {
         try {
             Invoke-Workload $workload
             $metadata.workloads[$workload] = @{ result = 'completed' }
