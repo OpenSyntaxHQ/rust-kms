@@ -37,6 +37,8 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
+  # Newer nightly 543beefeb rejects asn1-rs 0.7.2 with E0308.
+  FUZZ_TOOLCHAIN: nightly-2026-12-21
 
 jobs:
   fuzz:
@@ -65,7 +67,7 @@ jobs:
       - name: Rust
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
         with:
-          toolchain: nightly
+          toolchain: ${{ env.FUZZ_TOOLCHAIN }}
       - name: Install cargo-fuzz
         run: |
           sudo apt-get update
@@ -88,7 +90,7 @@ jobs:
             cp -R -- "$seed_dir/." "$corpus_dir/"
           fi
           printf 'artifact_dir=%s\n' "$artifact_dir" >> "$GITHUB_OUTPUT"
-          cargo +nightly fuzz run "$FUZZ_TARGET" "$corpus_dir" \
+          cargo "+$FUZZ_TOOLCHAIN" fuzz run "$FUZZ_TARGET" "$corpus_dir" \
             -- -max_total_time="$DURATION_SECS" -artifact_prefix="$artifact_dir/"
           shopt -s nullglob
           artifacts=("$artifact_dir"/*)
