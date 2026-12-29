@@ -1,0 +1,60 @@
+name: Qualification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/qualification.yml
+      - .github/workflows/release.yml
+      - scripts/release_handoff.py
+      - scripts/windows-signing-rehearsal.ps1
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  unsigned-handoff:
+    name: Verified unsigned handoff
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release.yml
+
+  windows-signing:
+    name: Windows executable identity
+    needs: unsigned-handoff
+    runs-on: windows-2022
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-pc-windows-msvc
+      - name: Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.13"
+      - name: Download verified handoff from this run
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: unsigned-release-handoff
+          path: handoff
+      - name: Build a distinct CLI
+        run: cargo build --locked --target x86_64-pc-windows-msvc -p kms-cli
+      - name: Verify signed executable identity
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip --disable-pip-version-check install jsonschema==4.26.0
+          ./scripts/windows-signing-rehearsal.ps1 -Handoff handoff/unsigned-release-handoff.tar `
+            -AlternateCli target/x86_64-pc-windows-msvc/debug/kms-cli.exe -Commit $env:GITHUB_SHA
