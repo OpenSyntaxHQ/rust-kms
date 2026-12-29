@@ -4,3 +4,9 @@ self-hosted-runner:
     - ubuntu-26.04
     - ubuntu-26.04-arm
     - windows-11-arm
+
+paths:
+  .github/workflows/qualification.yml:
+    ignore:
+      # GitHub accepts the same-commit self-repository form. actionlint#711 tracks parser support.
+      - 'reusable workflow call "\$/\.github/workflows/release\.yml" at "uses" is not following the format'

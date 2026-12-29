@@ -12,13 +12,17 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: qualification-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   unsigned-handoff:
     name: Verified unsigned handoff
     if: github.ref == 'refs/heads/main'
     permissions:
       contents: read
-    uses: ./.github/workflows/release.yml
+    uses: $/.github/workflows/release.yml
 
   windows-signing:
     name: Windows executable identity
